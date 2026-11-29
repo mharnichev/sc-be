@@ -64,11 +64,10 @@ async def test_populated_0152_upgrade_and_forward_recovery(database, template_da
     await asyncio.to_thread(migration.upgrade, config, "head")
     upgraded = dict(await snapshot(database))
     assert upgraded.pop("revision") == script.get_current_head()
-    # 0167 adds nullable usage columns; this fixture has no instructions to backfill.
-    assert all("usage" not in product and "usage_en" not in product for product in before["products"])
-    expected = {**before, "products": [
-        {**product, "usage": None, "usage_en": None} for product in before["products"]
-    ]}
+    # Legacy rows gain empty usage and supplier-price fields through additive migrations.
+    added = {"usage": None, "usage_en": None, "supplier_purchase_unit_cost": None}
+    assert all(added.keys().isdisjoint(product) for product in before["products"])
+    expected = {**before, "products": [{**product, **added} for product in before["products"]]}
     assert upgraded == expected
 
     current = await command(database, order_id)
