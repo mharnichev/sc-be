@@ -1029,6 +1029,7 @@ def _backoffice_product_response(
     return BackofficeProductResponse(
         **data,
         barbershop_price=barbershop_price,
+        barbershop_price_override=product.barbershop_price_override if show_shop_price else None,
         effective_shop_price=product.effective_shop_price if show_shop_price else None,
         display_image_url=display_urls[0] if display_urls else None,
         display_image_urls=display_urls,
@@ -1227,6 +1228,8 @@ async def update_product(
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
     changes = payload.model_dump(exclude_unset=True)
+    if "barbershop_price_override" in changes and not current_user.is_superuser:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator access required to change barbershop price")
     if not current_user.is_superuser and changes.get("shop_price") is None:
         changes.pop("shop_price", None)
     updated = await service.update_product(session, product, changes)

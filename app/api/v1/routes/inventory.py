@@ -122,7 +122,9 @@ async def update_supplier_purchase_prices(
             if not received:
                 result.status = "no_posted_receipt"
             else:
-                result.barbershop_price = Product.barbershop_price_for_cost(row.purchase_unit_cost)
+                result.barbershop_price = (
+                    product.barbershop_price_override or Product.barbershop_price_for_cost(row.purchase_unit_cost)
+                )
                 retail_price = product.recommended_retail_price
                 result.recommended_retail_price = retail_price
                 retail_changed = retail_price is not None and retail_price > 0 and product.effective_shop_price != retail_price

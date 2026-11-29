@@ -188,3 +188,37 @@ def test_approved_migration_uses_rrp_with_price_fallback_and_preserves_sources(m
         ]
     migration.downgrade()
     operations.drop_column.assert_called_once_with("products", "shop_price")
+
+
+def test_manual_barbershop_price_applies_to_both_pos_roles_and_can_be_cleared():
+    item = product(barbershop_price_override=Decimal("234.50"))
+    for mode in (True, "supplier"):
+        price = ShopPromotionService.calculate_product_price(item, [], category_parents={}, barbershop_pricing=mode)
+        assert price.base_price == price.price == Decimal("234.50")
+    public = ShopPromotionService.calculate_product_price(item, [], category_parents={})
+    assert public.price == Decimal("180")
+    item.barbershop_price_override = ProductUpdate(barbershop_price_override=None).barbershop_price_override
+    assert item.effective_pos_price(barbershop_pricing=True) == Decimal("199")
+    assert item.effective_pos_price(barbershop_pricing=False) == Decimal("180")
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.001", "100000000"])
+def test_manual_barbershop_price_rejects_invalid_amounts(value):
+    with pytest.raises(ValidationError):
+        ProductUpdate(barbershop_price_override=value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("value", [None, "234.50"])
+async def test_non_admin_cannot_set_or_clear_manual_barbershop_price(monkeypatch, value):
+    from types import SimpleNamespace
+    from app.api.v1.routes import products
+
+    monkeypatch.setattr(products.repo, "get", AsyncMock(return_value=product()))
+    update = AsyncMock()
+    monkeypatch.setattr(products.service, "update_product", update)
+    with pytest.raises(HTTPException) as error:
+        await products.update_product(1, ProductUpdate(barbershop_price_override=value),
+                                      SimpleNamespace(is_superuser=False), AsyncMock())
+    assert error.value.status_code == 403
+    update.assert_not_awaited()

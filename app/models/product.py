@@ -29,6 +29,7 @@ class Product(TimestampMixin, Base):
         CheckConstraint("stock_quantity >= 0", name="products_stock_quantity_nonnegative"),
         CheckConstraint("reserved_quantity >= 0", name="products_reserved_quantity_nonnegative"),
         CheckConstraint("shop_price >= 0", name="products_shop_price_nonnegative"),
+        CheckConstraint("barbershop_price_override > 0", name="products_barbershop_override_positive"),
         CheckConstraint("stock_quantity - reserved_quantity >= 0", name="products_available_quantity_nonnegative"),
         UniqueConstraint("barcode", name="uq_products_barcode"),
     )
@@ -55,6 +56,7 @@ class Product(TimestampMixin, Base):
     supplier_purchase_unit_cost: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
     purchase_cost_receipt_id: Mapped[int | None] = mapped_column(ForeignKey("inventory_receipts.id", ondelete="RESTRICT"), nullable=True)
     recommended_retail_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
+    barbershop_price_override: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
     shop_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
     sku: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True)
     stock_quantity: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -116,6 +118,8 @@ class Product(TimestampMixin, Base):
 
     @property
     def barbershop_price(self) -> Decimal:
+        if self.barbershop_price_override is not None:
+            return self.barbershop_price_override
         cost = self.current_purchase_unit_cost
         return self.barbershop_price_for_cost(cost if cost is not None else self.price)
 
@@ -125,7 +129,7 @@ class Product(TimestampMixin, Base):
         return recommend_shop_price(price) or price
 
     def effective_pos_price(self, *, barbershop_pricing: bool) -> Decimal:
-        if barbershop_pricing or self.supplier_purchase_unit_cost is not None:
+        if barbershop_pricing or self.barbershop_price_override is not None or self.supplier_purchase_unit_cost is not None:
             return self.barbershop_price
         return self.effective_shop_price
 
