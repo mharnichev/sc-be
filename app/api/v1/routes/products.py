@@ -1020,6 +1020,7 @@ def _backoffice_product_response(
     ]
     display_urls = product_image_urls(product)
     data = ProductResponse.model_validate(product).model_dump()
+    data["purchase_unit_cost"] = product.current_purchase_unit_cost
     barbershop_price = product.barbershop_price if show_shop_price or master else None
     if not show_shop_price:
         data["shop_price"] = None

@@ -29,13 +29,15 @@ from app.schemas.inventory import (
     ProductInventorySettingsUpdate,
     ReceiptCreateRequest,
     ReceiptItemCreateRequest,
+    SupplierPurchasePriceBatch,
+    SupplierPurchasePriceResult,
     ReceiptResponse,
     ReceiptItemUpdateRequest, ReceiptItemCorrectionRequest, ReceiptChangeRequest, ReceiptChangeResponse,
 )
 from app.services.inventory import inventory_service
 from app.services.sales_access import restricted_master
 from app.services.inventory_receipt_changes import mutate_receipt, project_receipts
-from app.models.inventory import InventoryReceiptChange, InventoryReceipt
+from app.models.inventory import InventoryDocumentStatus, InventoryReceipt, InventoryReceiptChange, InventoryReceiptItem
 from sqlalchemy import func, select
 
 from app.services.catalog_assembly import loaded_relationship, product_image_urls
@@ -84,6 +86,59 @@ async def list_stock(
         items=[
             _inventory_product_response(item, show_shop_price=actor.is_superuser, master=master) for item in items
         ])
+
+
+@backoffice_router.post("/supplier-purchase-prices", response_model=list[SupplierPurchasePriceResult])
+async def update_supplier_purchase_prices(
+    payload: SupplierPurchasePriceBatch,
+    _: AdminUser = Depends(get_catalog_manager),
+    session: AsyncSession = Depends(get_db_session),
+) -> list[SupplierPurchasePriceResult]:
+    posted_receipt = (
+        select(InventoryReceiptItem.id)
+        .join(InventoryReceipt)
+        .where(
+            InventoryReceiptItem.product_id == Product.id,
+            InventoryReceipt.status == InventoryDocumentStatus.posted,
+        )
+        .exists()
+    )
+    stmt = (
+        select(Product, posted_receipt.label("has_posted_receipt"))
+        .where(Product.barcode.in_([row.barcode for row in payload.prices]))
+        .order_by(Product.id)
+    )
+    if not payload.preview:
+        stmt = stmt.with_for_update()
+    products = {product.barcode: (product, received) for product, received in (await session.execute(stmt)).all()}
+    results: list[SupplierPurchasePriceResult] = []
+    for row in payload.prices:
+        product, received = products.get(row.barcode, (None, False))
+        result = SupplierPurchasePriceResult(**row.model_dump(), status="not_found")
+        if product is not None:
+            result.product_name = product.name
+            result.available = product.available_quantity
+            result.previous_purchase_unit_cost = product.current_purchase_unit_cost
+            if not received:
+                result.status = "no_posted_receipt"
+            else:
+                result.barbershop_price = Product.barbershop_price_for_cost(row.purchase_unit_cost)
+                retail_price = product.recommended_retail_price
+                result.recommended_retail_price = retail_price
+                retail_changed = retail_price is not None and retail_price > 0 and product.effective_shop_price != retail_price
+                if product.supplier_purchase_unit_cost == row.purchase_unit_cost and not retail_changed:
+                    result.status = "unchanged"
+                elif payload.preview:
+                    result.status = "eligible"
+                else:
+                    product.supplier_purchase_unit_cost = row.purchase_unit_cost
+                    if retail_changed:
+                        product.shop_price = retail_price
+                    result.status = "updated"
+        results.append(result)
+    if not payload.preview:
+        await session.commit()
+    return results
 
 
 @backoffice_router.get("/products/barcode/{barcode}", response_model=InventoryProductResponse)
