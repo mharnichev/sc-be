@@ -186,3 +186,22 @@ async def test_admin_sets_and_clears_barbershop_price_for_both_pos_roles(catalog
         result = await catalog.post(quote, headers=auth(uid), json={"items": [{"product_id": 1, "quantity": 1}]})
         assert result.status_code == 200, result.text
         assert result.json()["amount_minor"] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stored", ["738678003398", "0738678003398"])
+async def test_master_barcode_lookup_accepts_upc_a_and_ean_13(catalog, database, stored):
+    async with database() as session:
+        product = await session.get(Product, 1)
+        product.barcode = stored
+        await session.commit()
+
+    endpoint = "/api/v1/backoffice/inventory/products/barcode/"
+    for scanned in ("738678003398", "0738678003398"):
+        response = await catalog.get(endpoint + scanned, headers=auth(2))
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == 1
+        assert response.json()["barcode"] == stored
+
+    invalid = await catalog.get(endpoint + "0738678003399", headers=auth(2))
+    assert invalid.status_code == 404

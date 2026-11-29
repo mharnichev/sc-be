@@ -42,6 +42,19 @@ def normalize_barcode(value: str | None) -> str | None:
     return value
 
 
+def _equivalent_upc_barcode(barcode: str) -> str | None:
+    """Return the other representation of a valid UPC-A barcode."""
+    upc = barcode[1:] if len(barcode) == 13 and barcode.startswith("0") else barcode
+    if len(upc) != 12 or not upc.isascii() or not upc.isdecimal():
+        return None
+
+    digits = [int(digit) for digit in upc]
+    total = 3 * sum(digits[::2]) + sum(digits[1::2])
+    if total % 10:
+        return None
+    return f"0{upc}" if barcode == upc else upc
+
+
 def _bad_request(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
@@ -155,9 +168,16 @@ class InventoryService:
         normalized = normalize_barcode(barcode)
         if normalized is None:
             raise _bad_request("Barcode is required")
-        product = (
-            await session.execute(select(Product).options(selectinload(Product.brand), selectinload(Product.images), selectinload(Product.image_variants)).where(Product.barcode == normalized))
-        ).scalar_one_or_none()
+        stmt = select(Product).options(
+            selectinload(Product.brand),
+            selectinload(Product.images),
+            selectinload(Product.image_variants),
+        )
+        product = (await session.execute(stmt.where(Product.barcode == normalized))).scalar_one_or_none()
+        if product is None:
+            alternate = _equivalent_upc_barcode(normalized)
+            if alternate is not None:
+                product = (await session.execute(stmt.where(Product.barcode == alternate))).scalar_one_or_none()
         if product is None:
             raise _not_found("Product not found")
         return product

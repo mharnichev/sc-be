@@ -78,6 +78,36 @@ async def test_exact_lookup_and_unknown_code():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("scanned", "stored"), [
+    ("0738678003398", "738678003398"),
+    ("738678003398", "0738678003398"),
+])
+async def test_barcode_lookup_falls_back_to_equivalent_upc_a_or_ean_13(scanned, stored):
+    product = card(barcode=stored)
+    session = Session([None, product])
+    assert await InventoryService().get_product_by_barcode(session, scanned) is product
+    assert [list(stmt.compile().params.values()) for stmt in session.statements] == [[scanned], [stored]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("code", ["0738678003398", "738678003398"])
+async def test_barcode_lookup_prefers_exact_match(code):
+    product = card(barcode=code)
+    session = Session([product])
+    assert await InventoryService().get_product_by_barcode(session, code) is product
+    assert len(session.statements) == 1
+
+
+@pytest.mark.anyio
+async def test_invalid_upc_check_digit_does_not_trigger_fallback():
+    session = Session([None])
+    with pytest.raises(HTTPException) as error:
+        await InventoryService().get_product_by_barcode(session, "0738678003399")
+    assert error.value.status_code == 404
+    assert len(session.statements) == 1
+
+
+@pytest.mark.anyio
 async def test_bind_is_audited_without_changing_stock_and_is_replay_safe():
     product = card()
     session = Session([product, None, product, product, product])
