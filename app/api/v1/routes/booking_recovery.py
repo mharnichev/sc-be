@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import get_db_session
 from app.core.rate_limit import SlidingWindowRateLimiter, privacy_safe_rate_key
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_backoffice_staff
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.booking_recovery import BookingRecoveryEventType
@@ -88,7 +88,7 @@ async def record_booking_recovery_event(
 async def get_booking_recovery_summary(
     date_from: date = Query(),
     date_to: date = Query(),
-    _current_user: AdminUser = Depends(get_current_admin_user),
+    _current_user: AdminUser = Depends(get_backoffice_staff),
     session: AsyncSession = Depends(get_db_session),
 ) -> BookingRecoverySummary:
     try:

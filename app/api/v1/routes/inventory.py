@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_catalog_manager, get_current_admin_user, get_inventory_poster
+from app.dependencies.auth import get_backoffice_staff, get_catalog_manager, get_current_admin_user, get_inventory_poster
 from app.dependencies.common import PaginationDep
 from app.models.admin_user import AdminUser
 from app.models.product import Product
@@ -47,7 +47,9 @@ def _inventory_product_response(
     product: Product, *, show_shop_price: bool = True, master: bool = False,
 ) -> InventoryProductResponse:
     urls = product_image_urls(product)
+    fields = {"purchase_unit_cost": None, "created_by_user_id": None, "barcode_bound_by_user_id": None} if master else {}
     return InventoryProductResponse.model_validate(product).model_copy(update={
+        **fields,
         "display_image_url": urls[0] if urls else None, "display_image_urls": urls,
         "barbershop_price": product.barbershop_price if show_shop_price or master else None,
         "effective_shop_price": product.effective_shop_price if show_shop_price else None,
@@ -78,10 +80,12 @@ async def list_stock(
     session: AsyncSession = Depends(get_db_session),
     actor: AdminUser = Depends(get_current_admin_user),
 ) -> PaginatedResponse[InventoryProductResponse]:
+    master = await restricted_master(session, actor)
+    if master and not (actor.can_record_sales and actor.can_accept_qr_payments):
+        raise HTTPException(403, "Sales and QR payment permissions required")
     items, total = await inventory_service.list_stock(
         session, page=pagination.page, page_size=pagination.page_size, search=search
     )
-    master = await restricted_master(session, actor)
     return PaginatedResponse(total=total, page=pagination.page, page_size=pagination.page_size,
         items=[
             _inventory_product_response(item, show_shop_price=actor.is_superuser, master=master) for item in items
@@ -149,10 +153,12 @@ async def get_product_by_barcode(
     session: AsyncSession = Depends(get_db_session),
     actor: AdminUser = Depends(get_current_admin_user),
 ) -> InventoryProductResponse:
+    master = await restricted_master(session, actor)
+    if master and not (actor.can_record_sales and actor.can_accept_qr_payments):
+        raise HTTPException(403, "Sales and QR payment permissions required")
     product = await inventory_service.get_product_by_barcode(session, barcode)
     if product is None:
         raise _not_found("Product not found")
-    master = await restricted_master(session, actor)
     return _inventory_product_response(product, show_shop_price=actor.is_superuser, master=master)
 
 
@@ -213,7 +219,10 @@ async def mark_procurement_ordered(
     await inventory_service.mark_ordered(session, payload.order_item_ids, current_user.id)
 
 
-@backoffice_router.post("/receipts", response_model=ReceiptResponse, status_code=status.HTTP_201_CREATED)
+@backoffice_router.post(
+    "/receipts", response_model=ReceiptResponse, status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(get_backoffice_staff)],
+)
 async def create_receipt(
     payload: ReceiptCreateRequest,
     idempotency_key: IdempotencyKey,
@@ -225,7 +234,7 @@ async def create_receipt(
     return (await project_receipts(session, [receipt]))[0]
 
 
-@backoffice_router.get("/receipts", response_model=PaginatedResponse[ReceiptResponse])
+@backoffice_router.get("/receipts", response_model=PaginatedResponse[ReceiptResponse], dependencies=[Depends(get_backoffice_staff)])
 async def list_receipts(
     pagination: PaginationDep,
     session: AsyncSession = Depends(get_db_session),
@@ -236,7 +245,7 @@ async def list_receipts(
     return PaginatedResponse(total=total, page=pagination.page, page_size=pagination.page_size, items=await project_receipts(session, items))
 
 
-@backoffice_router.get("/receipts/{receipt_id}", response_model=ReceiptResponse)
+@backoffice_router.get("/receipts/{receipt_id}", response_model=ReceiptResponse, dependencies=[Depends(get_backoffice_staff)])
 async def get_receipt(receipt_id: int, session: AsyncSession = Depends(get_db_session)) -> ReceiptResponse:
     receipt = await inventory_service.get_receipt(session, receipt_id)
     if receipt is None:
@@ -246,6 +255,7 @@ async def get_receipt(receipt_id: int, session: AsyncSession = Depends(get_db_se
 
 @backoffice_router.post(
     "/receipts/{receipt_id}/items",
+    dependencies=[Depends(get_backoffice_staff)],
     response_model=ReceiptResponse,
     description=(
         "Use a new Idempotency-Key for each intentional add or scanner event and reuse it only for retries "
@@ -324,7 +334,7 @@ async def write_off(payload: ManualOperationRequest, idempotency_key: Idempotenc
     return await _manual_operation("write_off", payload, idempotency_key, current_user, session)
 
 
-@backoffice_router.get("/products/{product_id}/movements", response_model=PaginatedResponse[InventoryMovementResponse])
+@backoffice_router.get("/products/{product_id}/movements", response_model=PaginatedResponse[InventoryMovementResponse], dependencies=[Depends(get_backoffice_staff)])
 async def list_movements(product_id: int, pagination: PaginationDep, session: AsyncSession = Depends(get_db_session)) -> PaginatedResponse[InventoryMovementResponse]:
     items, total = await inventory_service.list_movements(
         session, product_id, page=pagination.page, page_size=pagination.page_size
@@ -337,7 +347,7 @@ async def create_count(payload: CountCreateRequest, idempotency_key: Idempotency
     return await inventory_service.create_count(session, reason=payload.reason, idempotency_key=idempotency_key)
 
 
-@backoffice_router.get("/counts/{count_id}", response_model=CountResponse)
+@backoffice_router.get("/counts/{count_id}", response_model=CountResponse, dependencies=[Depends(get_backoffice_staff)])
 async def get_count(count_id: int, session: AsyncSession = Depends(get_db_session)) -> CountResponse:
     count = await inventory_service.get_count(session, count_id)
     if count is None:

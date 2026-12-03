@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_superuser
 from app.models.segment import CustomerSegment, SegmentStatus
 from app.schemas.segment import (
     SegmentCreate, SegmentList, SegmentPreviewRequest, SegmentPreviewResponse,
@@ -18,7 +18,7 @@ from app.schemas.segment import (
 )
 from app.services.segments import segment_service
 
-backoffice_router = APIRouter(dependencies=[Depends(get_current_admin_user)])
+backoffice_router = APIRouter(dependencies=[Depends(get_superuser)])
 
 
 async def get_segment(session: AsyncSession, segment_id: int, *, lock: bool = False) -> CustomerSegment:

@@ -9,6 +9,7 @@ from app.api.v1.routes import (
     blog,
     booking_recovery,
     bookings,
+    master_registration,
     brands,
     categories,
     customers,
@@ -104,3 +105,5 @@ router.include_router(shop_mono_checkbox_refunds.backoffice_router, tags=["backo
 
 from app.api.v1.routes.shop_external_fiscal_reports import backoffice_router as shop_external_fiscal_reports_router
 router.include_router(shop_external_fiscal_reports_router, tags=["backoffice:shop-external-fiscal-reports"])
+
+router.include_router(master_registration.backoffice_router, tags=["backoffice:master-registration"])

@@ -7,7 +7,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_superuser
 from app.dependencies.common import PaginationDep
 from app.models.blog import BlogSubscription, BlogSubscriptionEvent, BlogSubscriptionEventType, BlogSubscriptionStatus
 from app.repositories.base import BaseRepository
@@ -134,7 +134,7 @@ async def list_blog_subscriptions(
     q: str | None = Query(default=None),
     source: str | None = Query(default=None),
     language: str | None = Query(default=None),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[BlogSubscriptionBackofficeResponse]:
     stmt = select(BlogSubscription).order_by(BlogSubscription.created_at.desc())
@@ -159,7 +159,7 @@ async def list_blog_subscriptions(
 @backoffice_router.get("/subscriptions/{subscription_id}", response_model=BlogSubscriptionBackofficeResponse)
 async def get_blog_subscription(
     subscription_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> BlogSubscriptionBackofficeResponse:
     subscription = await repo.get(session, subscription_id)
@@ -172,7 +172,7 @@ async def get_blog_subscription(
 async def get_blog_subscription_statistics(
     period_start: datetime | None = Query(default=None),
     period_end: datetime | None = Query(default=None),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> BlogSubscriptionAnalyticsResponse:
     return await service.analytics(session, period_start=period_start, period_end=period_end)
@@ -183,7 +183,7 @@ async def list_blog_subscription_events(
     pagination: PaginationDep,
     subscription_id: int | None = Query(default=None),
     event_type: BlogSubscriptionEventType | None = Query(default=None),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[BlogSubscriptionEventBackofficeResponse]:
     stmt = select(BlogSubscriptionEvent).order_by(BlogSubscriptionEvent.occurred_at.desc())

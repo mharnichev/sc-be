@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import re
 from logging.config import dictConfig
 from uuid import uuid4
 
@@ -39,6 +40,18 @@ class MonobankQueryFilter(logging.Filter):
         return True
 
 
+class RegistrationAccessFilter(logging.Filter):
+    _verification_path = re.compile(r"(/master-registrations/email-verifications/)[^/?\s]+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and len(record.args) == 5:
+            peer, method, path, version, status = record.args
+            if isinstance(path, str) and self._verification_path.search(path):
+                redacted = self._verification_path.sub(r"\1[redacted]", path.partition("?")[0])
+                record.args = peer, method, redacted, version, status
+        return True
+
+
 def configure_logging() -> None:
     dictConfig(
         {
@@ -47,8 +60,12 @@ def configure_logging() -> None:
             "filters": {
                 "request_id": {"()": RequestIDFilter},
                 "monobank_query": {"()": MonobankQueryFilter},
+                "registration_access": {"()": RegistrationAccessFilter},
             },
-            "loggers": {"httpx": {"filters": ["monobank_query"]}},
+            "loggers": {
+                "httpx": {"filters": ["monobank_query"]},
+                "uvicorn.access": {"filters": ["registration_access"]},
+            },
             "formatters": {
                 "default": {
                     "format": "%(asctime)s %(levelname)s [%(name)s] [%(request_id)s] %(message)s",

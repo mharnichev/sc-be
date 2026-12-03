@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
-from fastapi.security import OAuth2PasswordRequestForm
+import re
+from urllib.parse import parse_qsl
+
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,18 +12,43 @@ from app.dependencies.auth import get_current_admin_user
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.schemas.auth import AdminUserResponse, BackofficeTokenResponse, RefreshTokenRequest
-from app.services.auth import AuthService
+from app.services.auth import AuthService, login_failed
+from app.services.shop_ingress_limits import admit_backoffice_account
 
 backoffice_router = APIRouter()
 auth_service = AuthService()
 
 
-@backoffice_router.post("/login", response_model=BackofficeTokenResponse)
+@backoffice_router.post("/login", response_model=BackofficeTokenResponse, openapi_extra={
+    "requestBody": {"required": True, "content": {"application/x-www-form-urlencoded": {"schema": {
+        "type": "object", "required": ["username", "password"],
+        "properties": {"username": {"type": "string"}, "password": {"type": "string", "format": "password"}},
+    }}}},
+})
 async def login(
-    form_data: OAuth2PasswordRequestForm = Depends(),
+    request: Request,
     session: AsyncSession = Depends(get_db_session),
 ) -> BackofficeTokenResponse:
-    user = await auth_service.authenticate(session, email=form_data.username, password=form_data.password)
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+        raise login_failed()
+    try:
+        body = (await request.body()).decode("ascii")
+        if re.search(r"%(?![0-9a-fA-F]{2})", body):
+            raise ValueError("Invalid form encoding")
+        form = parse_qsl(body, keep_blank_values=True,
+                         strict_parsing=True, errors="strict", max_num_fields=16)
+    except ValueError:
+        raise login_failed() from None
+    names = [value for key, value in form if key == "username"]
+    passwords = [value for key, value in form if key == "password"]
+    grant_type = [value for key, value in form if key == "grant_type"]
+    if len(names) != 1 or len(passwords) != 1 or grant_type not in ([], ["password"]):
+        raise login_failed()
+    email = names[0].strip()
+    if not email or len(email) > 255 or "\x00" in email:
+        raise login_failed()
+    await admit_backoffice_account(request, email.lower())
+    user = await auth_service.authenticate(session, email=email, password=passwords[0])
     tokens = auth_service.issue_token_pair(user)
     return BackofficeTokenResponse(access_token=tokens.access_token, refresh_token=tokens.refresh_token)
 

@@ -323,18 +323,22 @@ def should_send_booking_notifications(booking: Booking) -> bool:
     return start_at > datetime.now(KYIV_TZ)
 
 
-def master_response_options():
-    return (
+def master_response_options(*, include_login: bool = False):
+    options = (
         selectinload(Master.services).selectinload(BarberService.base_service),
         selectinload(Master.photo_upload),
         selectinload(Master.avatar_upload),
         selectinload(Master.passport_photo_upload),
     )
+    if include_login:
+        options += (selectinload(Master.admin_user).load_only(AdminUser.is_active, AdminUser.is_superuser),)
+    return options
 
 
 def public_barber_service_filter():
     return (
         BarberService.is_active.is_(True),
+        BarberService.master.has(Master.is_active.is_(True)),
         or_(
             BarberService.base_service_id.is_(None),
             BarberService.base_service.has(BaseService.is_active.is_(True)),
@@ -355,6 +359,26 @@ def is_public_barber_service_active(service: BarberService) -> bool:
 def ensure_superuser(current_user: AdminUser) -> None:
     if not current_user.is_superuser:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only superusers can manage booking settings")
+
+
+async def set_master_login(
+    session: AsyncSession, user_id: int, *, enabled: bool, detaching: bool = False,
+) -> None:
+    account = await session.get(AdminUser, user_id, with_for_update=True, populate_existing=True)
+    if account is None or account.is_superuser:
+        if not detaching:
+            raise HTTPException(409, "Master requires a separate barber login")
+        return
+    if account.is_active != enabled:
+        account.is_active = enabled
+        if not enabled:
+            account.session_version = (account.session_version or 0) + 1
+
+
+def barber_booking_response(booking: Booking) -> BookingBackofficeResponse:
+    return BookingBackofficeResponse.model_validate(booking).model_copy(
+        update={"customer": None, "customer_id": None, "customer_email": None},
+    )
 
 
 async def get_linked_master_for_user(session: AsyncSession, current_user: AdminUser) -> Master:
@@ -963,7 +987,7 @@ async def get_my_calendar(
         .order_by(Booking.start_at.asc())
     )
     bookings = (await session.execute(stmt)).scalars().all()
-    return [BookingBackofficeResponse.model_validate(item) for item in bookings]
+    return [barber_booking_response(item) for item in bookings]
 
 
 @backoffice_router.get("/masters/me/calendar-holds", response_model=list[CalendarHoldResponse])
@@ -1032,7 +1056,7 @@ async def list_my_bookings(
     if booking_status:
         stmt = stmt.where(Booking.status == booking_status)
     bookings = (await session.execute(stmt)).scalars().all()
-    return [BookingBackofficeResponse.model_validate(item) for item in bookings]
+    return [barber_booking_response(item) for item in bookings]
 
 
 @backoffice_router.get("/masters/me/services", response_model=list[BarberServiceResponse])
@@ -1091,7 +1115,7 @@ async def get_my_booking(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
     if not booking_belongs_to_master(booking, current_master):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot view another master's booking")
-    return BookingBackofficeResponse.model_validate(booking)
+    return barber_booking_response(booking)
 
 
 @backoffice_router.patch("/masters/me/bookings/{booking_id}/status", response_model=BookingBackofficeResponse)
@@ -1143,7 +1167,7 @@ async def update_my_booking_status(
             .where(Booking.id == booking_id)
         )
     ).scalar_one()
-    return BookingBackofficeResponse.model_validate(booking)
+    return barber_booking_response(booking)
 
 
 @backoffice_router.patch("/masters/me/bookings/{booking_id}", response_model=BookingBackofficeResponse)
@@ -1223,7 +1247,7 @@ async def update_my_booking(
             .where(Booking.id == booking_id)
         )
     ).scalar_one()
-    return BookingBackofficeResponse.model_validate(booking)
+    return barber_booking_response(booking)
 
 
 @backoffice_router.delete("/masters/me/bookings/{booking_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1260,8 +1284,7 @@ async def create_my_time_block(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterTimeBlockResponse:
-    calendar_master = await resolve_calendar_master(session, current_master)
-    block = await service.create_time_block(session, calendar_master, payload)
+    block = await service.create_time_block(session, current_master, payload)
     return MasterTimeBlockResponse.model_validate(block)
 
 
@@ -1272,10 +1295,9 @@ async def list_my_time_blocks(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterTimeBlockResponse]:
-    calendar_master = await resolve_calendar_master(session, current_master)
     stmt = (
         select(MasterTimeBlock)
-        .where(MasterTimeBlock.master_id == calendar_master.id)
+        .where(MasterTimeBlock.master_id == current_master.id)
         .order_by(MasterTimeBlock.start_at.asc())
     )
     if (date_from is None) != (date_to is None):
@@ -1299,11 +1321,10 @@ async def delete_my_time_block(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
-    calendar_master = await resolve_calendar_master(session, current_master)
     block = await session.get(MasterTimeBlock, block_id)
     if not block:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Time block not found")
-    if block.master_id != calendar_master.id:
+    if block.master_id != current_master.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot delete another master's time block")
     await session.delete(block)
     await session.commit()
@@ -1317,8 +1338,7 @@ async def list_my_availability(
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterAvailabilityWindowResponse]:
     start_at, end_at = service.ensure_valid_interval(date_from, date_to)
-    calendar_master = await resolve_calendar_master(session, current_master)
-    windows = await service.list_availability_windows(session, calendar_master.id, start_at, end_at)
+    windows = await service.list_availability_windows(session, current_master.id, start_at, end_at)
     return [MasterAvailabilityWindowResponse.model_validate(item) for item in windows]
 
 
@@ -1332,8 +1352,7 @@ async def create_my_availability_days(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterAvailabilityWindowResponse]:
-    calendar_master = await resolve_calendar_master(session, current_master)
-    windows = await service.create_availability_days(session, calendar_master, payload.dates)
+    windows = await service.create_availability_days(session, current_master, payload.dates)
     return [MasterAvailabilityWindowResponse.model_validate(item) for item in windows]
 
 
@@ -1347,8 +1366,7 @@ async def create_my_availability_window(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterAvailabilityWindowResponse:
-    calendar_master = await resolve_calendar_master(session, current_master)
-    window = await service.create_availability_window(session, calendar_master, payload)
+    window = await service.create_availability_window(session, current_master, payload)
     return MasterAvailabilityWindowResponse.model_validate(window)
 
 
@@ -1358,11 +1376,10 @@ async def delete_my_availability_window(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
-    calendar_master = await resolve_calendar_master(session, current_master)
     window = await session.get(MasterAvailabilityWindow, window_id)
     if not window:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Availability window not found")
-    if window.master_id != calendar_master.id:
+    if window.master_id != current_master.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot delete another master's availability")
     await service.delete_availability_window(session, window, allow_booked=False)
 
@@ -1376,7 +1393,7 @@ async def admin_list_masters(
     ensure_superuser(current_user)
     stmt = (
         select(Master)
-        .options(*master_response_options())
+        .options(*master_response_options(include_login=True))
         .order_by(Master.created_at.desc())
     )
     items, total = await master_repo.list(session, stmt=stmt, page=pagination.page, page_size=pagination.page_size)
@@ -1414,18 +1431,22 @@ async def admin_create_master(
         admin_user = AdminUser(
             email=payload.email,
             hashed_password=get_password_hash(payload.password),
-            is_active=payload.is_active,
+            is_active=payload.login_enabled is not False,
             is_superuser=False,
         )
         session.add(admin_user)
         await session.flush()
         payload.admin_user_id = admin_user.id
+    elif payload.login_enabled is not None:
+        if payload.admin_user_id is None:
+            raise HTTPException(409, "Master has no linked login")
+        await set_master_login(session, payload.admin_user_id, enabled=payload.login_enabled)
     await ensure_booking_redirect_master_valid(
         session,
         source_master_id=None,
         redirect_master_id=payload.booking_redirect_master_id,
     )
-    data = payload.model_dump(exclude={"service_ids", "password"})
+    data = payload.model_dump(exclude={"service_ids", "password", "login_enabled"})
     await apply_master_upload_data(session, data)
     master = Master(**data)
     session.add(master)
@@ -1434,10 +1455,10 @@ async def admin_create_master(
     await session.commit()
     stmt = (
         select(Master)
-        .options(*master_response_options())
+        .options(*master_response_options(include_login=True))
         .where(Master.id == master.id)
     )
-    master = (await session.execute(stmt)).scalar_one()
+    master = (await session.execute(stmt.execution_options(populate_existing=True))).scalar_one()
     return MasterBackofficeResponse.model_validate(master)
 
 
@@ -1451,13 +1472,21 @@ async def admin_update_master(
     ensure_superuser(current_user)
     stmt = (
         select(Master)
-        .options(*master_response_options())
+        .options(*master_response_options(include_login=True))
         .where(Master.id == master_id)
     )
-    master = (await session.execute(stmt)).scalar_one_or_none()
+    master = (await session.execute(stmt.with_for_update(of=Master))).scalar_one_or_none()
     if not master:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Master not found")
-    data = payload.model_dump(exclude_unset=True, exclude={"service_ids"})
+    data = payload.model_dump(exclude_unset=True, exclude={"service_ids", "login_enabled"})
+    old_user_id = master.admin_user_id
+    new_user_id = data.get("admin_user_id", old_user_id)
+    if new_user_id != old_user_id and old_user_id is not None:
+        await set_master_login(session, old_user_id, enabled=False, detaching=True)
+    if payload.login_enabled is not None:
+        if new_user_id is None:
+            raise HTTPException(409, "Master has no linked login")
+        await set_master_login(session, new_user_id, enabled=payload.login_enabled)
     redirect_changed = (
         "booking_redirect_master_id" in data
         and data["booking_redirect_master_id"] != master.booking_redirect_master_id
@@ -1489,7 +1518,7 @@ async def admin_update_master(
     await session.commit()
     for file_path in image_file_paths:
         delete_upload_file(file_path)
-    master = (await session.execute(stmt)).scalar_one()
+    master = (await session.execute(stmt.execution_options(populate_existing=True))).scalar_one()
     return MasterBackofficeResponse.model_validate(master)
 
 
@@ -1520,10 +1549,10 @@ async def admin_upload_master_photo(
 
     stmt = (
         select(Master)
-        .options(*master_response_options())
+        .options(*master_response_options(include_login=True))
         .where(Master.id == master_id)
     )
-    master = (await session.execute(stmt)).scalar_one()
+    master = (await session.execute(stmt.execution_options(populate_existing=True))).scalar_one()
     return MasterBackofficeResponse.model_validate(master)
 
 
@@ -1554,10 +1583,10 @@ async def admin_upload_master_avatar(
 
     stmt = (
         select(Master)
-        .options(*master_response_options())
+        .options(*master_response_options(include_login=True))
         .where(Master.id == master_id)
     )
-    master = (await session.execute(stmt)).scalar_one()
+    master = (await session.execute(stmt.execution_options(populate_existing=True))).scalar_one()
     return MasterBackofficeResponse.model_validate(master)
 
 
@@ -1594,10 +1623,10 @@ async def admin_upload_master_passport_photo(
 
     stmt = (
         select(Master)
-        .options(*master_response_options())
+        .options(*master_response_options(include_login=True))
         .where(Master.id == master_id)
     )
-    master = (await session.execute(stmt)).scalar_one()
+    master = (await session.execute(stmt.execution_options(populate_existing=True))).scalar_one()
     return MasterBackofficeResponse.model_validate(master)
 
 
@@ -1620,6 +1649,8 @@ async def admin_delete_master(
                                                            Booking.redirected_from_master_id == master_id)).limit(1)
                                   .execution_options(include_archived_bookings=True))
         ).scalar_one_or_none()
+        if getattr(master, "admin_user_id", None) is not None:
+            await set_master_login(session, master.admin_user_id, enabled=False, detaching=True)
         image_file_paths = await cleanup_master_images(session, master)
         if has_bookings is not None:
             master.is_active = False
@@ -1854,11 +1885,12 @@ async def admin_list_bookings(
     if booking_status is not None:
         stmt = stmt.where(Booking.status == booking_status)
     items, total = await BaseRepository(Booking).list(session, stmt=stmt, page=pagination.page, page_size=pagination.page_size)
+    serialize = BookingBackofficeResponse.model_validate if current_user.is_superuser else barber_booking_response
     return PaginatedResponse[BookingBackofficeResponse](
         total=total,
         page=pagination.page,
         page_size=pagination.page_size,
-        items=[BookingBackofficeResponse.model_validate(item) for item in items],
+        items=[serialize(item) for item in items],
     )
 
 
@@ -1911,6 +1943,8 @@ async def admin_get_booking(
         master = await get_linked_master_for_user(session, current_user)
         if not booking_belongs_to_master(booking, master):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot view another master's booking")
+    if not current_user.is_superuser:
+        return barber_booking_response(booking)
     return BookingBackofficeResponse.model_validate(booking)
 
 
@@ -1959,6 +1993,8 @@ async def admin_update_booking_status(
             .where(Booking.id == booking_id)
         )
     ).scalar_one()
+    if not current_user.is_superuser:
+        return barber_booking_response(booking)
     return BookingBackofficeResponse.model_validate(booking)
 
 
@@ -1984,7 +2020,7 @@ async def admin_update_booking(
     pricing_requested = service_prices_requested or promotion_requested
     pricing_recalculation_requested = pricing_requested or payload.service_ids is not None
     schedule_requested = payload.start_at is not None or payload.end_at is not None or payload.service_ids is not None
-    if promotion_requested and not current_user.is_superuser:
+    if not current_user.is_superuser and promotion_requested:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only administrators can update booking prices and promotions",
@@ -2099,6 +2135,8 @@ async def admin_update_booking(
             .where(Booking.id == booking_id)
         )
     ).scalar_one()
+    if not current_user.is_superuser:
+        return barber_booking_response(booking)
     return BookingBackofficeResponse.model_validate(booking)
 
 

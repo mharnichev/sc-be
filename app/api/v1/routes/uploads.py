@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_backoffice_staff
 from app.dependencies.common import PaginationDep
 from app.models.upload import Upload
 from app.repositories.base import BaseRepository
@@ -20,7 +20,7 @@ repo = BaseRepository(Upload)
 @backoffice_router.get("", response_model=PaginatedResponse[UploadResponse])
 async def list_uploads(
     pagination: PaginationDep,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_backoffice_staff),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[UploadResponse]:
     stmt = select(Upload).order_by(Upload.id.desc())
@@ -36,7 +36,7 @@ async def list_uploads(
 @backoffice_router.post("", response_model=UploadResponse, status_code=status.HTTP_201_CREATED)
 async def create_upload(
     payload: UploadCreate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_backoffice_staff),
     session: AsyncSession = Depends(get_db_session),
 ) -> UploadResponse:
     upload = await repo.create(session, payload.model_dump())
@@ -46,7 +46,7 @@ async def create_upload(
 @backoffice_router.post("/file", response_model=UploadResponse, status_code=status.HTTP_201_CREATED)
 async def upload_file(
     file: UploadFile = File(...),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_backoffice_staff),
     session: AsyncSession = Depends(get_db_session),
 ) -> UploadResponse:
     upload = await persist_image_upload(session, file, folder="images")
@@ -56,7 +56,7 @@ async def upload_file(
 @backoffice_router.get("/{upload_id}", response_model=UploadResponse)
 async def get_upload(
     upload_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_backoffice_staff),
     session: AsyncSession = Depends(get_db_session),
 ) -> UploadResponse:
     upload = await repo.get(session, upload_id)

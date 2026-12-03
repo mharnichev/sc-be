@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.core.database import get_db_session
 from app.dependencies.auth import get_current_admin_user
+from app.models.admin_user import AdminUser
 from app.main import app
 
 
@@ -71,12 +72,12 @@ def test_openapi_contract_includes_rules_versions_runs_and_view_filter(client):
     {"conditions": [{"type": "received_service", "service_ids": [-1], "period": {"last": 7}}]},
 ])
 def test_invalid_rules_are_http_validation_errors(client, rules):
-    app.dependency_overrides[get_current_admin_user] = lambda: object()
+    app.dependency_overrides[get_current_admin_user] = lambda: AdminUser(is_superuser=True)
     response = client.post("/api/v1/backoffice/segments/preview", json={"rules": rules})
     assert response.status_code == 422
 
 
 @pytest.mark.parametrize("suffix", ["?limit=0", "?limit=201", "?offset=-1", "?evaluated_at=2026-09-06T12:00:00"])
 def test_member_pagination_and_evaluation_timestamp_validation(client, suffix):
-    app.dependency_overrides[get_current_admin_user] = lambda: object()
+    app.dependency_overrides[get_current_admin_user] = lambda: AdminUser(is_superuser=True)
     assert client.get("/api/v1/backoffice/segments/1/members" + suffix).status_code == 422

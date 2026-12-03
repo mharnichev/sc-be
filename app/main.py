@@ -5,8 +5,11 @@ import mimetypes
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette._utils import get_route_path
 from starlette.responses import JSONResponse
 
 from app.api.v1.router import api_router
@@ -121,6 +124,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After"],
 )
 
 
@@ -141,6 +145,13 @@ async def add_request_id(request: Request, call_next):
         raise
     response.headers["x-request-id"] = request_id
     return response
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    if get_route_path(request.scope).rstrip("/") == "/api/v1/backoffice/auth/refresh":
+        return JSONResponse(status_code=422, content={"detail": "Invalid refresh request"})
+    return await request_validation_exception_handler(request, exc)
 
 
 @app.exception_handler(ValueError)

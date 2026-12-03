@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db_session
-from app.dependencies.auth import customer_bearer_scheme, get_current_admin_user, get_current_customer
+from app.dependencies.auth import customer_bearer_scheme, get_superuser, get_current_customer
 from app.dependencies.common import PaginationDep, parse_optional_bool_query
 from app.models.customer import Customer
 from app.models.messaging import ClientCommunicationPreference
@@ -456,7 +456,7 @@ async def backoffice_list_customers(
     search: str | None = Query(default=None),
     sort_by: str = Query(default="created_at"),
     sort_order: str = Query(default="desc"),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[CustomerSummaryResponse]:
     parsed_is_active = parse_optional_bool_query(is_active, "is_active")
@@ -538,7 +538,7 @@ async def backoffice_list_customers(
 @backoffice_router.get("/{customer_id}", response_model=CustomerResponse)
 async def backoffice_get_customer(
     customer_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CustomerResponse:
     customer = await repo.get(session, customer_id)
@@ -551,7 +551,7 @@ async def backoffice_get_customer(
 async def backoffice_customer_orders(
     customer_id: int,
     pagination: PaginationDep,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[OrderSummaryResponse]:
     customer = await repo.get(session, customer_id)
@@ -577,7 +577,7 @@ async def backoffice_customer_orders(
 async def backoffice_customer_bookings(
     customer_id: int,
     pagination: PaginationDep,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[BookingBackofficeResponse]:
     customer = await repo.get(session, customer_id)
@@ -607,7 +607,7 @@ async def backoffice_customer_bookings(
 @backoffice_router.get("/{customer_id}/stats", response_model=CustomerBookingStatsResponse)
 async def backoffice_customer_stats(
     customer_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CustomerBookingStatsResponse:
     customer = await repo.get(session, customer_id)
@@ -659,7 +659,7 @@ async def backoffice_customer_stats(
 @backoffice_router.post("", response_model=CustomerResponse, status_code=status.HTTP_201_CREATED)
 async def backoffice_create_customer(
     payload: CustomerCreate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CustomerResponse:
     customer = await service.create_customer(session, payload.model_dump())
@@ -670,7 +670,7 @@ async def backoffice_create_customer(
 async def backoffice_update_customer(
     customer_id: int,
     payload: CustomerUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CustomerResponse:
     customer = await repo.get(session, customer_id)
@@ -683,7 +683,7 @@ async def backoffice_update_customer(
 @backoffice_router.delete("/{customer_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def backoffice_delete_customer(
     customer_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
     customer = await repo.get(session, customer_id)
