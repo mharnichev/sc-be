@@ -173,7 +173,10 @@ async def test_inventory_post_permission(monkeypatch):
 def test_http_master_can_scan_but_cannot_modify_catalog_or_post(monkeypatch):
     app = FastAPI()
     app.include_router(backoffice_router, prefix="/inventory")
-    user = SimpleNamespace(id=11, is_superuser=False, can_post_inventory=False)
+    user = SimpleNamespace(
+        id=11, is_superuser=False, can_post_inventory=False,
+        can_record_sales=True, can_accept_qr_payments=True,
+    )
     app.dependency_overrides[get_current_admin_user] = lambda: user
     class MasterSession:
         async def scalar(self, statement):
@@ -194,7 +197,11 @@ def test_http_master_can_scan_but_cannot_modify_catalog_or_post(monkeypatch):
     monkeypatch.setattr(inventory_service, "bind_barcode", bind)
     monkeypatch.setattr(inventory_service, "create_product_card", create)
     with TestClient(app) as client:
-        assert client.get("/inventory/products/barcode/000123").json()["barcode"] == "000123"
+        lookup_url = "/inventory/products/barcode/000123"
+        assert client.get(lookup_url).json()["barcode"] == "000123"
+        user.can_accept_qr_payments = False
+        assert client.get(lookup_url).status_code == 403
+        user.can_accept_qr_payments = True
         assert client.put("/inventory/products/7/barcode", json={"barcode": "000123"}).status_code == 403
         assert client.post("/inventory/products", json={"name": "Pomade", "barcode": "000123"}, headers={"Idempotency-Key": "create-1"}).status_code == 403
         assert client.post("/inventory/receipts/7/post", headers={"Idempotency-Key": "post-1"}).status_code == 403

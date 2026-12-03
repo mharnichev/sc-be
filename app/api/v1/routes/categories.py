@@ -14,7 +14,7 @@ from sqlalchemy.orm import selectinload
 from slugify import slugify
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_catalog_manager
 from app.dependencies.common import PaginationDep, parse_optional_bool_query, parse_optional_int_query
 from app.models.category import Category
 from app.models.product import Product
@@ -487,7 +487,7 @@ async def backoffice_list_categories(
     is_active: str | None = Query(default=None),
     parent_id: str | None = Query(default=None),
     search: str | None = Query(default=None),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[BackofficeCategoryResponse]:
     visibility = await CatalogVisibility.load(session)
@@ -511,7 +511,7 @@ async def backoffice_list_categories(
 
 @backoffice_router.get("/tree", response_model=list[BackofficeCategoryTreeNode])
 async def backoffice_category_tree(
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[BackofficeCategoryTreeNode]:
     visibility = await CatalogVisibility.load(session)
@@ -543,7 +543,7 @@ async def backoffice_category_tree(
 @backoffice_router.get("/{category_id}", response_model=BackofficeCategoryResponse)
 async def backoffice_get_category(
     category_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> BackofficeCategoryResponse:
     visibility = await CatalogVisibility.load(session)
@@ -556,7 +556,7 @@ async def backoffice_get_category(
 @backoffice_router.post("", response_model=BackofficeCategoryResponse, status_code=status.HTTP_201_CREATED)
 async def create_category(
     payload: CategoryCreate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> BackofficeCategoryResponse:
     category = await service.create_category(session, payload.model_dump())
@@ -568,7 +568,7 @@ async def create_category(
 async def update_category(
     category_id: int,
     payload: CategoryUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> BackofficeCategoryResponse:
     category = await repo.get(session, category_id)
@@ -582,7 +582,7 @@ async def update_category(
 @backoffice_router.delete("/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_category(
     category_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
     category = await repo.get(session, category_id)

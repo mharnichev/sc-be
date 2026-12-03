@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordBearer
+from jose import JWTError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.core.security import get_token_scope, get_token_subject
+from app.core.security import decode_token, get_token_scope, get_token_subject
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.customer import Customer
@@ -29,18 +30,8 @@ async def get_current_admin_user(
     token: str = Depends(oauth2_scheme),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminUser:
-    subject = get_token_subject(token)
-    scope = get_token_scope(token)
-    if not subject or (scope is not None and scope != "admin"):
-        raise _credentials_exception()
-
-    try:
-        user_id = int(subject)
-    except (TypeError, ValueError):
-        raise _credentials_exception()
-
-    user = await session.get(AdminUser, user_id)
-    if not user or not user.is_active:
+    user = await _resolve_admin(token, session)
+    if user is None:
         raise _credentials_exception()
     return user
 
@@ -52,19 +43,19 @@ async def get_optional_admin_user(
     if credentials is None:
         return None
 
-    token = credentials.credentials
-    subject = get_token_subject(token)
-    scope = get_token_scope(token)
-    if not subject or (scope is not None and scope != "admin"):
-        return None
+    return await _resolve_admin(credentials.credentials, session)
 
+
+async def _resolve_admin(token: str, session: AsyncSession) -> AdminUser | None:
     try:
-        user_id = int(subject)
-    except (TypeError, ValueError):
+        payload = decode_token(token)
+        user_id = int(payload["sub"])
+    except (JWTError, TypeError, ValueError, KeyError):
         return None
-
+    if payload.get("scope") not in (None, "admin"):
+        return None
     user = await session.get(AdminUser, user_id)
-    if not user or not user.is_active:
+    if not user or not user.is_active or payload.get("sv", 0) != (user.session_version or 0):
         return None
     return user
 
@@ -150,4 +141,20 @@ async def get_catalog_manager(
     from app.services.sales_access import restricted_master
     if await restricted_master(session, current_user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Masters cannot modify the product catalog")
+    return current_user
+
+
+async def get_backoffice_staff(
+    current_user: AdminUser = Depends(get_current_admin_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> AdminUser:
+    from app.services.sales_access import restricted_master
+    if await restricted_master(session, current_user):
+        raise HTTPException(403, "Backoffice staff access required")
+    return current_user
+
+
+async def get_superuser(current_user: AdminUser = Depends(get_current_admin_user)) -> AdminUser:
+    if not current_user.is_superuser:
+        raise HTTPException(403, "Superuser access required")
     return current_user

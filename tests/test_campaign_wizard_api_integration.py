@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from app.api.v1.routes.messaging import backoffice_router
 from app.core.database import get_db_session
 from app.dependencies.auth import get_current_admin_user
+from app.models.admin_user import AdminUser
 from app.models.campaign_run import CampaignRun
 from app.models.booking import BarberService, Master
 from app.models.messaging import Campaign, MessageRecipient, MessageTemplate
@@ -26,7 +27,7 @@ async def wizard_api(database):
             yield session
 
     app.dependency_overrides[get_db_session] = session_override
-    app.dependency_overrides[get_current_admin_user] = lambda: object()
+    app.dependency_overrides[get_current_admin_user] = lambda: AdminUser(is_superuser=True)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://wizard.test") as client:
         yield client
 

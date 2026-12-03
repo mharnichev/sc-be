@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_superuser
 from app.models.campaign_run import CampaignRun
 from app.models.messaging import MessageRecipient
 from app.schemas.campaign_run import (
@@ -22,7 +22,7 @@ from app.schemas.sms_queue import SmsQueueProgress, CancelUnsentResponse
 from app.services.campaign_runs import campaign_run_service
 from app.services.messaging import MessagingService
 
-backoffice_router = APIRouter(dependencies=[Depends(get_current_admin_user)])
+backoffice_router = APIRouter(dependencies=[Depends(get_superuser)])
 messaging_service = MessagingService()
 
 

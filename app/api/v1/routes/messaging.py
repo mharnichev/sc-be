@@ -23,7 +23,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user, get_current_master
+from app.dependencies.auth import get_superuser, get_current_master
 from app.dependencies.common import PaginationDep
 from app.models.booking import (
     BarberService,
@@ -2477,7 +2477,7 @@ async def _audience_estimate(session: AsyncSession, customers: list[Customer]) -
 @backoffice_router.post("/templates", response_model=MessageTemplateResponse, status_code=status.HTTP_201_CREATED)
 async def create_message_template(
     payload: MessageTemplateCreate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> MessageTemplateResponse:
     template = await service.create_template(session, payload.model_dump())
@@ -2487,7 +2487,7 @@ async def create_message_template(
 @backoffice_router.get("/templates", response_model=PaginatedResponse[MessageTemplateResponse])
 async def list_message_templates(
     pagination: PaginationDep,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[MessageTemplateResponse]:
     stmt = select(MessageTemplate).order_by(MessageTemplate.created_at.desc())
@@ -2503,7 +2503,7 @@ async def list_message_templates(
 @backoffice_router.post("/templates/{template_id}/duplicate", response_model=MessageTemplateResponse, status_code=status.HTTP_201_CREATED)
 async def duplicate_message_template(
     template_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> MessageTemplateResponse:
     template = await service.get_template(session, template_id)
@@ -2523,7 +2523,7 @@ async def duplicate_message_template(
 @backoffice_router.get("/templates/{template_id}", response_model=MessageTemplateResponse)
 async def get_message_template(
     template_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> MessageTemplateResponse:
     template = await service.get_template(session, template_id)
@@ -2534,7 +2534,7 @@ async def get_message_template(
 async def update_message_template(
     template_id: int,
     payload: MessageTemplateUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> MessageTemplateResponse:
     template = await service.get_template(session, template_id)
@@ -2546,7 +2546,7 @@ async def update_message_template(
 async def patch_message_template(
     template_id: int,
     payload: MessageTemplateUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> MessageTemplateResponse:
     return await update_message_template(template_id, payload, _, session)
@@ -2555,7 +2555,7 @@ async def patch_message_template(
 @backoffice_router.delete("/templates/{template_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_message_template(
     template_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
     template = await service.get_template(session, template_id)
@@ -2564,7 +2564,7 @@ async def delete_message_template(
 
 @backoffice_router.get("/dashboard")
 async def get_messaging_dashboard(
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     analytics = await service.analytics(session)
@@ -2601,7 +2601,7 @@ async def get_messaging_dashboard(
 
 @backoffice_router.get("/settings")
 async def get_messaging_settings(
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
 ) -> dict[str, Any]:
     return {
         "telegram_bot_status": "connected" if settings.telegram_bot_token else "offline",
@@ -2626,7 +2626,7 @@ async def get_messaging_settings(
 @backoffice_router.put("/settings")
 async def update_messaging_settings(
     payload: dict[str, Any],
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
 ) -> dict[str, Any]:
     settings_payload = await get_messaging_settings(_)
     settings_payload.update(payload)
@@ -2636,7 +2636,7 @@ async def update_messaging_settings(
 @backoffice_router.post("/audience/estimate")
 async def estimate_messaging_audience(
     payload: AudienceRequest,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, int]:
     audience = _rules_to_audience(payload.rules)
@@ -2648,7 +2648,7 @@ async def estimate_messaging_audience(
 @backoffice_router.post("/audience/preview")
 async def preview_messaging_recipients(
     payload: AudienceRequest,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[dict[str, Any]]:
     audience = _rules_to_audience(payload.rules, payload.limit)
@@ -2678,7 +2678,7 @@ async def preview_messaging_recipients(
 @backoffice_router.post("/campaigns", response_model=CampaignResponse, status_code=status.HTTP_201_CREATED)
 async def create_campaign(
     payload: CampaignCreate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     data = campaign_write_data(payload)
@@ -2697,7 +2697,7 @@ async def list_campaigns(
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
     barber_id: int | None = Query(default=None, ge=1),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[CampaignResponse]:
     stmt = (
@@ -2743,7 +2743,7 @@ async def list_campaigns(
 @backoffice_router.get("/campaigns/{campaign_id}", response_model=CampaignResponse)
 async def get_campaign(
     campaign_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     campaign = await service.get_campaign(session, campaign_id)
@@ -2756,7 +2756,7 @@ async def list_sms_campaigns(
     pagination: PaginationDep,
     status_filter: CampaignStatus | None = Query(default=None, alias="status"),
     recipient_filter: CampaignRecipient | None = Query(default=None, alias="recipient"),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[CampaignResponse]:
     stmt = (
@@ -2782,7 +2782,7 @@ async def list_sms_campaigns(
 @backoffice_router.post("/sms-campaigns", response_model=CampaignResponse, status_code=status.HTTP_201_CREATED)
 async def create_sms_campaign(
     payload: CampaignCreate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     data = campaign_write_data(payload)
@@ -2795,7 +2795,7 @@ async def create_sms_campaign(
 @backoffice_router.get("/sms-campaigns/{campaign_id}", response_model=CampaignResponse)
 async def get_sms_campaign(
     campaign_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     campaign = await service.get_campaign(session, campaign_id)
@@ -2808,7 +2808,7 @@ async def get_sms_campaign(
 async def update_sms_campaign(
     campaign_id: int,
     payload: CampaignUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     campaign = await service.get_campaign(session, campaign_id)
@@ -2825,7 +2825,7 @@ async def update_sms_campaign(
 async def patch_sms_campaign(
     campaign_id: int,
     payload: CampaignUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     return await update_sms_campaign(campaign_id, payload, _, session)
@@ -2835,7 +2835,7 @@ async def patch_sms_campaign(
 async def update_campaign(
     campaign_id: int,
     payload: CampaignUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     campaign = await service.get_campaign(session, campaign_id)
@@ -2848,7 +2848,7 @@ async def update_campaign(
 async def patch_campaign(
     campaign_id: int,
     payload: CampaignUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     return await update_campaign(campaign_id, payload, _, session)
@@ -2857,7 +2857,7 @@ async def patch_campaign(
 @backoffice_router.post("/campaigns/{campaign_id}/duplicate", response_model=CampaignResponse, status_code=status.HTTP_201_CREATED)
 async def duplicate_campaign(
     campaign_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     campaign = await service.get_campaign(session, campaign_id)
@@ -2905,7 +2905,7 @@ async def ensure_offer_activation_has_run(session, campaign):
 async def update_campaign_status(
     campaign_id: int,
     payload: CampaignStatusUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     campaign = await service.get_campaign(session, campaign_id)
@@ -2920,7 +2920,7 @@ async def update_campaign_status(
 async def send_campaign_test_message(
     campaign_id: int,
     payload: dict[str, str | None],
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, object]:
     campaign = await service.get_campaign(session, campaign_id)
@@ -2942,7 +2942,7 @@ async def send_campaign_test_message(
 @backoffice_router.delete("/campaigns/{campaign_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_campaign(
     campaign_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
     await session.execute(select(Campaign.id).where(Campaign.id == campaign_id).with_for_update())
@@ -2959,7 +2959,7 @@ async def delete_campaign(
 @backoffice_router.post("/campaigns/{campaign_id}/enable", response_model=CampaignResponse)
 async def enable_campaign(
     campaign_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     campaign = await service.get_campaign(session, campaign_id)
@@ -2972,7 +2972,7 @@ async def enable_campaign(
 @backoffice_router.post("/campaigns/{campaign_id}/disable", response_model=CampaignResponse)
 async def disable_campaign(
     campaign_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     campaign = await service.get_campaign(session, campaign_id)
@@ -2984,7 +2984,7 @@ async def disable_campaign(
 @backoffice_router.post("/campaigns/{campaign_id}/pause", response_model=CampaignResponse)
 async def pause_campaign(
     campaign_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     return await disable_campaign(campaign_id, _, session)
@@ -2993,7 +2993,7 @@ async def pause_campaign(
 @backoffice_router.post("/campaigns/{campaign_id}/resume", response_model=CampaignResponse)
 async def resume_campaign(
     campaign_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> CampaignResponse:
     return await enable_campaign(campaign_id, _, session)
@@ -3004,7 +3004,7 @@ async def start_manual_campaign(
     campaign_id: int,
     payload: StartCampaignRequest,
     background_tasks: BackgroundTasks,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, int | str]:
     campaign = await service.get_campaign(session, campaign_id)
@@ -3037,7 +3037,7 @@ async def get_campaign_recipients(
     campaign_id: int,
     pagination: PaginationDep,
     calculate: bool = Query(default=False),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[MessageRecipientResponse]:
     campaign = await service.get_campaign(session, campaign_id)
@@ -3093,7 +3093,7 @@ async def get_campaign_recipients(
 async def get_campaign_logs(
     campaign_id: int,
     pagination: PaginationDep,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
     include_events: bool = Query(default=False),
 ) -> PaginatedResponse[MessageLogResponse]:
@@ -3119,7 +3119,7 @@ async def get_campaign_logs(
 @backoffice_router.post("/campaigns/{campaign_id}/retry-failed")
 async def retry_failed_campaign_messages(
     campaign_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, int]:
     await service.get_campaign(session, campaign_id)
@@ -3129,7 +3129,7 @@ async def retry_failed_campaign_messages(
 @backoffice_router.get("/analytics", response_model=MessagingAnalyticsResponse)
 async def get_messaging_analytics(
     campaign_id: int | None = Query(default=None),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> MessagingAnalyticsResponse:
     return MessagingAnalyticsResponse.model_validate(await service.analytics(session, campaign_id))
@@ -3138,7 +3138,7 @@ async def get_messaging_analytics(
 @backoffice_router.post("/preview", response_model=RenderPreviewResponse)
 async def preview_message(
     payload: RenderPreviewRequest,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> RenderPreviewResponse:
     customer = await session.get(Customer, payload.customer_id)
@@ -3180,7 +3180,7 @@ async def preview_message(
 @backoffice_router.post("/test-message")
 async def send_test_message(
     payload: TestMessageRequest,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, object]:
     body = payload.body
@@ -3211,7 +3211,7 @@ async def send_test_message(
 @backoffice_router.get("/customers/{customer_id}/preferences")
 async def get_customer_communication_preferences(
     customer_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     customer = await session.get(Customer, customer_id)
@@ -3267,7 +3267,7 @@ async def get_customer_communication_preferences(
 @backoffice_router.get("/customers/{customer_id}/telegram-connect-link")
 async def get_customer_telegram_connect_link(
     customer_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, object]:
     customer = await session.get(Customer, customer_id)
@@ -3302,7 +3302,7 @@ async def get_my_master_telegram_connect_link(
 async def send_customer_manual_message(
     customer_id: int,
     payload: ManualCustomerMessageRequest,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, object]:
     customer = (await session.execute(select(Customer).where(Customer.id == customer_id)
@@ -3374,7 +3374,7 @@ async def get_telegram_master_photo(
 async def update_customer_communication_preferences(
     customer_id: int,
     payload: ClientCommunicationPreferenceUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, object]:
     preference = await service.upsert_preference(session, customer_id, payload.model_dump(exclude_unset=True))
@@ -3714,7 +3714,7 @@ async def _process_telegram_update(update, session, background_tasks):
 async def patch_customer_communication_preferences(
     customer_id: int,
     payload: ClientCommunicationPreferenceUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, object]:
     return await update_customer_communication_preferences(customer_id, payload, _, session)
@@ -3723,7 +3723,7 @@ async def patch_customer_communication_preferences(
 @backoffice_router.post("/jobs/process-pending")
 async def process_pending_messages(
     limit: int | None = Query(default=None, ge=1, le=1000),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, int]:
     from app.services.campaign_runs import campaign_run_service
@@ -3733,7 +3733,7 @@ async def process_pending_messages(
 
 @backoffice_router.post("/jobs/create-review-requests")
 async def create_review_requests(
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, int]:
     return {"created": await service.create_review_requests_for_completed_appointments(session)}
@@ -3742,7 +3742,7 @@ async def create_review_requests(
 @backoffice_router.post("/jobs/sync-sms-delivery-statuses")
 async def sync_sms_delivery_statuses(
     limit: int | None = Query(default=None, ge=1, le=100),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, int]:
     return {"updated": await service.sync_sms_delivery_statuses(session, limit)}
@@ -3750,7 +3750,7 @@ async def sync_sms_delivery_statuses(
 
 @backoffice_router.post("/jobs/create-appointment-reminders")
 async def create_appointment_reminders(
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, int]:
     return {"created": await service.create_appointment_reminders_for_upcoming_bookings(session)}
@@ -3758,7 +3758,7 @@ async def create_appointment_reminders(
 
 @backoffice_router.post("/jobs/send-booking-sms-reminders")
 async def send_booking_sms_reminders(
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, int]:
     return {"sent": await booking_sms_notification_service.send_due_booking_reminders(session)}

@@ -1,6 +1,15 @@
-"""Bound storefront JSON before FastAPI buffers or parses an untrusted body."""
+"""Admit credential requests and bound request bodies before FastAPI parses them."""
+from fastapi import HTTPException, Request
+
+from starlette._utils import get_route_path
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+from app.services.shop_ingress_limits import (
+    admit_backoffice_login,
+    admit_master_registration,
+    admit_registration_verification_source,
+)
 
 
 class ShopRequestSizeMiddleware:
@@ -9,34 +18,51 @@ class ShopRequestSizeMiddleware:
         self.max_bytes = max_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        path = scope.get('path', '')
-        protected = any(path.startswith('/api/v1/public/' + part) for part in (
-            'customers', 'orders', 'feedback', 'products', 'checkout-reminders',
-        ))
-        if scope['type'] != 'http' or scope['method'] not in {'POST', 'PATCH', 'PUT'} or not protected:
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        response = JSONResponse({'detail': 'Request body exceeds 64 KiB'}, status_code=413)
+        path = get_route_path(scope)
+        registration = path.rstrip("/") == "/api/v1/public/master-registrations"
+        login = path.rstrip("/") == "/api/v1/backoffice/auth/login"
+        verification = path.startswith("/api/v1/public/master-registrations/email-verifications/")
+        protected = registration or login or verification or any(path.startswith('/api/v1/public/' + part) for part in (
+            'customers', 'orders', 'feedback', 'products', 'checkout-reminders',
+        ))
+        if scope['method'] not in {'POST', 'PATCH', 'PUT'} or not protected:
+            await self.app(scope, receive, send)
+            return
+        credential_admission = (
+            admit_master_registration if registration else
+            admit_registration_verification_source if verification else
+            admit_backoffice_login if login else None
+        )
+        if credential_admission and scope["method"] == "POST":
+            try:
+                await credential_admission(Request(scope))
+            except HTTPException as exc:
+                await JSONResponse({"detail": exc.detail}, exc.status_code, headers=exc.headers)(scope, receive, send)
+                return
+        limit = (10 * 1024 * 1024 + 65536) if registration else 1024 if verification else 8192 if login else self.max_bytes
+        detail = "Request body too large" if registration or login or verification else "Request body exceeds 64 KiB"
+        response = JSONResponse({"detail": detail}, status_code=413)
         headers = dict(scope.get('headers', []))
         try:
             declared = int(headers.get(b'content-length', b'0'))
         except ValueError:
             declared = 0
-        if declared > self.max_bytes:
+        if declared > limit:
             await response(scope, receive, send)
             return
-        chunks = []
-        size = 0
+        body = bytearray()
         while True:
             message = await receive()
             if message['type'] == 'http.disconnect':
                 return
             chunk = message.get('body', b'')
-            size += len(chunk)
-            if size > self.max_bytes:
+            if len(body) + len(chunk) > limit:
                 await response(scope, receive, send)
                 return
-            chunks.append(chunk)
+            body.extend(chunk)
             if not message.get('more_body', False):
                 break
         delivered = False
@@ -45,7 +71,9 @@ class ShopRequestSizeMiddleware:
             nonlocal delivered
             if not delivered:
                 delivered = True
-                return {'type': 'http.request', 'body': b''.join(chunks), 'more_body': False}
+                message = {'type': 'http.request', 'body': bytes(body), 'more_body': False}
+                body.clear()
+                return message
             return await receive()
 
         await self.app(scope, replay, send)

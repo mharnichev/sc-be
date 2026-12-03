@@ -72,7 +72,7 @@ async def read_detail(booking, *, path="/masters/me/bookings/41", master=None, s
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("path", ["/masters/me/bookings/41", "/bookings/41"])
-async def test_completed_booking_can_be_read_with_service_customer_and_price_snapshots(completed_booking, path):
+async def test_barber_booking_detail_only_contains_booking_contact_context(completed_booking, path):
     response, _ = await read_detail(completed_booking, path=path, master=Master(id=7))
     assert response.status_code == 200
     value = response.json()
@@ -84,8 +84,11 @@ async def test_completed_booking_can_be_read_with_service_customer_and_price_sna
     assert value["services"][0]["name"] == "Haircut"
     assert value["services"][0]["price"] == 1000
     assert value["service_prices"] == {"23": 900}
-    assert value["customer"] == {"id": 19, "phone": "+380500000001", "email": "customer@example.com",
-                                 "name": "Test", "surname": "Customer"}
+    assert value["customer"] is None
+    assert value["customer_id"] is None
+    assert value["customer_email"] is None
+    assert value["customer_name"] == "Test Customer"
+    assert value["customer_phone"] == "+380500000001"
     assert value["customer_comment"] == "Saved note"
     assert (value["subtotal_amount"], value["discount_amount"], value["total_amount"]) == (900, 100, 800)
     assert value["promotion_code"] == "SAVE10"
@@ -147,4 +150,5 @@ async def test_superuser_can_read_any_completed_booking_without_linked_master(co
     assert response.json()["status"] == "completed"
     assert response.json()["master_id"] == 7
     assert response.json()["redirectedFromMasterId"] == 8
+    assert response.json()["customer"]["email"] == "customer@example.com"
     assert session.execute.await_count == 1
