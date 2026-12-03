@@ -1284,7 +1284,8 @@ async def create_my_time_block(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterTimeBlockResponse:
-    block = await service.create_time_block(session, current_master, payload)
+    calendar_master = await resolve_calendar_master(session, current_master)
+    block = await service.create_time_block(session, calendar_master, payload)
     return MasterTimeBlockResponse.model_validate(block)
 
 
@@ -1295,9 +1296,10 @@ async def list_my_time_blocks(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterTimeBlockResponse]:
+    calendar_master = await resolve_calendar_master(session, current_master)
     stmt = (
         select(MasterTimeBlock)
-        .where(MasterTimeBlock.master_id == current_master.id)
+        .where(MasterTimeBlock.master_id == calendar_master.id)
         .order_by(MasterTimeBlock.start_at.asc())
     )
     if (date_from is None) != (date_to is None):
@@ -1321,10 +1323,11 @@ async def delete_my_time_block(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
+    calendar_master = await resolve_calendar_master(session, current_master)
     block = await session.get(MasterTimeBlock, block_id)
     if not block:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Time block not found")
-    if block.master_id != current_master.id:
+    if block.master_id != calendar_master.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot delete another master's time block")
     await session.delete(block)
     await session.commit()
@@ -1338,7 +1341,8 @@ async def list_my_availability(
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterAvailabilityWindowResponse]:
     start_at, end_at = service.ensure_valid_interval(date_from, date_to)
-    windows = await service.list_availability_windows(session, current_master.id, start_at, end_at)
+    calendar_master = await resolve_calendar_master(session, current_master)
+    windows = await service.list_availability_windows(session, calendar_master.id, start_at, end_at)
     return [MasterAvailabilityWindowResponse.model_validate(item) for item in windows]
 
 
@@ -1352,7 +1356,8 @@ async def create_my_availability_days(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterAvailabilityWindowResponse]:
-    windows = await service.create_availability_days(session, current_master, payload.dates)
+    calendar_master = await resolve_calendar_master(session, current_master)
+    windows = await service.create_availability_days(session, calendar_master, payload.dates)
     return [MasterAvailabilityWindowResponse.model_validate(item) for item in windows]
 
 
@@ -1366,7 +1371,8 @@ async def create_my_availability_window(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterAvailabilityWindowResponse:
-    window = await service.create_availability_window(session, current_master, payload)
+    calendar_master = await resolve_calendar_master(session, current_master)
+    window = await service.create_availability_window(session, calendar_master, payload)
     return MasterAvailabilityWindowResponse.model_validate(window)
 
 
@@ -1376,10 +1382,11 @@ async def delete_my_availability_window(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
+    calendar_master = await resolve_calendar_master(session, current_master)
     window = await session.get(MasterAvailabilityWindow, window_id)
     if not window:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Availability window not found")
-    if window.master_id != current_master.id:
+    if window.master_id != calendar_master.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot delete another master's availability")
     await service.delete_availability_window(session, window, allow_booked=False)
 

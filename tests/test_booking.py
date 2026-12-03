@@ -3184,15 +3184,17 @@ async def test_barber_can_create_and_delete_own_time_blocks() -> None:
 
 
 @pytest.mark.anyio
-async def test_redirected_barber_creates_and_reads_own_schedule(
+async def test_redirected_barber_creates_and_reads_target_schedule(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source_master = SimpleNamespace(id=1, booking_redirect_master_id=2)
+    target_master = SimpleNamespace(id=2, booking_redirect_master_id=None)
     target_date = next_open_date()
     availability_start = datetime.combine(target_date, datetime.min.time(), tzinfo=KYIV_TZ).replace(hour=10)
 
-    async def fake_resolve_booking_master(*args, **kwargs):
-        pytest.fail("A barber schedule must not resolve to a different master")
+    async def fake_resolve_booking_master(_session, master_id, **_kwargs):
+        assert master_id == 1
+        return source_master, target_master
 
     monkeypatch.setattr(booking_routes.service, "resolve_booking_master", fake_resolve_booking_master)
 
@@ -3213,7 +3215,7 @@ async def test_redirected_barber_creates_and_reads_own_schedule(
     block_session = RecordingFakeSession(execute_values=[[
         MasterTimeBlock(
             id=block.id,
-            master_id=1,
+            master_id=2,
             start_at=block.start_at,
             end_at=block.end_at,
             reason=block.reason,
@@ -3229,16 +3231,17 @@ async def test_redirected_barber_creates_and_reads_own_schedule(
     )
 
     compiled = str(block_session.statements[0].compile(compile_kwargs={"literal_binds": True}))
-    assert block.master_id == 1
-    assert window.master_id == 1
-    assert listed_blocks[0].master_id == 1
-    assert "master_time_blocks.master_id = 1" in compiled
+    assert block.master_id == 2
+    assert window.master_id == 2
+    assert listed_blocks[0].master_id == 2
+    assert "master_time_blocks.master_id = 2" in compiled
 
 
 @pytest.mark.anyio
-async def test_inactive_redirected_barber_creates_own_schedule() -> None:
+async def test_inactive_redirected_barber_creates_schedule_on_active_target() -> None:
     source_master = SimpleNamespace(id=1, is_active=False, booking_redirect_master_id=2)
-    session = RecordingFakeSession()
+    target_master = SimpleNamespace(id=2, is_active=True, booking_redirect_master_id=None)
+    session = RecordingFakeSession(execute_values=[target_master])
 
     block = await booking_routes.create_my_time_block(
         payload=MasterTimeBlockCreate(start_at=at(12), end_at=at(13), reason="Lunch"),
@@ -3246,8 +3249,10 @@ async def test_inactive_redirected_barber_creates_own_schedule() -> None:
         session=session,
     )
 
-    assert block.master_id == 1
-    assert not session.statements
+    assert block.master_id == 2
+    query = str(session.statements[0].compile(compile_kwargs={"literal_binds": True}))
+    assert "masters.id = 2" in query
+    assert "masters.is_active IS true" in query
 
 
 @pytest.mark.anyio
