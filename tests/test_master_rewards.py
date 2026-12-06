@@ -7,9 +7,11 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
 from pydantic import ValidationError
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.api.v1.routes.master_rewards import router
 from app.core.database import get_db_session
@@ -19,6 +21,7 @@ from app.models.booking import Master
 from app.models.master_rewards import RewardEntry, RewardSettlement, RewardAllocation, RewardAudit, RewardOperation
 from app.models.order import Order, OrderItem, OrderHandover
 from app.models.product import Product
+from app.models.shop import ProductImage
 from app.schemas.master_rewards import PolicyCommand, EntryCommand, ReviewCommand, SettlementPreview, SettlementCommand
 from app.schemas.master_mono import MasterMonoCommand
 from app.schemas.order import OrderHandoverCreate
@@ -285,6 +288,117 @@ async def test_api_ownership_validation_private_cache_and_recovery(database,sale
         assert (await client.get(base+'/operations/'+admin['Idempotency-Key'],headers={'Authorization':'Bearer '+create_access_token('5')})).status_code==404
 
 
+async def test_api_entries_project_catalog_product_without_changing_reward_history(database, sale, tmp_path):
+    accrual_key = str(uuid4())
+    own_entry, accrual = await accrue(database, sale, key=accrual_key)
+    legacy_entry, _ = await accrue(database, await seed_sale(database))
+    missing_media, _ = await accrue(database, await seed_sale(database))
+    archived_entry, _ = await accrue(database, await seed_sale(database))
+    other_order_id, other_item_id, _ = await seed_sale(database)
+    async with database() as session:
+        other_master = await session.scalar(select(Master).where(Master.admin_user_id == 3))
+    other_entry, _ = await accrue(database, (other_order_id, other_item_id, other_master.id))
+
+    gallery_url = '/media/products/active.png'
+    legacy_url = '/media/products/legacy.png'
+    gallery_file = tmp_path / 'products' / 'active.png'
+    gallery_file.parent.mkdir()
+    Image.new('RGB', (8, 8), 'white').save(gallery_file)
+    async with database() as session:
+        product = await session.get(Product, own_entry['product_id'])
+        product.name = 'Updated catalog name'
+        product.price = Decimal('777.00')
+        product.purchase_unit_cost = Decimal('8.24')
+        product.attributes_json = {'staff_note': 'private-cost-note'}
+        product.short_description = '<p>Догляд <strong>для волосся</strong> &amp; бороди.</p><script>secret_script</script>'
+        product.description = '<p>Long description loses to the short one.</p>'
+        session.add_all([
+            ProductImage(product_id=product.id, image_url='https://cdn.example.test/inactive.webp', sort_order=0, is_active=False),
+            ProductImage(product_id=product.id, image_url='javascript:alert(1)', sort_order=1),
+            ProductImage(product_id=product.id, image_url='https://cdn.example.test:bad/image.png', sort_order=2),
+            ProductImage(product_id=product.id, image_url='/media/products/%2e%2e/staff-file.png', sort_order=3),
+            ProductImage(product_id=product.id, image_url='/media/unrelated.png', sort_order=4),
+            ProductImage(product_id=product.id, image_url=gallery_url, sort_order=5),
+        ])
+        legacy = await session.get(Product, legacy_entry['product_id'])
+        legacy.image_url = legacy_url
+        legacy.short_description = '<style>private-style</style>'
+        legacy.description = '<p>Перший рядок</p><p>Другий рядок</p><img src=x onerror=secret_event>'
+        missing = await session.get(Product, missing_media['product_id'])
+        missing.image_url = '//untrusted.example.test/image.png'
+        archived = await session.get(Product, archived_entry['product_id'])
+        archived.is_active = False
+        archived.image_url = gallery_url
+        archived.description = '<p>Archived catalog description</p>'
+        await session.commit()
+
+    async with database() as session:
+        # Production foreign keys forbid hard deletion of a sold product.
+        with pytest.raises(IntegrityError):
+            await session.execute(delete(Product).where(Product.id == archived_entry['product_id']))
+        await session.rollback()
+        operations_before = (await session.scalars(select(RewardOperation.response).order_by(RewardOperation.id))).all()
+
+    app = FastAPI()
+    app.include_router(router, prefix='/api/v1/backoffice')
+    app.mount('/media', StaticFiles(directory=tmp_path))
+
+    async def dependency():
+        async with database() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = dependency
+    base = '/api/v1/backoffice/master-rewards'
+    admin = {'Authorization': 'Bearer ' + create_access_token('1')}
+    master = {'Authorization': 'Bearer ' + create_access_token('2')}
+    other = {'Authorization': 'Bearer ' + create_access_token('3')}
+    expected_projection = {
+        own_entry['id']: (gallery_url, 'Догляд для волосся & бороди.'),
+        legacy_entry['id']: (legacy_url, 'Перший рядок Другий рядок'),
+        missing_media['id']: (None, None),
+        archived_entry['id']: (None, None),
+    }
+    snapshots = {entry['id']: entry for entry in (own_entry, legacy_entry, missing_media, archived_entry)}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://mock.test') as client:
+        for path, headers, params in (
+            ('/entries', admin, {'master_id': sale[2]}),
+            ('/me/entries', master, {'master_id': other_master.id}),
+        ):
+            response = await client.get(base + path, headers=headers, params=params)
+            assert response.status_code == 200
+            assert response.headers['Cache-Control'] == 'private, no-store'
+            assert response.json()['total'] == len(snapshots)
+            assert {entry['id'] for entry in response.json()['items']} == snapshots.keys()
+            for entry in response.json()['items']:
+                image_url, description = expected_projection[entry['id']]
+                assert entry.pop('product_image_url') == image_url
+                assert entry.pop('product_description') == description
+                for timestamp in ('sold_at', 'created_at'):
+                    entry[timestamp] = datetime.fromisoformat(entry[timestamp]).isoformat()
+                assert entry == snapshots[entry['id']]
+        response = await client.get(base + '/me/entries', headers=other)
+        assert response.status_code == 200
+        assert [entry['id'] for entry in response.json()['items']] == [other_entry['id']]
+        assert (await client.get(base + '/entries', headers=master)).status_code == 403
+        assert (await client.get(base + '/me/entries')).status_code == 401
+        image = await client.get(gallery_url)
+        assert image.status_code == 200 and image.headers['content-type'] == 'image/png'
+        assert image.content == gallery_file.read_bytes()
+        replay = await client.post(base + '/entries', json=accrual.model_dump(mode='json'),
+                                   headers={**admin, 'Idempotency-Key': accrual_key})
+        assert replay.status_code == 201
+        assert 'product_image_url' not in replay.json() and 'product_description' not in replay.json()
+
+    async with database() as session:
+        operations_after = (await session.scalars(select(RewardOperation.response).order_by(RewardOperation.id))).all()
+        assert operations_after == operations_before
+        persisted = await session.get(RewardEntry, own_entry['id'])
+        assert (persisted.product_name, persisted.base_minor, persisted.reward_minor, persisted.revision) == (
+            'Synthetic cosmetic', 10000, 1250, 1,
+        )
+
+
 def test_exact_rounding_and_strict_confirmation():
     assert service.reward(5,5000)==3
     assert service.reward(15,3333)==5
@@ -405,10 +519,12 @@ async def test_downgrade_refuses_private_history(database,sale):
     from alembic import command as migration
     from alembic.config import Config
     await accrue(database,sale)
+    async with database() as session:
+        original_revision = await session.scalar(text('SELECT version_num FROM alembic_version'))
     with pytest.raises(RuntimeError,match='Private reward history'):
         await asyncio.to_thread(migration.downgrade,Config('alembic.ini'),'0143_auto_checkout_checkpoint')
     async with database() as session:
-        assert await session.scalar(text('SELECT version_num FROM alembic_version'))=='0144_master_rewards'
+        assert await session.scalar(text('SELECT version_num FROM alembic_version')) == original_revision
         assert await session.scalar(select(func.count()).select_from(RewardEntry))==1
 
 

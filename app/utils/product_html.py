@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from html.parser import HTMLParser
 
 import nh3
 
@@ -51,3 +52,31 @@ def sanitize_product_html(value: str | None) -> str | None:
     Response sanitization deliberately leaves the underlying ORM record untouched.
     """
     return None if value is None else _PRODUCT_HTML.clean(value)
+
+
+class _ProductDescriptionText(HTMLParser):
+    _BOUNDARIES = {'br', 'div', 'p', 'ul', 'ol', 'li', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre'}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._BOUNDARIES:
+            self.parts.append(' ')
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._BOUNDARIES:
+            self.parts.append(' ')
+
+
+def product_description_text(value: str | None) -> str | None:
+    if not value:
+        return None
+    parser = _ProductDescriptionText()
+    parser.feed(sanitize_product_html(value) or '')
+    parser.close()
+    return ' '.join(''.join(parser.parts).split())[:1000].rstrip() or None

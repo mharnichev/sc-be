@@ -94,6 +94,11 @@ class EntryView(BaseModel):
     status: Literal['pending', 'needs_review', 'transferred']
 
 
+class EntryListItem(EntryView):
+    product_image_url: str | None = None
+    product_description: str | None = None
+
+
 class SettlementView(BaseModel):
     id: int
     master_id: int

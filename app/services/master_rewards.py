@@ -1,22 +1,28 @@
 """Manual, private bookkeeping. No provider calls, jobs or sale mutation."""
 import hashlib
 import json
+import re
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from urllib.parse import unquote, urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import func, select, text
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 from sqlalchemy.exc import IntegrityError
 
+from app.core.config import settings
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.fiscal import ReturnRecord
 from app.models.master_rewards import RewardPolicy, RewardEntry, RewardSettlement, RewardAllocation, RewardAudit, RewardOperation
 from app.models.order import Order, OrderItem, OrderStatus
+from app.models.product import Product
+from app.services.catalog_assembly import product_image_urls
+from app.utils.product_html import product_description_text
 
 
 def fail(code, status=409):
@@ -140,6 +146,44 @@ async def entry_view(session, row):
     result.update(currency='UAH', settlement_id=settlement_id,
         status='transferred' if settlement_id else 'needs_review' if row.needs_review else 'pending')
     return jsonable_encoder(result)
+
+
+def _is_browser_image_url(value: str) -> bool:
+    if re.search(r'[\x00-\x20\x7f\\]', value):
+        return False
+    try:
+        url = urlsplit(value)
+        if url.scheme in {'http', 'https'}:
+            port = url.port
+            return (bool(url.hostname) and url.username is None and url.password is None
+                    and (port is None or port > 0))
+    except ValueError:
+        return False
+    media_prefix = settings.upload_url_prefix.rstrip('/') + '/products/'
+    path = unquote(url.path)
+    return (
+        value.startswith(media_prefix) and not url.netloc and path.startswith(media_prefix)
+        and '..' not in path.split('/') and '\\' not in path
+    )
+
+
+async def _entry_catalog(session, product_ids: set[int]) -> dict[int, dict[str, str | None]]:
+    products = (await session.scalars(
+        select(Product)
+        .options(
+            load_only(Product.id, Product.image_url, Product.attributes_json, Product.short_description, Product.description),
+            selectinload(Product.images),
+            selectinload(Product.image_variants),
+        )
+        .where(Product.id.in_(product_ids), Product.is_active.is_(True))
+    )).all()
+    return {
+        product.id: {
+            'product_image_url': next((url for url in product_image_urls(product) if _is_browser_image_url(url)), None),
+            'product_description': product_description_text(product.short_description) or product_description_text(product.description),
+        }
+        for product in products
+    }
 
 
 async def settlement_view(session, row):
@@ -304,7 +348,12 @@ async def listing(session, actor, *, settlements=False, own=False, master_id=Non
     count = await session.scalar(select(func.count()).select_from(stmt.subquery()))
     rows = (await session.scalars(stmt.order_by(model.id.desc()).limit(page_size).offset((page-1)*page_size))).all()
     view = settlement_view if settlements else entry_view
-    return dict(items=[await view(session, row) for row in rows], total=count, page=page, page_size=page_size)
+    items = [await view(session, row) for row in rows]
+    if items and not settlements:
+        catalog = await _entry_catalog(session, {item['product_id'] for item in items})
+        for item in items:
+            item.update(catalog.get(item['product_id'], {}))
+    return dict(items=items, total=count, page=page, page_size=page_size)
 
 
 async def summary(session, actor, *, own=False, master_id=None, date_from=None, date_to=None):
