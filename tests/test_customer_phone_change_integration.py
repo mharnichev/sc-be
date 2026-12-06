@@ -64,6 +64,56 @@ async def seed_otp(database, *, phone=NEW, expired=False):
 
 
 @pytest.mark.anyio
+async def test_customer_deactivation_revokes_tokens_through_reactivation(database):
+    owner_id, current, other = await seed_owner(database)
+    async with AsyncClient(transport=ASGITransport(app=http_app(database)), base_url="http://test") as client:
+        assert (await client.get("/customers/me", headers=bearer(current))).status_code == 200
+        response = await client.put(f"/admin/customers/{owner_id}", json={"is_active": False})
+        assert response.status_code == 200, response.text
+        for token in (current, other):
+            assert (await client.get("/customers/me", headers=bearer(token))).status_code == 401
+        await seed_otp(database, phone=OLD)
+        refused = await client.post("/customers/auth/verify-otp", json={"phone": OLD, "otp_code": CODE})
+        assert refused.status_code == 401
+        assert "access_token" not in refused.json()
+
+        async with database() as session:
+            customer = await session.get(Customer, owner_id)
+            assert customer is not None
+            assert customer.is_active is False
+            assert customer.session_version == 1
+            assert customer.retained_access_token_hash is None
+
+        response = await client.put(f"/admin/customers/{owner_id}", json={"is_active": True})
+        assert response.status_code == 200, response.text
+        assert (await client.get("/customers/me", headers=bearer(current))).status_code == 401
+        async with database() as session:
+            customer = await session.get(Customer, owner_id)
+            fresh = CustomerAuthService().issue_access_token(customer)
+        assert (await client.get("/customers/me", headers=bearer(fresh))).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_soft_delete_with_order_history_revokes_customer_tokens(database):
+    owner_id, token, _ = await seed_owner(database)
+    async with database() as session:
+        session.add(Order(customer_id=owner_id, customer_name="Owner", total_amount=Decimal("1.00")))
+        await session.commit()
+
+    async with AsyncClient(transport=ASGITransport(app=http_app(database)), base_url="http://test") as client:
+        response = await client.delete(f"/admin/customers/{owner_id}")
+        assert response.status_code == 204, response.text
+        assert (await client.get("/customers/me", headers=bearer(token))).status_code == 401
+
+    async with database() as session:
+        customer = await session.get(Customer, owner_id)
+        assert customer is not None
+        assert customer.is_active is False
+        assert customer.session_version == 1
+        assert customer.retained_access_token_hash is None
+
+
+@pytest.mark.anyio
 async def test_phone_change_proof_retains_only_current_jwt_and_revokes_old_activity(database, monkeypatch):
     owner_id, current, other = await seed_owner(database)
     assert current != other
