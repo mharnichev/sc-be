@@ -2,15 +2,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import secrets
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.core.security import JWTError, create_scoped_token, decode_token, verify_password
+from app.models.account_session import AccountSession
 from app.models.admin_user import AdminUser
+from app.services.account_sessions import ADMIN_REFRESH
+from app.utils.customer_sessions import session_version, token_hash
 
 
 ADMIN_ACCESS_SCOPE = "admin"
@@ -19,8 +23,11 @@ DUMMY_PASSWORD_HASH = "$2b$12$2zBu8eiWq1BITlfGoGO9RerWvWbE4pkbUjaOiQh7v0SjF10mil
 
 
 def login_failed() -> HTTPException:
-    return HTTPException(status_code=401, detail="Incorrect email or password",
-                         headers={"WWW-Authenticate": "Bearer"})
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Incorrect email or password",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 @dataclass(frozen=True)
@@ -64,39 +71,63 @@ class AuthService:
                 subject=user.id,
                 scope=ADMIN_ACCESS_SCOPE,
                 expires_at=access_expires_at,
-                session_version=user.session_version or 0,
+                session_version=session_version(user),
             ),
             refresh_token=create_scoped_token(
                 subject=user.id,
                 scope=ADMIN_REFRESH_SCOPE,
                 expires_at=session_expires_at,
-                session_version=user.session_version or 0,
+                token_id=secrets.token_urlsafe(24),
+                session_version=session_version(user),
             ),
         )
 
     def issue_access_token(self, user: AdminUser) -> str:
         return self.issue_token_pair(user).access_token
 
+    async def open_api_session(self, session: AsyncSession, user: AdminUser) -> TokenPair:
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(days=settings.backoffice_refresh_token_expire_days)
+        tokens = self.issue_token_pair(user, session_expires_at=expires_at)
+        await session.execute(delete(AccountSession).where(AccountSession.expires_at <= now))
+        session.add(AccountSession(
+            token_hash=token_hash(tokens.refresh_token),
+            kind=ADMIN_REFRESH,
+            admin_id=user.id,
+            principal_version=session_version(user),
+            expires_at=expires_at,
+        ))
+        await session.commit()
+        return tokens
+
     async def refresh_token_pair(self, session: AsyncSession, refresh_token: str) -> TokenPair:
         try:
             payload = decode_token(refresh_token)
-        except JWTError:
-            raise self._credentials_exception()
-
-        if payload.get("scope") != ADMIN_REFRESH_SCOPE:
-            raise self._credentials_exception()
-
-        try:
             user_id = int(payload.get("sub"))
-            session_expires_at = datetime.fromtimestamp(int(payload["exp"]), tz=UTC)
-        except (TypeError, ValueError, KeyError):
+        except (JWTError, TypeError, ValueError):
+            raise self._credentials_exception() from None
+        if payload.get("scope") != ADMIN_REFRESH_SCOPE or not payload.get("jti"):
             raise self._credentials_exception()
 
-        user = await session.get(AdminUser, user_id)
-        if not user or not user.is_active or payload.get("sv", 0) != (user.session_version or 0):
+        refresh = await session.scalar(select(AccountSession).where(
+            AccountSession.token_hash == token_hash(refresh_token),
+            AccountSession.kind == ADMIN_REFRESH,
+            AccountSession.admin_id == user_id,
+            AccountSession.expires_at > datetime.now(UTC),
+        ).with_for_update())
+        user = await session.get(AdminUser, user_id) if refresh is not None else None
+        current_version = session_version(user) if user is not None else None
+        if (
+            user is None
+            or not user.is_active
+            or payload.get("sv", 0) != current_version
+            or refresh.principal_version != current_version
+        ):
             raise self._credentials_exception()
-
-        return self.issue_token_pair(user, session_expires_at=session_expires_at)
+        tokens = self.issue_token_pair(user, session_expires_at=refresh.expires_at)
+        refresh.token_hash = token_hash(tokens.refresh_token)
+        await session.commit()
+        return tokens
 
     def _credentials_exception(self) -> HTTPException:
         return HTTPException(

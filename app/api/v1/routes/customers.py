@@ -2,16 +2,19 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import asc, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db_session
-from app.dependencies.auth import customer_bearer_scheme, get_current_admin_user, get_current_customer, get_superuser
+from app.dependencies.auth import (
+    customer_bearer_scheme, get_current_admin_user, get_current_customer, get_customer_browser_session, get_superuser,
+)
 from app.dependencies.common import PaginationDep, parse_optional_bool_query
 from app.models.customer import Customer
+from app.models.account_session import AccountSession
 from app.models.messaging import ClientCommunicationPreference
 from app.models.booking import BarberService, Booking, BookingServiceItem, BookingStatus, Master
 from app.models.order import Order
@@ -28,6 +31,7 @@ from app.schemas.auth import (
     CustomerProfileUpdate,
     PublicCustomerProfileUpdate,
     CustomerResponse,
+    CustomerSessionResponse,
     CustomerSummaryResponse,
     CustomerUpdate,
 )
@@ -36,6 +40,7 @@ from app.schemas.booking import BookingBackofficeResponse, CustomerBookingStatsI
 from app.schemas.order import OrderSummaryResponse
 from app.schemas.shop import CartItemCreate, CartItemResponse, WishlistItemCreate, WishlistItemResponse
 from app.services.customer_auth import CustomerAuthService
+from app.services.account_sessions import CUSTOMER_COOKIE, end_browser_session, no_store, require_browser_origin, start_browser_session
 from app.services.shop_ingress_limits import admit_shop_ingress, admit_shop_subject
 from app.services.catalog_assembly import build_shop_product_response, review_stats as _review_stats
 from app.services.catalog_visibility import CatalogVisibility
@@ -75,9 +80,11 @@ async def request_customer_otp(
 @public_router.post("/auth/verify-otp", response_model=CustomerAuthResponse, dependencies=[Depends(admit_otp_verify)])
 async def verify_customer_otp(
     payload: CustomerOtpVerifyRequest,
+    response: Response,
     session: AsyncSession = Depends(get_db_session),
 ) -> CustomerAuthResponse:
     result = await service.verify_otp(session, payload.phone, payload.otp_code)
+    no_store(response)
     return CustomerAuthResponse(
         access_token=result.access_token,
         customer=CustomerResponse.model_validate(result.customer),
@@ -86,8 +93,31 @@ async def verify_customer_otp(
     )
 
 
+@public_router.post("/auth/verify-session", response_model=CustomerSessionResponse,
+                    dependencies=[Depends(require_browser_origin), Depends(admit_otp_verify)])
+async def verify_customer_session(
+    payload: CustomerOtpVerifyRequest, request: Request, response: Response,
+    session: AsyncSession = Depends(get_db_session),
+) -> CustomerSessionResponse:
+    result = await service.verify_otp(session, payload.phone, payload.otp_code, commit=False)
+    await start_browser_session(session, request, response, cookie=CUSTOMER_COOKIE, user=result.customer)
+    return CustomerSessionResponse(
+        customer=CustomerResponse.model_validate(result.customer),
+        is_new_customer=result.is_new_customer,
+        attempts_left_today=result.attempts_left_today,
+    )
+
+
+@public_router.post("/auth/logout", status_code=204, dependencies=[Depends(require_browser_origin)])
+async def customer_logout(
+    request: Request, response: Response, session: AsyncSession = Depends(get_db_session),
+) -> None:
+    await end_browser_session(session, request, response, CUSTOMER_COOKIE)
+
+
 @public_router.get("/me", response_model=CustomerResponse)
-async def customer_me(current_customer: Customer = Depends(get_current_customer)) -> CustomerResponse:
+async def customer_me(response: Response, current_customer: Customer = Depends(get_current_customer)) -> CustomerResponse:
+    no_store(response)
     return CustomerResponse.model_validate(current_customer)
 
 
@@ -114,8 +144,17 @@ async def request_phone_change(payload: CustomerOtpRequest, current_customer: Cu
 
 
 @public_router.post("/me/phone-change/confirm", response_model=CustomerResponse, dependencies=[Depends(admit_otp_verify)])
-async def confirm_phone_change(payload: CustomerPhoneChangeConfirm, current_customer: Customer = Depends(get_current_customer), credentials: HTTPAuthorizationCredentials = Depends(customer_bearer_scheme), session: AsyncSession = Depends(get_db_session)) -> CustomerResponse:
-    customer = await service.confirm_phone_change(session, current_customer, payload.phone, payload.otp_code, credentials.credentials)
+async def confirm_phone_change(
+    payload: CustomerPhoneChangeConfirm,
+    current_customer: Customer = Depends(get_current_customer),
+    credentials: HTTPAuthorizationCredentials | None = Depends(customer_bearer_scheme),
+    browser: AccountSession | None = Depends(get_customer_browser_session),
+    session: AsyncSession = Depends(get_db_session),
+) -> CustomerResponse:
+    customer = await service.confirm_phone_change(
+        session, current_customer, payload.phone, payload.otp_code,
+        credentials.credentials if credentials else None, browser_session=browser,
+    )
     return CustomerResponse.model_validate(customer)
 
 

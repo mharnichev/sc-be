@@ -18,10 +18,12 @@ from app.core.security import (
     verify_otp_code,
 )
 from app.models.customer import Customer
+from app.models.account_session import AccountSession
 from app.models.customer_otp_code import CustomerOtpCode
 from app.models.booking import Booking
 from app.models.order import Order
 from app.models.messaging import MessageRecipient
+from app.services.account_sessions import CUSTOMER_BROWSER
 from app.services.sms import SmsService
 from app.services.sms_queue import SmsQueuePending, use_sms_context
 from app.utils.booking_identity import canonical_booking_phone, phone_aliases
@@ -117,7 +119,7 @@ class CustomerAuthService:
             debug_otp_code=code if settings.app_env in {"local", "development"} else None,
         )
 
-    async def verify_otp(self, session: AsyncSession, phone: str, otp_code: str) -> OtpVerifyResult:
+    async def verify_otp(self, session: AsyncSession, phone: str, otp_code: str, *, commit: bool = True) -> OtpVerifyResult:
         normalized_phone = self.normalize_phone(phone)
         await session.execute(select(func.pg_advisory_xact_lock(
             func.hashtextextended(f"customer-otp-verify:{normalized_phone}", 0),
@@ -170,7 +172,10 @@ class CustomerAuthService:
             customer.last_login_at = now
 
         access_token = self.issue_access_token(customer)
-        await session.commit()
+        if commit:
+            await session.commit()
+        else:
+            await session.flush()
         await session.refresh(customer)
 
         return OtpVerifyResult(
@@ -201,7 +206,10 @@ class CustomerAuthService:
         if other is not None:
             raise HTTPException(status_code=409, detail="Phone is already associated with another customer")
 
-    async def confirm_phone_change(self, session: AsyncSession, customer: Customer, phone: str, otp_code: str, current_token: str) -> Customer:
+    async def confirm_phone_change(
+        self, session: AsyncSession, customer: Customer, phone: str, otp_code: str,
+        current_token: str | None, *, browser_session: AccountSession | None = None,
+    ) -> Customer:
         target = canonical_booking_phone(self.normalize_phone(phone))
         await session.execute(select(func.pg_advisory_xact_lock(
             func.hashtextextended(f"customer-otp-verify:{target}", 0),
@@ -210,7 +218,19 @@ class CustomerAuthService:
         await self._lock_phone_identity(session, target)
         customer = (await session.execute(select(Customer).where(Customer.id == customer.id)
             .with_for_update(key_share=True).execution_options(populate_existing=True))).scalar_one_or_none()
-        if customer is None or not customer_token_allowed(customer, current_token):
+        if customer is None or not customer.is_active:
+            raise HTTPException(status_code=401, detail="Could not validate credentials")
+        if browser_session is not None:
+            browser_session = await session.scalar(select(AccountSession).where(
+                AccountSession.token_hash == browser_session.token_hash,
+                AccountSession.kind == CUSTOMER_BROWSER,
+                AccountSession.customer_id == customer.id,
+                AccountSession.principal_version == session_version(customer),
+                AccountSession.expires_at > datetime.now(UTC),
+            ).with_for_update().execution_options(populate_existing=True))
+            if browser_session is None:
+                raise HTTPException(status_code=401, detail="Could not validate credentials")
+        elif not current_token or not customer_token_allowed(customer, current_token):
             raise HTTPException(status_code=401, detail="Could not validate credentials")
         if target == canonical_booking_phone(customer.phone):
             raise HTTPException(status_code=409, detail="The new phone must differ from the current phone")
@@ -231,7 +251,11 @@ class CustomerAuthService:
         customer.phone = target
         customer.phone_verified_at = now
         customer.session_version = session_version(customer) + 1
-        customer.retained_access_token_hash = token_hash(current_token)
+        if browser_session is not None:
+            browser_session.principal_version = customer.session_version
+            customer.retained_access_token_hash = None
+        else:
+            customer.retained_access_token_hash = token_hash(current_token)
         try:
             await session.commit()
         except IntegrityError as exc:

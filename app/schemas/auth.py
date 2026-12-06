@@ -22,7 +22,12 @@ class BackofficeTokenResponse(TokenResponse):
 
 
 class RefreshTokenRequest(BaseModel):
-    refresh_token: str = Field(min_length=1, max_length=4096)
+    refresh_token: str = Field(min_length=1, max_length=2048)
+
+
+class BackofficeBrowserLogin(BaseModel):
+    username: str = Field(min_length=1, max_length=255)
+    password: str = Field(min_length=1, max_length=1024)
 
 
 class AdminUserResponse(TimestampedResponse):
@@ -176,7 +181,11 @@ class CustomerCreate(BaseModel):
     is_active: bool = True
 
 
-class CustomerAuthResponse(TokenResponse):
+class CustomerSessionResponse(BaseModel):
     customer: CustomerResponse
     is_new_customer: bool
     attempts_left_today: int
+
+
+class CustomerAuthResponse(CustomerSessionResponse, TokenResponse):
+    pass

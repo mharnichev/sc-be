@@ -455,8 +455,11 @@ curl -X POST http://localhost:8000/api/v1/backoffice/auth/login \
 ```
 
 Use the returned `access_token` in the `Authorization: Bearer <token>` header for backoffice routes. When it expires,
-send the returned `refresh_token` to `POST /api/v1/backoffice/auth/refresh` to receive a new token pair. After the
-refresh token expires, the user must log in again.
+send the current `refresh_token` to `POST /api/v1/backoffice/auth/refresh` and replace both tokens with the returned pair.
+Each refresh token works once. After an old session token expires or fails refresh, sign in again.
+
+The browser UI signs in with `POST /api/v1/backoffice/auth/session` and signs out with `DELETE` on the same route.
+Both require the browser's same-origin request. The browser uses its secure session cookie to read `/me`.
 
 Fetch the current backoffice user:
 

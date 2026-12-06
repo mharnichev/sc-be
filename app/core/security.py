@@ -28,7 +28,7 @@ def create_access_token(subject: str | Any, expires_delta: timedelta | None = No
     expire = datetime.now(UTC) + (
         expires_delta or timedelta(minutes=settings.access_token_expire_minutes)
     )
-    payload = {"sub": str(subject), "exp": expire}
+    payload = {"sub": str(subject), "scope": "admin", "exp": expire}
     return jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
 
 

@@ -23,9 +23,13 @@ class ShopRequestSizeMiddleware:
             return
         path = get_route_path(scope)
         registration = path.rstrip("/") == "/api/v1/public/master-registrations"
-        login = path.rstrip("/") == "/api/v1/backoffice/auth/login"
+        backoffice_auth = path.startswith("/api/v1/backoffice/auth/")
+        backoffice_sign_in = path.rstrip("/") in {
+            "/api/v1/backoffice/auth/login",
+            "/api/v1/backoffice/auth/session",
+        }
         verification = path.startswith("/api/v1/public/master-registrations/email-verifications/")
-        protected = registration or login or verification or any(path.startswith('/api/v1/public/' + part) for part in (
+        protected = registration or backoffice_auth or verification or any(path.startswith('/api/v1/public/' + part) for part in (
             'customers', 'orders', 'feedback', 'products', 'checkout-reminders',
         ))
         if scope['method'] not in {'POST', 'PATCH', 'PUT'} or not protected:
@@ -34,7 +38,7 @@ class ShopRequestSizeMiddleware:
         credential_admission = (
             admit_master_registration if registration else
             admit_registration_verification_source if verification else
-            admit_backoffice_login if login else None
+            admit_backoffice_login if backoffice_sign_in else None
         )
         if credential_admission and scope["method"] == "POST":
             try:
@@ -42,8 +46,8 @@ class ShopRequestSizeMiddleware:
             except HTTPException as exc:
                 await JSONResponse({"detail": exc.detail}, exc.status_code, headers=exc.headers)(scope, receive, send)
                 return
-        limit = (10 * 1024 * 1024 + 65536) if registration else 1024 if verification else 8192 if login else self.max_bytes
-        detail = "Request body too large" if registration or login or verification else "Request body exceeds 64 KiB"
+        limit = (10 * 1024 * 1024 + 65536) if registration else 1024 if verification else 8192 if backoffice_auth else self.max_bytes
+        detail = "Request body too large" if registration or backoffice_auth or verification else "Request body exceeds 64 KiB"
         response = JSONResponse({"detail": detail}, status_code=413)
         headers = dict(scope.get('headers', []))
         try:

@@ -12,6 +12,7 @@ from app.models.sms_queue import SmsQueueJob, SmsAccountThrottle
 from app.models.segment import CustomerSegment
 from app.models.campaign_run import CampaignRun
 from app.models.admin_user import AdminUser
+from app.models.account_session import AccountSession
 from app.models.analytics import AnalyticsTrackingMarker
 from app.models.blog import BlogBrevoSyncJob, BlogSubscription, BlogSubscriptionEvent
 from app.models.booking import (
@@ -92,6 +93,7 @@ all_models = [
     CustomerSegment,
     CampaignRun,
     AdminUser,
+    AccountSession,
     AnalyticsTrackingMarker,
     BlogSubscription,
     BlogSubscriptionEvent,
