@@ -31,6 +31,15 @@ from app.models.order import Order, OrderItem, OrderStatus, ProcurementStatus
 from app.models.product import Product
 
 
+def outstanding_procurement_filters(statuses: Iterable[ProcurementStatus] | None = None):
+    wanted = tuple(statuses or (ProcurementStatus.to_order, ProcurementStatus.ordered))
+    return (
+        OrderItem.procurement_status.in_(wanted),
+        OrderItem.quantity_to_order > OrderItem.quantity_received_for_order,
+        Order.status.not_in((OrderStatus.cancelled, OrderStatus.completed)),
+    )
+
+
 def normalize_barcode(value: str | None) -> str | None:
     """Validate without altering scanner text, including leading zeroes."""
     if value is None:
@@ -40,6 +49,19 @@ def normalize_barcode(value: str | None) -> str | None:
     if len(value) > 64:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Barcode is too long")
     return value
+
+
+def _equivalent_upc_barcode(barcode: str) -> str | None:
+    """Return the other representation of a valid UPC-A barcode."""
+    upc = barcode[1:] if len(barcode) == 13 and barcode.startswith("0") else barcode
+    if len(upc) != 12 or not upc.isascii() or not upc.isdecimal():
+        return None
+
+    digits = [int(digit) for digit in upc]
+    total = 3 * sum(digits[::2]) + sum(digits[1::2])
+    if total % 10:
+        return None
+    return f"0{upc}" if barcode == upc else upc
 
 
 def _bad_request(detail: str) -> HTTPException:
@@ -155,9 +177,16 @@ class InventoryService:
         normalized = normalize_barcode(barcode)
         if normalized is None:
             raise _bad_request("Barcode is required")
-        product = (
-            await session.execute(select(Product).options(selectinload(Product.brand), selectinload(Product.images), selectinload(Product.image_variants)).where(Product.barcode == normalized))
-        ).scalar_one_or_none()
+        stmt = select(Product).options(
+            selectinload(Product.brand),
+            selectinload(Product.images),
+            selectinload(Product.image_variants),
+        )
+        product = (await session.execute(stmt.where(Product.barcode == normalized))).scalar_one_or_none()
+        if product is None:
+            alternate = _equivalent_upc_barcode(normalized)
+            if alternate is not None:
+                product = (await session.execute(stmt.where(Product.barcode == alternate))).scalar_one_or_none()
         if product is None:
             raise _not_found("Product not found")
         return product
@@ -277,16 +306,11 @@ class InventoryService:
         session: AsyncSession,
         statuses: Iterable[ProcurementStatus] | None = None,
     ) -> list[dict[str, Any]]:
-        wanted = tuple(statuses or (ProcurementStatus.to_order, ProcurementStatus.ordered))
         stmt = (
             select(OrderItem, Product)
             .join(Product, Product.id == OrderItem.product_id)
             .join(Order, Order.id == OrderItem.order_id)
-            .where(
-                OrderItem.procurement_status.in_(wanted),
-                OrderItem.quantity_to_order > OrderItem.quantity_received_for_order,
-                Order.status.not_in((OrderStatus.cancelled, OrderStatus.completed)),
-            )
+            .where(*outstanding_procurement_filters(statuses))
             .order_by(Product.name.asc(), OrderItem.order_id.asc(), OrderItem.id.asc())
         )
         grouped: dict[int, dict[str, Any]] = {}

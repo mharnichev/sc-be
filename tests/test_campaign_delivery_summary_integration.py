@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from app.api.v1.routes.messaging import backoffice_router
 from app.core.database import get_db_session
 from app.dependencies.auth import get_current_admin_user
+from app.models.admin_user import AdminUser
 from app.models.messaging import MessageLog, MessageDeliveryStatus, MessageChannel
 from tests.test_campaign_offers_integration import setup_offer
 from tests.test_segments_integration import database, anyio_backend
@@ -32,7 +33,7 @@ async def test_delivery_summary_and_full_event_history(database):
         async with database() as session:
             yield session
     app.dependency_overrides[get_db_session] = db
-    app.dependency_overrides[get_current_admin_user] = lambda: object()
+    app.dependency_overrides[get_current_admin_user] = lambda: AdminUser(is_superuser=True)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
         url = f'/messaging/campaigns/{campaign_id}/logs'
         summary = await client.get(url)

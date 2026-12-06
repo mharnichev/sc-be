@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from functools import cache
+from typing import Literal
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
@@ -119,12 +120,16 @@ class ShopPromotionService:
         *,
         category_parents: dict[int, int | None],
         at: datetime | None = None,
-        barbershop_pricing: bool = False,
+        barbershop_pricing: bool | Literal["supplier"] = False,
     ) -> ShopPriceResult:
         """Return the single winning discount using the shared conflict semantics."""
         at = at or datetime.now(SHOP_PROMOTION_TIMEZONE)
+        base_price = (
+            product.effective_pos_price(barbershop_pricing=barbershop_pricing is True)
+            if barbershop_pricing else product.effective_shop_price
+        )
         return cls._best_price(
-            Decimal(product.barbershop_price if barbershop_pricing else product.effective_shop_price),
+            Decimal(base_price),
             (
                 promotion for promotion in promotions
                 if cls.is_active_at(promotion, at)
@@ -319,7 +324,7 @@ class ShopPromotionService:
         return matches
 
     async def pos_promotion_options(
-        self, session: AsyncSession, products: list[Product], *, barbershop_pricing: bool = False,
+        self, session: AsyncSession, products: list[Product], *, barbershop_pricing: bool | Literal["supplier"] = False,
     ) -> list[dict]:
         at = datetime.now(SHOP_PROMOTION_TIMEZONE)
         automatic = await self._automatic_promotions(session, at=at)
@@ -354,7 +359,7 @@ class ShopPromotionService:
         lock_code: bool = False,
         at: datetime | None = None,
         pos_promotion_id: int | None = None,
-        barbershop_pricing: bool = False,
+        barbershop_pricing: bool | Literal["supplier"] = False,
     ) -> dict[int, ShopPriceResult]:
         code_promotion: ShopPromotion | None = None
         if promo_code:

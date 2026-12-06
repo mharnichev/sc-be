@@ -108,8 +108,15 @@ async def test_async_service_change_preserves_customer_pricing_and_response(
     assert data["service_ids"] == [ids["replacement"]]
     assert [item["id"] for item in data["services"]] == [ids["replacement"]]
     assert data["service_prices"] == {str(ids["replacement"]): 200}
-    assert data["customer_id"] == ids["customer"]
-    assert (data["customer"]["id"] if has_customer else data["customer"]) == ids["customer"]
+    assert data["customer_name"] == "Async test customer"
+    assert data["customer_phone"] == "+380500001234"
+    if actor == "admin":
+        assert data["customer_id"] == ids["customer"]
+        assert (data["customer"]["id"] if has_customer else data["customer"]) == ids["customer"]
+    else:
+        assert data["customer_id"] is None
+        assert data["customer"] is None
+        assert data["customer_email"] is None
     assert data["subtotal_amount"] == 200
     assert data["promotion_id"] == ids["promotion"]
     assert data["promotion_discount_percent"] == (20 if has_promotion else None)

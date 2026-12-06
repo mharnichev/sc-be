@@ -24,7 +24,7 @@ def newsletter_app(database):
             await session.execute(text("SELECT set_config('TimeZone', 'UTC', true)"))
             yield session
     app.dependency_overrides[get_db_session] = db_session
-    app.dependency_overrides[get_current_admin_user] = lambda: SimpleNamespace(id=99)
+    app.dependency_overrides[get_current_admin_user] = lambda: SimpleNamespace(id=99, is_superuser=True)
     return app
 
 

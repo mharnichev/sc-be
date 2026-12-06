@@ -3,6 +3,8 @@ from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from jose import JWTError
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_serializer, field_validator
@@ -11,7 +13,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.core.security import create_scoped_access_token, get_token_scope, get_token_subject
+from app.core.security import create_scoped_token, decode_token
 from app.dependencies.auth import get_current_admin_user
 from app.models.admin_user import AdminUser
 from app.models.shop_balance import ShopBalanceEntry
@@ -88,14 +90,18 @@ def check_balance_email(user: AdminUser) -> AdminUser:
 async def require_balance_access(
     token: Annotated[str, Depends(balance_bearer)], session: Session,
 ) -> AdminUser:
-    subject = get_token_subject(token)
+    try:
+        payload = decode_token(token)
+    except JWTError:
+        payload = {}
+    subject = payload.get("sub")
     if (
-        get_token_scope(token) == BALANCE_SCOPE
-        and subject and len(subject) <= 10 and subject.isascii() and subject.isdecimal()
+        payload.get("scope") == BALANCE_SCOPE
+        and isinstance(subject, str) and len(subject) <= 10 and subject.isascii() and subject.isdecimal()
         and 0 < int(subject) <= 2_147_483_647
     ):
         user = await session.get(AdminUser, int(subject))
-        if user is not None and user.is_active:
+        if user is not None and user.is_active and payload.get("sv", 0) == (user.session_version or 0):
             return check_balance_email(user)
     raise HTTPException(401, "Invalid shop balance session", headers={"WWW-Authenticate": "Bearer"})
 
@@ -127,7 +133,10 @@ async def login(
     check_balance_email(user)
     response.headers["Cache-Control"] = "no-store"
     return ShopBalanceToken(
-        access_token=create_scoped_access_token(user.id, BALANCE_SCOPE, timedelta(minutes=15)),
+        access_token=create_scoped_token(
+            user.id, BALANCE_SCOPE, datetime.now(UTC) + timedelta(minutes=15),
+            session_version=user.session_version or 0,
+        ),
     )
 
 

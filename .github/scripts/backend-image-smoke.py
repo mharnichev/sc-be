@@ -16,6 +16,9 @@ from app.models.admin_user import AdminUser
 from app.models.master_rewards import RewardAudit, RewardEntry, RewardSettlement
 
 
+ACTOR_EMAIL = "synthetic-image-smoke@example.com"
+
+
 async def main(stage):
     url = make_url(settings.database_url)
     assert settings.app_env == 'test' and url.host == 'rewards-db' and url.database == 'rewards_ci'
@@ -25,14 +28,22 @@ async def main(stage):
         async with sessions() as session:
             if stage == 'seed':
                 assert await session.scalar(text('SELECT version_num FROM alembic_version')) == '0143_auto_checkout_checkpoint'
-                session.add(AdminUser(email='synthetic-image-smoke@example.com', hashed_password='unused', is_active=True, is_superuser=True))
+                # This runs at 0143, before the current AdminUser columns exist.
+                await session.execute(
+                    text(
+                        "INSERT INTO admin_users (email, hashed_password, is_active, is_superuser) "
+                        "VALUES (:email, :password_hash, true, true)"
+                    ),
+                    {"email": ACTOR_EMAIL, "password_hash": "unused"},
+                )
                 await session.commit()
                 return
             assert stage in {'check-upgrade', 'check-history'}
             connection = await session.connection()
             await connection.run_sync(require_current_schema, ScriptDirectory.from_config(Config('alembic.ini')))
-            actor = await session.scalar(select(AdminUser).where(AdminUser.email == 'synthetic-image-smoke@example.com'))
-            assert actor is not None
+            actor = await session.scalar(select(AdminUser).where(AdminUser.email == ACTOR_EMAIL))
+            assert actor is not None and actor.is_active and actor.is_superuser
+            assert actor.session_version == 0
             policy = (await session.execute(text('SELECT revision, rate_bps FROM master_reward_policy WHERE id=1'))).one()
             assert policy == (0, None)
             assert await session.scalar(select(func.count()).select_from(RewardEntry)) == 0

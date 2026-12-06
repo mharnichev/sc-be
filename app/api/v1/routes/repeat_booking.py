@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_backoffice_staff
 from app.models.admin_user import AdminUser
 from app.schemas.repeat_booking import (
     RepeatBookingAnalyticsSummary,
@@ -74,7 +74,7 @@ async def start_repeat_booking(
 async def get_repeat_booking_analytics(
     date_from: date = Query(),
     date_to: date = Query(),
-    _current_user: AdminUser = Depends(get_current_admin_user),
+    _current_user: AdminUser = Depends(get_backoffice_staff),
     session: AsyncSession = Depends(get_db_session),
 ) -> RepeatBookingAnalyticsSummary:
     return await repeat_booking_service.analytics(session, date_from=date_from, date_to=date_to)

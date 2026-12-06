@@ -5,7 +5,7 @@ import httpx
 import pytest
 from fastapi import FastAPI,HTTPException
 from sqlalchemy import select,func,text
-from app.api.v1.routes import products,inventory
+from app.api.v1.routes import products,inventory,pos
 from app.core.database import get_db_session
 from app.core.security import create_scoped_access_token
 from app.models.admin_user import AdminUser
@@ -23,6 +23,8 @@ async def catalog(database):
         s.add(Product(name='Synthetic pomade',slug='synthetic-pomade',sku='SYN-1',barcode='0001',price=100,image_url='/media/original.webp',attributes_json={'image_urls':['/media/original.webp']},stock_quantity=4,is_active=True))
         await s.flush();s.add(ProductImageVariant(product_id=1,source_key='legacy:synthetic',source_url='/media/original.webp',source_fingerprint='a'*64,preset='studio_light',recipe_version='test-only',status='succeeded',output_url='/media/processed.webp',is_preferred=True));await s.commit()
     app=FastAPI();app.include_router(products.backoffice_router,prefix='/api/v1/backoffice/products');app.include_router(inventory.backoffice_router,prefix='/api/v1/backoffice/inventory')
+    app.include_router(products.public_router, prefix="/api/v1/public/products")
+    app.include_router(pos.router, prefix="/api/v1/backoffice")
     async def db():
         async with database() as s:yield s
     app.dependency_overrides[get_db_session]=db
@@ -131,3 +133,75 @@ async def test_backoffice_sale_prices_depend_on_admin_role(catalog, database):
                 assert product["shop_price"] == site_price
             if actor == 2 and "price" in product:
                 assert product["price"] == "499.00"
+
+
+@pytest.mark.anyio
+async def test_admin_sets_and_clears_barbershop_price_for_both_pos_roles(catalog, database):
+    from decimal import Decimal
+
+    from app.models.shop_promotion import ShopPromotion, ShopPromotionDiscountType, ShopPromotionTrigger
+
+    async with database() as session:
+        item = await session.get(Product, 1)
+        item.purchase_unit_cost = Decimal("250.00")
+        item.shop_price = Decimal("720.00")
+        session.add(ShopPromotion(
+            name="Barbershop override test", code="BARBER10", trigger=ShopPromotionTrigger.promocode,
+            discount_type=ShopPromotionDiscountType.percent, discount_value=Decimal("10"),
+            products=[item], is_active=True,
+        ))
+        await session.commit()
+
+    editor = "/api/v1/backoffice/products/1"
+    quote = "/api/v1/backoffice/pos/cart/quote"
+    response = await catalog.put(editor, json={"barbershop_price_override": "234.50"}, headers=auth(1))
+    assert response.status_code == 200, response.text
+    assert response.json()["barbershop_price_override"] == "234.50"
+
+    for value in ("999.00", None):
+        denied = await catalog.put(editor, json={"barbershop_price_override": value}, headers=auth(3))
+        assert denied.status_code == 403, denied.text
+    saved = await catalog.get(editor, headers=auth(1))
+    assert saved.json()["barbershop_price"] == saved.json()["barbershop_price_override"] == "234.50"
+    assert (await catalog.get(editor, headers=auth(2))).json()["barbershop_price_override"] is None
+
+    for uid in (1, 2):
+        result = await catalog.post(quote, headers=auth(uid), json={
+            "items": [{"product_id": 1, "quantity": 1}], "promo_code": "BARBER10",
+        })
+        assert result.status_code == 200, result.text
+        assert (result.json()["subtotal_minor"], result.json()["amount_minor"]) == (23450, 21105)
+
+    cleared = await catalog.put(editor, json={"barbershop_price_override": None}, headers=auth(1))
+    assert cleared.status_code == 200, cleared.text
+    reread = await catalog.get(editor, headers=auth(1))
+    assert reread.json()["barbershop_price_override"] is None
+    assert reread.json()["barbershop_price"] == "499.00"
+    assert reread.json()["effective_shop_price"] == "720.00"
+    public = await catalog.get("/api/v1/public/products/1")
+    assert public.status_code == 200, public.text
+    assert public.json()["price"] == "720.00"
+    assert "barbershop_price_override" not in public.json()
+    for uid, expected in ((1, 72000), (2, 49900)):
+        result = await catalog.post(quote, headers=auth(uid), json={"items": [{"product_id": 1, "quantity": 1}]})
+        assert result.status_code == 200, result.text
+        assert result.json()["amount_minor"] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stored", ["738678003398", "0738678003398"])
+async def test_master_barcode_lookup_accepts_upc_a_and_ean_13(catalog, database, stored):
+    async with database() as session:
+        product = await session.get(Product, 1)
+        product.barcode = stored
+        await session.commit()
+
+    endpoint = "/api/v1/backoffice/inventory/products/barcode/"
+    for scanned in ("738678003398", "0738678003398"):
+        response = await catalog.get(endpoint + scanned, headers=auth(2))
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == 1
+        assert response.json()["barcode"] == stored
+
+    invalid = await catalog.get(endpoint + "0738678003399", headers=auth(2))
+    assert invalid.status_code == 404

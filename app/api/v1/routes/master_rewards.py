@@ -12,7 +12,7 @@ from app.dependencies.auth import get_current_admin_user
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.master_rewards import RewardOperation
-from app.schemas.master_rewards import PolicyCommand, EntryCommand, ReviewCommand, SettlementPreview, SettlementCommand, PolicyView, EntryView, SettlementView, PreviewView
+from app.schemas.master_rewards import PolicyCommand, EntryCommand, ReviewCommand, SettlementPreview, SettlementCommand, PolicyView, EntryView, EntryListItem, SettlementView, PreviewView
 from app.schemas.common import PaginatedResponse
 from app.services import master_rewards as service
 
@@ -102,14 +102,14 @@ async def operation(key: str, actor=Depends(get_current_admin_user), session: As
 
 
 # Register concrete read functions (rather than public/shared DTO extensions).
-@router.get('/entries', response_model=PaginatedResponse[EntryView])
+@router.get('/entries', response_model=PaginatedResponse[EntryListItem])
 async def entries(master_id: int|None=Query(default=None,gt=0), date_from: date|None=None, date_to: date|None=None,
     page: int=Query(default=1,ge=1), page_size: int=Query(default=30,ge=1,le=100),
     actor=Depends(get_current_admin_user), session: AsyncSession=Depends(get_db_session)):
     return await service.listing(session, actor, master_id=master_id, date_from=date_from, date_to=date_to, page=page, page_size=page_size)
 
 
-@router.get('/me/entries', response_model=PaginatedResponse[EntryView])
+@router.get('/me/entries', response_model=PaginatedResponse[EntryListItem])
 async def my_entries(date_from: date|None=None, date_to: date|None=None,
     page: int=Query(default=1,ge=1), page_size: int=Query(default=30,ge=1,le=100),
     actor=Depends(get_current_admin_user), session: AsyncSession=Depends(get_db_session)):

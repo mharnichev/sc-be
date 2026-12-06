@@ -63,6 +63,7 @@ class ProductCreate(ProductBase):
 
 
 class ProductUpdate(_SanitizedProductDescriptions):
+    barbershop_price_override: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
     name: str | None = Field(default=None, min_length=2, max_length=255)
     name_en: str | None = Field(default=None, min_length=2, max_length=255)
     old_name: str | None = Field(default=None, max_length=255)
@@ -209,6 +210,7 @@ class ProductImageVariantResponse(TimestampedResponse):
 
 
 class BackofficeProductResponse(ProductResponse):
+    barbershop_price_override: Decimal | None = None
     barbershop_price: Decimal | None = None
     effective_shop_price: Decimal | None = None
     display_image_url: str | None = None

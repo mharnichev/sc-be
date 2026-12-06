@@ -100,6 +100,11 @@ class Master(TimestampMixin, Base):
     availability_windows = relationship("MasterAvailabilityWindow", back_populates="master", cascade="all, delete-orphan")
 
     @property
+    def login_enabled(self) -> bool | None:
+        user = self.__dict__.get("admin_user")
+        return user.is_active if user is not None and not user.is_superuser else None
+
+    @property
     def photo(self) -> Upload | None:
         return self.photo_upload
 

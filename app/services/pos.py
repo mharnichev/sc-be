@@ -66,7 +66,7 @@ async def offers(session, rows, actor):
     visibility=await CatalogVisibility.load(session)
     master = await sales_access.restricted_master(session, actor)
     prices = await shop_promotion_service.price_products(
-        session, rows, category_parents=visibility.category_parents(), barbershop_pricing=master,
+        session, rows, category_parents=visibility.category_parents(), barbershop_pricing=master or "supplier",
     )
     result=[]
     for p in rows:
@@ -75,7 +75,7 @@ async def offers(session, rows, actor):
         if not p.is_active:reasons.append('product_unavailable')
         if p.available_quantity<1:reasons.append('out_of_stock')
         if amount<=0:reasons.append('unsupported_zero_total_pos')
-        if master and prices[p.id].base_price > MAX_PRICE:
+        if (master or p.supplier_purchase_unit_cost is not None) and prices[p.id].base_price > MAX_PRICE:
             reasons.append('cart_amount_unsupported')
         result.append(dict(id=p.id,name=p.name,brand_name=p.brand.name if p.brand else None,sku=p.sku,barcode=p.barcode,
             image_url=snapshot_image_url(p),variant_label=p.package_size or (f"{p.volume_ml} мл" if p.volume_ml else None),amount_minor=amount,currency='UAH',
@@ -111,7 +111,7 @@ async def cart_products(session, items, *, barbershop_pricing, lock=False):
             fail("out_of_stock")
         if not valid_invoice_text(product.name, 128):
             fail("master_mono_basket_invalid")
-        base_price = product.barbershop_price if barbershop_pricing else product.effective_shop_price
+        base_price = product.effective_pos_price(barbershop_pricing=barbershop_pricing)
         subtotal += minor(base_price) * item.quantity
     # Order and line amounts are stored in NUMERIC(10,2).
     if subtotal > 9_999_999_999:
@@ -153,7 +153,7 @@ async def quote_cart(session, actor, payload):
     try:
         prices = await shop_promotion_service.price_products(
             session, list(products.values()), promo_code=payload.promo_code,
-            validate_code_usage=bool(payload.promo_code), pos_promotion_id=payload.promotion_id, barbershop_pricing=master,
+            validate_code_usage=bool(payload.promo_code), pos_promotion_id=payload.promotion_id, barbershop_pricing=master or "supplier",
         )
     except HTTPException as error:
         if payload.promo_code and error.status_code == 400:
@@ -170,7 +170,7 @@ async def quote_cart(session, actor, payload):
         )
         for item in payload.items
     ]
-    options = await shop_promotion_service.pos_promotion_options(session, list(products.values()), barbershop_pricing=master)
+    options = await shop_promotion_service.pos_promotion_options(session, list(products.values()), barbershop_pricing=master or "supplier")
     return price_cart(lines, payload.promo_code, payload.promotion_id, options=options)
 
 
@@ -198,7 +198,7 @@ async def prepare_cart(session, actor, payload, prepare_key):
         for item in order.items
     ], payload.promo_code, payload.promotion_id)
     if actual.quote_revision != payload.quote_revision:
-        options = await shop_promotion_service.pos_promotion_options(session, list(products.values()), barbershop_pricing=master)
+        options = await shop_promotion_service.pos_promotion_options(session, list(products.values()), barbershop_pricing=master or "supplier")
         actual.available_promotions = [CartPromotion.model_validate(option) for option in options]
         fail("price_changed", current_quote=actual.model_dump(mode="json"))
     # Reject unsupported fiscal lines before persisting an order and reservation.
