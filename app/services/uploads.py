@@ -86,7 +86,7 @@ async def save_image_upload(
                 output.write(chunk)
 
         try:
-            with Image.open(temporary_path) as image:
+            with Image.open(temporary_path, formats=sorted(allowed)) as image:
                 detected_format = (image.format or "").upper()
                 image.verify()
         except (EOFError, OSError, SyntaxError, UnidentifiedImageError, ValueError) as exc:
