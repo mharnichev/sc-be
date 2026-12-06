@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db_session
-from app.dependencies.auth import customer_bearer_scheme, get_superuser, get_current_customer
+from app.dependencies.auth import customer_bearer_scheme, get_current_admin_user, get_current_customer, get_superuser
 from app.dependencies.common import PaginationDep, parse_optional_bool_query
 from app.models.customer import Customer
 from app.models.messaging import ClientCommunicationPreference
