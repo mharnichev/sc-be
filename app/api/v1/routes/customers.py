@@ -375,6 +375,11 @@ async def merge_cart_items(
         product.id for product in products
         if visibility.product_state(product).is_effectively_visible
     }
+    if visible_product_ids != set(product_ids):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="One or more cart items are unavailable; no cart changes were made",
+        )
 
     # Share the lock with add/delete and checkout so this merge is one
     # linearized cart operation across API workers.

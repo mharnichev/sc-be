@@ -57,23 +57,33 @@ async def test_cart_merge_uses_max_and_retries_without_adding(database, monkeypa
     monkeypatch.setattr(settings, 'shared_ingress_limits_enabled', False)
     async with database() as session:
         customer = Customer(name='Synthetic Buyer', phone='+380671234568')
+        other_customer = Customer(name='Other Buyer', phone='+380671234569')
         existing_product = Product(name='Existing product', slug='merge-existing-product', price=Decimal('100.00'),
                                    stock_quantity=20, reserved_quantity=0, allow_backorder=False)
         guest_product = Product(name='Guest product', slug='merge-guest-product', price=Decimal('100.00'),
                                 stock_quantity=20, reserved_quantity=0, allow_backorder=False)
         new_product = Product(name='New product', slug='merge-new-product', price=Decimal('100.00'),
                                stock_quantity=20, reserved_quantity=0, allow_backorder=False)
-        session.add_all([customer, existing_product, guest_product, new_product])
+        hidden_product = Product(name='Hidden product', slug='merge-hidden-product', price=Decimal('100.00'),
+                                 stock_quantity=20, reserved_quantity=0, allow_backorder=False, is_active=False)
+        other_product = Product(name='Other customer product', slug='merge-other-product', price=Decimal('100.00'),
+                                stock_quantity=20, reserved_quantity=0, allow_backorder=False)
+        session.add_all([customer, other_customer, existing_product, guest_product, new_product, hidden_product,
+                         other_product])
         await session.flush()
         session.add_all([
             CustomerCartItem(customer_id=customer.id, product_id=existing_product.id, quantity=5),
             CustomerCartItem(customer_id=customer.id, product_id=guest_product.id, quantity=1),
+            CustomerCartItem(customer_id=other_customer.id, product_id=other_product.id, quantity=7),
         ])
         await session.commit()
         customer_id = customer.id
+        other_customer_id = other_customer.id
         existing_product_id = existing_product.id
         guest_product_id = guest_product.id
         new_product_id = new_product.id
+        hidden_product_id = hidden_product.id
+        other_product_id = other_product.id
         missing_product_id = (await session.scalar(select(func.max(Product.id))) or 0) + 1
 
     app = FastAPI()
@@ -82,14 +92,34 @@ async def test_cart_merge_uses_max_and_retries_without_adding(database, monkeypa
         async with database() as session:
             yield session
     app.dependency_overrides[get_db_session] = sessions
-    app.dependency_overrides[get_current_customer] = lambda: SimpleNamespace(id=customer_id)
-    body = {'items': [
+    invalid_body = {'customer_id': other_customer_id, 'items': [
         {'product_id': existing_product_id, 'quantity': 2},
         {'product_id': guest_product_id, 'quantity': 3},
         {'product_id': new_product_id, 'quantity': 2},
+        {'product_id': hidden_product_id, 'quantity': 4},
         {'product_id': missing_product_id, 'quantity': 4},
     ]}
+    body = {'customer_id': other_customer_id, 'items': [
+        {'product_id': existing_product_id, 'quantity': 2},
+        {'product_id': guest_product_id, 'quantity': 3},
+        {'product_id': new_product_id, 'quantity': 2},
+    ]}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://local.test') as client:
+        guest_response = await client.post('/customers/cart/merge', json=body)
+        assert guest_response.status_code == 401
+        app.dependency_overrides[get_current_customer] = lambda: SimpleNamespace(id=customer_id)
+        rejected = await client.post('/customers/cart/merge', json=invalid_body)
+        assert rejected.status_code == 409
+        assert rejected.json()['detail'] == 'One or more cart items are unavailable; no cart changes were made'
+        async with database() as session:
+            before_retry = dict((await session.execute(select(
+                CustomerCartItem.product_id, CustomerCartItem.quantity
+            ).where(CustomerCartItem.customer_id == customer_id))).all())
+            assert before_retry == {existing_product_id: 5, guest_product_id: 1}
+            assert await session.scalar(select(CustomerCartItem.quantity).where(
+                CustomerCartItem.customer_id == other_customer_id,
+                CustomerCartItem.product_id == other_product_id,
+            )) == 7
         responses = await asyncio.wait_for(asyncio.gather(*(
             client.post('/customers/cart/merge', json=body) for _ in range(2)
         )), timeout=10)
@@ -100,3 +130,7 @@ async def test_cart_merge_uses_max_and_retries_without_adding(database, monkeypa
             CustomerCartItem.product_id, CustomerCartItem.quantity
         ).where(CustomerCartItem.customer_id == customer_id))).all())
         assert quantities == {existing_product_id: 5, guest_product_id: 3, new_product_id: 2}
+        assert await session.scalar(select(CustomerCartItem.quantity).where(
+            CustomerCartItem.customer_id == other_customer_id,
+            CustomerCartItem.product_id == other_product_id,
+        )) == 7
