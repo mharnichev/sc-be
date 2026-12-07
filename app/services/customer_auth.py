@@ -7,7 +7,7 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Final
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
@@ -72,9 +72,7 @@ class CustomerAuthService:
                 "code": "otp_delivery_unavailable", "message": "OTP delivery is unavailable",
             })
         normalized_phone = self.normalize_phone(phone)
-        await session.execute(select(func.pg_advisory_xact_lock(
-            func.hashtextextended(f"customer-otp-verify:{normalized_phone}", 0),
-        )))
+        await self._lock_otp_phone(session, normalized_phone)
         now = datetime.now(UTC)
         day_start, day_end = self._day_bounds(now)
 
@@ -95,35 +93,42 @@ class CustomerAuthService:
                     detail=f"OTP already sent recently. Retry in {retry_after} seconds",
                 )
 
+        customer = (await session.execute(
+            select(Customer)
+            .where(Customer.phone.in_(phone_aliases(normalized_phone)))
+            .order_by(Customer.phone != normalized_phone, Customer.id)
+            .limit(1)
+        )).scalar_one_or_none()
+        can_send_otp = customer is None or customer.is_active
         code = generate_otp_code()
         otp_record = CustomerOtpCode(
             phone=normalized_phone,
             code_hash=hash_otp_code(normalized_phone, code),
             sent_at=now,
             expires_at=now + timedelta(minutes=settings.otp_code_ttl_minutes),
+            verified_at=None if can_send_otp else now,
         )
         session.add(otp_record)
         await session.commit()
 
         # A caller timeout must not replace durable OTP work or reset priority.
-        try:
-            with use_sms_context(priority=0, idempotency_key=f"otp:{otp_record.id}", otp_record_id=otp_record.id):
-                await self.sms_service.send_otp_code(normalized_phone, code)
-        except SmsQueuePending:
-            logger.info("OTP remains queued", extra={"otp_record_id": otp_record.id})
+        if can_send_otp:
+            try:
+                with use_sms_context(priority=0, idempotency_key=f"otp:{otp_record.id}", otp_record_id=otp_record.id):
+                    await self.sms_service.send_otp_code(normalized_phone, code)
+            except SmsQueuePending:
+                logger.info("OTP remains queued", extra={"otp_record_id": otp_record.id})
 
         return OtpRequestResult(
             expires_in_seconds=settings.otp_code_ttl_minutes * 60,
             retry_after_seconds=settings.otp_resend_interval_seconds,
             sends_left_today=max(settings.otp_max_sends_per_day - sent_today - 1, 0),
-            debug_otp_code=code if settings.app_env in {"local", "development"} else None,
+            debug_otp_code=code if can_send_otp and settings.app_env in {"local", "development"} else None,
         )
 
     async def verify_otp(self, session: AsyncSession, phone: str, otp_code: str, *, commit: bool = True) -> OtpVerifyResult:
         normalized_phone = self.normalize_phone(phone)
-        await session.execute(select(func.pg_advisory_xact_lock(
-            func.hashtextextended(f"customer-otp-verify:{normalized_phone}", 0),
-        )))
+        await self._lock_otp_phone(session, normalized_phone)
         latest_code = await self._latest_otp(session, normalized_phone, for_update=True)
         now = datetime.now(UTC)
         day_start, day_end = self._day_bounds(now)
@@ -185,6 +190,70 @@ class CustomerAuthService:
             attempts_left_today=attempts_left_today,
         )
 
+    async def _lock_otp_phone(self, session: AsyncSession, phone: str) -> None:
+        """Share the OTP lock with verification and SMS dispatch workers.
+
+        Keep this legacy key format in sync with SmsQueueService. Deploy this
+        change through the paired, drained backend/reminder-worker cutover;
+        mixed old/new workers can still issue OTPs after an account change.
+        """
+        bind = getattr(session, "bind", None)
+        if bind is not None and bind.dialect.name == "postgresql":
+            await session.execute(select(func.pg_advisory_xact_lock(
+                func.hashtextextended(f"customer-otp-verify:{phone}", 0),
+            )))
+
+    async def _lock_customer_auth_phones(self, session: AsyncSession, phones: list[str]) -> set[str]:
+        aliases = {
+            alias
+            for phone in phones
+            for alias in phone_aliases(self.normalize_phone(phone))
+        }
+        # All customer auth mutations follow OTP aliases → booking identities
+        # → OTP rows → Customer row. Keep the legacy OTP key; SMS workers and
+        # older app code already use it.
+        for alias in sorted(aliases):
+            await self._lock_otp_phone(session, alias)
+        for identity in sorted({canonical_booking_phone(alias) for alias in aliases}):
+            await self._lock_phone_identity(session, identity)
+        return aliases
+
+    async def _customer_phone_snapshot(self, session: AsyncSession, customer_id: int) -> str:
+        phone = await session.scalar(select(Customer.phone).where(Customer.id == customer_id))
+        if phone is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+        return self.normalize_phone(phone)
+
+    async def _lock_customer_after_auth_phones(
+        self,
+        session: AsyncSession,
+        customer_id: int,
+        expected_phone: str,
+    ) -> Customer:
+        customer = await session.scalar(
+            select(Customer).where(Customer.id == customer_id).with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if customer is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+        if self.normalize_phone(customer.phone) != expected_phone:
+            raise HTTPException(status_code=409, detail="Customer phone changed; retry the operation")
+        return customer
+
+    async def _invalidate_pending_otps(
+        self,
+        session: AsyncSession,
+        aliases: set[str],
+        now: datetime,
+    ) -> None:
+        if aliases:
+            await session.execute(
+                update(CustomerOtpCode)
+                .where(CustomerOtpCode.phone.in_(aliases), CustomerOtpCode.verified_at.is_(None))
+                .values(verified_at=now)
+                .execution_options(synchronize_session=False)
+            )
+
     async def _lock_phone_identity(self, session: AsyncSession, phone: str) -> None:
         bind = getattr(session, "bind", None)
         if bind is not None and bind.dialect.name == "postgresql":
@@ -211,13 +280,10 @@ class CustomerAuthService:
         current_token: str | None, *, browser_session: AccountSession | None = None,
     ) -> Customer:
         target = canonical_booking_phone(self.normalize_phone(phone))
-        await session.execute(select(func.pg_advisory_xact_lock(
-            func.hashtextextended(f"customer-otp-verify:{target}", 0),
-        )))
+        expected_phone = await self._customer_phone_snapshot(session, customer.id)
+        aliases = await self._lock_customer_auth_phones(session, [expected_phone, target])
         latest = await self._latest_otp(session, target, for_update=True)
-        await self._lock_phone_identity(session, target)
-        customer = (await session.execute(select(Customer).where(Customer.id == customer.id)
-            .with_for_update(key_share=True).execution_options(populate_existing=True))).scalar_one_or_none()
+        customer = await self._lock_customer_after_auth_phones(session, customer.id, expected_phone)
         if customer is None or not customer.is_active:
             raise HTTPException(status_code=401, detail="Could not validate credentials")
         if browser_session is not None:
@@ -247,6 +313,7 @@ class CustomerAuthService:
         if not verify_otp_code(target, otp_code, latest.code_hash):
             await session.commit()
             raise HTTPException(status_code=400, detail="Invalid OTP code")
+        await self._invalidate_pending_otps(session, aliases, now)
         latest.verified_at = now
         customer.phone = target
         customer.phone_verified_at = now
@@ -279,18 +346,22 @@ class CustomerAuthService:
         phone = data.get("phone")
         if phone:
             data["phone"] = self.normalize_phone(phone)
-        phone_change_requested = bool(phone and data["phone"] != customer.phone)
-        if phone_change_requested:
-            await self._lock_phone_identity(session, data["phone"])
-        if phone_change_requested or ("is_active" in data and data["is_active"] is not None):
-            customer = (await session.execute(select(Customer).where(Customer.id == customer.id)
-                .with_for_update().execution_options(populate_existing=True))).scalar_one()
+        auth_state_change_requested = "phone" in data or ("is_active" in data and data["is_active"] is not None)
+        if auth_state_change_requested:
+            expected_phone = await self._customer_phone_snapshot(session, customer.id)
+            auth_phones = [expected_phone]
+            if phone:
+                auth_phones.append(data["phone"])
+            aliases = await self._lock_customer_auth_phones(session, auth_phones)
+            customer = await self._lock_customer_after_auth_phones(session, customer.id, expected_phone)
             phone_changed = bool(phone and data["phone"] != customer.phone)
             active_changed = (
                 "is_active" in data
                 and data["is_active"] is not None
                 and data["is_active"] != customer.is_active
             )
+            if phone_changed or active_changed:
+                await self._invalidate_pending_otps(session, aliases, datetime.now(UTC))
             if phone_changed:
                 customer.phone_verified_at = None
             if phone_changed or active_changed:
@@ -308,12 +379,14 @@ class CustomerAuthService:
 
     async def create_customer(self, session: AsyncSession, data: dict) -> Customer:
         data["phone"] = self.normalize_phone(data["phone"])
-        await self._lock_phone_identity(session, data["phone"])
+        aliases = await self._lock_customer_auth_phones(session, [data["phone"]])
         await self._validate_phone_change_target(session, -1, data["phone"])
         await self._validate_unique_fields(session, data)
 
         customer = Customer(**data)
         session.add(customer)
+        if data.get("is_active", True) is False:
+            await self._invalidate_pending_otps(session, aliases, datetime.now(UTC))
         await session.commit()
         await session.refresh(customer)
         return customer
@@ -321,10 +394,10 @@ class CustomerAuthService:
     async def delete_customer(self, session: AsyncSession, customer: Customer) -> None:
         # Serialize history inspection with new FK references from snapshots.
         # Otherwise a concurrent recipient insert could be erased by CASCADE.
-        customer = (await session.execute(
-            select(Customer).where(Customer.id == customer.id).with_for_update()
-            .execution_options(populate_existing=True)
-        )).scalar_one()
+        expected_phone = await self._customer_phone_snapshot(session, customer.id)
+        aliases = await self._lock_customer_auth_phones(session, [expected_phone])
+        customer = await self._lock_customer_after_auth_phones(session, customer.id, expected_phone)
+        await self._invalidate_pending_otps(session, aliases, datetime.now(UTC))
         order_count = (
             await session.execute(select(func.count()).select_from(Order).where(Order.customer_id == customer.id))
         ).scalar_one()

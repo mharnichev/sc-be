@@ -169,7 +169,7 @@ async def test_phone_change_proof_retains_only_current_jwt_and_revokes_old_activ
 
 
 @pytest.mark.anyio
-async def test_deactivation_denies_existing_customer_tokens_and_new_otp_login(database):
+async def test_deactivation_invalidates_otp_and_existing_customer_tokens(database):
     owner_id, current, other = await seed_owner(database)
     await seed_otp(database, phone=OLD)
     async with AsyncClient(transport=ASGITransport(app=http_app(database)), base_url="http://test") as client:
@@ -180,7 +180,7 @@ async def test_deactivation_denies_existing_customer_tokens_and_new_otp_login(da
             assert (await client.get("/customers/me", headers=bearer(token))).status_code == 401
 
         refused = await client.post("/customers/auth/verify-otp", json={"phone": OLD, "otp_code": CODE})
-        assert refused.status_code == 401
+        assert refused.status_code == 400
         assert "access_token" not in refused.json()
 
         async with database() as session:
@@ -198,6 +198,128 @@ async def test_deactivation_denies_existing_customer_tokens_and_new_otp_login(da
             customer = await session.get(Customer, owner_id)
             fresh = CustomerAuthService().issue_access_token(customer)
         assert (await client.get("/customers/me", headers=bearer(fresh))).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_deactivation_and_reactivation_consume_preexisting_alias_otp(database):
+    owner_id, _, _ = await seed_owner(database)
+    alias_phone = "+0501234567"
+    await seed_otp(database, phone=alias_phone)
+
+    async with AsyncClient(transport=ASGITransport(app=http_app(database)), base_url="http://test") as client:
+        deactivated = await client.put(f"/admin/customers/{owner_id}", json={"is_active": False})
+        assert deactivated.status_code == 200, deactivated.text
+        reactivated = await client.put(f"/admin/customers/{owner_id}", json={"is_active": True})
+        assert reactivated.status_code == 200, reactivated.text
+
+        refused = await client.post(
+            "/customers/auth/verify-otp", json={"phone": alias_phone, "otp_code": CODE},
+        )
+        assert refused.status_code == 400
+        assert "access_token" not in refused.json()
+
+    async with database() as session:
+        otp = await session.scalar(select(CustomerOtpCode).where(CustomerOtpCode.phone == alias_phone))
+        assert otp is not None and otp.verified_at is not None
+
+
+@pytest.mark.anyio
+async def test_inactive_customer_otp_request_is_not_delivered_or_reusable(database, monkeypatch):
+    owner_id, _, _ = await seed_owner(database)
+    async with database() as session:
+        customer = await session.get(Customer, owner_id)
+        customer.is_active = False
+        await session.commit()
+
+    service = CustomerAuthService()
+
+    async def unexpected_send(*args, **kwargs):
+        raise AssertionError("Inactive customer OTP must not be sent")
+
+    monkeypatch.setattr(service.sms_service, "send_otp_code", unexpected_send)
+    async with database() as session:
+        await service.request_otp(session, OLD)
+        otp = await session.scalar(select(CustomerOtpCode).where(CustomerOtpCode.phone == OLD))
+        assert otp is not None and otp.verified_at is not None
+
+    async with database() as session:
+        customer = await session.get(Customer, owner_id)
+        customer.is_active = True
+        await session.commit()
+    async with database() as session:
+        with pytest.raises(HTTPException) as exc_info:
+            await service.verify_otp(session, OLD, "000000")
+        assert exc_info.value.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_concurrent_otp_request_and_deactivation_leave_no_live_challenge(database, monkeypatch):
+    owner_id, _, _ = await seed_owner(database)
+    service = CustomerAuthService()
+
+    async def no_op_send(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(service.sms_service, "send_otp_code", no_op_send)
+
+    async def request_otp():
+        async with database() as session:
+            await service.request_otp(session, "+0501234567")
+
+    async def deactivate():
+        async with database() as session:
+            customer = await session.get(Customer, owner_id)
+            await service.update_customer(session, customer, {"is_active": False})
+
+    await asyncio.wait_for(asyncio.gather(request_otp(), deactivate()), timeout=10)
+
+    async with database() as session:
+        customer = await session.get(Customer, owner_id)
+        otp = await session.scalar(
+            select(CustomerOtpCode).where(CustomerOtpCode.phone == "+0501234567")
+        )
+        assert customer is not None and customer.is_active is False
+        assert otp is not None and otp.verified_at is not None
+        with pytest.raises(HTTPException) as exc_info:
+            await service.verify_otp(session, "+0501234567", "000000")
+        assert exc_info.value.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_phone_change_consumes_pending_old_and_target_phone_otps(database):
+    owner_id, current, _ = await seed_owner(database)
+    await seed_otp(database, phone=OLD)
+    await seed_otp(database, phone=NEW)
+
+    service = CustomerAuthService()
+    async with database() as session:
+        customer = await session.get(Customer, owner_id)
+        changed = await service.confirm_phone_change(session, customer, NEW, CODE, current)
+        assert changed.phone == NEW
+
+    async with database() as session:
+        records = list((await session.scalars(
+            select(CustomerOtpCode).where(CustomerOtpCode.phone.in_([OLD, NEW]))
+        )).all())
+        assert len(records) == 2
+        assert all(record.verified_at is not None for record in records)
+        with pytest.raises(HTTPException) as exc_info:
+            await service.verify_otp(session, OLD, CODE)
+        assert exc_info.value.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_default_active_customer_creation_preserves_pending_otp(database):
+    phone = "+380501234571"
+    await seed_otp(database, phone=phone)
+    service = CustomerAuthService()
+    async with database() as session:
+        customer = await service.create_customer(session, {"phone": phone})
+        assert customer.is_active is True
+
+    async with database() as session:
+        otp = await session.scalar(select(CustomerOtpCode).where(CustomerOtpCode.phone == phone))
+        assert otp is not None and otp.verified_at is None
 
 
 @pytest.mark.anyio
