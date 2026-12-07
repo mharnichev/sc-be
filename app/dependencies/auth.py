@@ -68,7 +68,7 @@ async def _resolve_admin(request: Request, token: str | None, session: AsyncSess
         user_id = int(payload["sub"])
     except (JWTError, TypeError, ValueError, KeyError):
         return None
-    if payload.get("scope") not in (None, "admin"):
+    if payload.get("scope") != "admin":
         return None
     user = await session.get(AdminUser, user_id)
     if not user or not user.is_active or payload.get("sv", 0) != session_version(user):

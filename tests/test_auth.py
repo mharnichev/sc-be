@@ -1,14 +1,17 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import jwt
 import pytest
 from fastapi import HTTPException, Response
+from starlette.requests import Request
 
 from app.api.v1.routes import auth as auth_routes
+from app.core.config import settings
 from app.core.security import decode_token
-from app.dependencies.auth import get_current_master
+from app.dependencies.auth import _resolve_admin, get_current_master
 from app.models.admin_user import AdminUser
 from app.services.auth import ADMIN_ACCESS_SCOPE, ADMIN_REFRESH_SCOPE, AuthService
 from app.utils.customer_sessions import customer_token_allowed, issue_customer_token
@@ -78,6 +81,20 @@ def test_backoffice_token_pair_uses_admin_and_refresh_scopes() -> None:
     assert refresh_payload["sub"] == "123"
     assert refresh_payload["scope"] == ADMIN_REFRESH_SCOPE
     assert refresh_payload["exp"] > access_payload["exp"]
+
+
+@pytest.mark.anyio
+async def test_backoffice_rejects_jwt_without_admin_scope() -> None:
+    user = AdminUser(id=123, email="admin@example.com", hashed_password="hash", is_active=True,
+                     is_superuser=True, session_version=0)
+    token = jwt.encode(
+        {"sub": str(user.id), "exp": datetime.now(UTC) + timedelta(minutes=1)},
+        settings.secret_key,
+        algorithm="HS256",
+    )
+    request = Request({"type": "http", "method": "GET", "headers": []})
+
+    assert await _resolve_admin(request, token, FakeSession(user)) is None
 
 
 @pytest.mark.anyio
