@@ -21,7 +21,10 @@ def http_client(monkeypatch):
     app = FastAPI()
     app.include_router(routes.public_router)
     app.include_router(routes.backoffice_router)
-    app.dependency_overrides[get_db_session] = lambda: object()
+    async def no_master_link(_statement):
+        return False
+
+    app.dependency_overrides[get_db_session] = lambda: SimpleNamespace(scalar=no_master_link)
     # All existing authenticated admins, including non-superusers, retain access.
     app.dependency_overrides[get_current_admin_user] = lambda: SimpleNamespace(id=17, is_superuser=False)
     monkeypatch.setattr(routes, "booking_recovery_rate_limiter", SlidingWindowRateLimiter())

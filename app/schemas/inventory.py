@@ -16,7 +16,7 @@ from app.schemas.common import ORMModel, TimestampedResponse
 
 
 class InventoryProductResponse(ORMModel):
-    purchase_unit_cost: Decimal | None = None
+    purchase_unit_cost: Decimal | None = Field(default=None, validation_alias="current_purchase_unit_cost")
     barbershop_price: Decimal | None = None
     effective_shop_price: Decimal | None = None
     id: int
@@ -38,6 +38,33 @@ class InventoryProductResponse(ORMModel):
     display_image_urls: list[str] = Field(default_factory=list)
     created_by_user_id: int | None = None
     barcode_bound_by_user_id: int | None = None
+
+
+class SupplierPurchasePrice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    barcode: str = Field(pattern=r"^[0-9]{1,64}$")
+    purchase_unit_cost: Decimal = Field(gt=0, le=Decimal("49999999.99"), decimal_places=2, allow_inf_nan=False)
+
+
+class SupplierPurchasePriceBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prices: list[SupplierPurchasePrice] = Field(min_length=1, max_length=2000)
+    preview: bool = True
+
+    @model_validator(mode="after")
+    def unique_barcodes(self) -> SupplierPurchasePriceBatch:
+        if len({item.barcode for item in self.prices}) != len(self.prices):
+            raise ValueError("Duplicate barcodes")
+        return self
+
+
+class SupplierPurchasePriceResult(SupplierPurchasePrice):
+    product_name: str | None = None
+    available: int = 0
+    previous_purchase_unit_cost: Decimal | None = None
+    recommended_retail_price: Decimal | None = None
+    barbershop_price: Decimal | None = None
+    status: Literal["eligible", "updated", "unchanged", "not_found", "no_posted_receipt"]
 
 
 class BarcodeBindRequest(BaseModel):

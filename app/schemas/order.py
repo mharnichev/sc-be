@@ -325,6 +325,18 @@ class BackofficeOrderResponse(OrderResponse):
     sales_actions: dict = Field(default_factory=dict)
 
 
+class ProcurementOrderItemContext(BaseModel):
+    id: int
+    quantity: int
+    quantity_from_stock: int
+
+
+class ProcurementOrderContext(BaseModel):
+    id: int
+    customer_name: str
+    items: list[ProcurementOrderItemContext]
+
+
 class OrderFulfillmentResponse(ORMModel):
     id: int
     status: OrderStatus

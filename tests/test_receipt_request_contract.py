@@ -25,7 +25,7 @@ async def test_receipt_scan_requires_bounded_header_and_forwards_exact_request_i
     async def db():
         yield session
     async def admin():
-        return SimpleNamespace(id=1)
+        return SimpleNamespace(id=1, is_superuser=True)
     app.dependency_overrides[get_db_session] = db
     app.dependency_overrides[get_current_admin_user] = admin
     calls = []
@@ -34,6 +34,12 @@ async def test_receipt_scan_requires_bounded_header_and_forwards_exact_request_i
         now = datetime(2026, 10, 9, tzinfo=UTC)
         return dict(id=receipt_id, reason="Supplier delivery", status="draft", created_at=now, updated_at=now, items=[])
     monkeypatch.setattr(inventory_service, "add_receipt_item", add_item)
+
+    async def project_receipts(actual_session, receipts):
+        assert actual_session is session
+        return receipts
+
+    monkeypatch.setattr("app.api.v1.routes.inventory.project_receipts", project_receipts)
     body = dict(product_id=3, quantity=2, purchase_unit_cost="50.00", batch_number="LOT-A")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         missing = await client.post("/inventory/receipts/7/items", json=body)

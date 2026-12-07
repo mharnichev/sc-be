@@ -3,15 +3,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import smtplib
+from ssl import create_default_context
 from dataclasses import dataclass
 from datetime import datetime
 from email.message import EmailMessage
-from email.utils import formataddr
+from email.utils import formataddr, make_msgid
+from html import escape
+from pathlib import Path
+from string import Template
 
 from app.core.config import settings
 from app.services.booking import KYIV_TZ
 
 logger = logging.getLogger(__name__)
+EMAIL_ASSETS = Path(__file__).with_name("email_assets")
 
 
 @dataclass(frozen=True)
@@ -37,6 +42,36 @@ class FeedbackEmail:
 
 
 class EmailNotificationService:
+    async def send_master_registration_code(self, email: str, code: str) -> None:
+        if not settings.email_notifications_enabled or not settings.smtp_from_email:
+            raise RuntimeError("Registration email is unavailable")
+        await asyncio.to_thread(self._send_message, self.build_master_registration_email(email, code))
+
+    def build_master_registration_email(self, email: str, code: str) -> EmailMessage:
+        if not settings.smtp_from_email:
+            raise RuntimeError("Registration email sender is unavailable")
+        message = EmailMessage()
+        message["Subject"] = "Підтвердіть email для реєстрації майстра Soul Cuts"
+        message["From"] = formataddr((settings.smtp_from_name, settings.smtp_from_email))
+        message["To"] = email
+        message.set_content(
+            f"Ваш код підтвердження: {code}\n"
+            "Код діє 10 хвилин. Введіть його у формі, яку ви щойно заповнили.\n"
+            "Після підтвердження заявку розгляне адміністратор.\n"
+            "Якщо ви не починали реєстрацію, проігноруйте цей лист."
+        )
+        logo_cid = make_msgid()
+        template = Template((EMAIL_ASSETS / "master-registration-code.html").read_text(encoding="utf-8"))
+        message.add_alternative(template.substitute(code=escape(code), logo_cid=logo_cid[1:-1]), subtype="html")
+        message.get_payload()[-1].add_related(
+            (EMAIL_ASSETS / "soul-cuts-logo.png").read_bytes(),
+            maintype="image",
+            subtype="png",
+            cid=logo_cid,
+            disposition="inline",
+        )
+        return message
+
     async def send_feedback(self, feedback: FeedbackEmail) -> None:
         if not settings.email_notifications_enabled:
             raise RuntimeError("Email notifications are disabled")
@@ -106,7 +141,7 @@ class EmailNotificationService:
 
         with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=settings.smtp_timeout_seconds) as smtp:
             if settings.smtp_use_tls:
-                smtp.starttls()
+                smtp.starttls(context=create_default_context())
             if settings.smtp_username and settings.smtp_password:
                 smtp.login(settings.smtp_username, settings.smtp_password)
             refused_recipients = smtp.send_message(message)

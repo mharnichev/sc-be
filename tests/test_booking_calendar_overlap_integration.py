@@ -1,4 +1,4 @@
-"""Month overlap and redirect contract through actual admin HTTP and PostgreSQL."""
+"""Calendar overlap and redirect contracts over HTTP and PostgreSQL."""
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -9,7 +9,9 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api.v1.routes import bookings as routes
 from app.core.database import get_db_session
+from app.core.security import create_scoped_access_token
 from app.dependencies.auth import get_current_admin_user
+from app.models.admin_user import AdminUser
 from app.models.booking import (Master, BarberService, Booking, BookingStatus,
                                 MasterTimeBlock, MasterAvailabilityWindow)
 from tests.test_inventory_integration import anyio_backend, database
@@ -63,3 +65,106 @@ async def test_all_calendar_endpoints_return_overlapping_intervals_and_resolve_a
         response=await client.get('/calendar/bookings',params=dict(params,status='confirmed'))
         assert response.status_code==200,response.text
         assert len(response.json())==1 and response.json()[0]['status']=='confirmed'
+
+
+@pytest.mark.parametrize("source_active", [True, False])
+async def test_linked_master_manages_only_the_configured_physical_calendar(database, source_active):
+    today = datetime.now(KYIV).date()
+    day = today + timedelta(days=(2 - today.weekday()) % 7 + 7)
+    morning = datetime(day.year, day.month, day.day, 10, tzinfo=KYIV)
+    afternoon = morning.replace(hour=14)
+    tomorrow = day + timedelta(days=1)
+
+    def interval(start, end):
+        return {"start_at": start.isoformat(), "end_at": end.isoformat()}
+
+    async with database() as session:
+        actor = AdminUser(id=101, email="redirected@example.com", hashed_password="unused")
+        outsider = AdminUser(id=102, email="unrelated@example.com", hashed_password="unused")
+        target = Master(full_name="Synthetic physical calendar")
+        session.add_all([actor, outsider, target])
+        await session.flush()
+        source = Master(
+            full_name="Synthetic redirect source", admin_user_id=actor.id, is_active=source_active,
+            booking_redirect_master_id=target.id,
+        )
+        other = Master(full_name="Synthetic unrelated calendar", admin_user_id=outsider.id)
+        service = BarberService(master_id=target.id, name="Synthetic calendar service", duration_minutes=30, price=100)
+        session.add_all([source, other, service])
+        await session.flush()
+
+        existing_window = MasterAvailabilityWindow(
+            master_id=target.id, start_at=morning, end_at=morning + timedelta(hours=2),
+        )
+        existing_block = MasterTimeBlock(
+            master_id=target.id, start_at=morning + timedelta(hours=1), end_at=morning + timedelta(hours=2),
+        )
+        other_window = MasterAvailabilityWindow(
+            master_id=other.id, start_at=morning, end_at=morning + timedelta(hours=2),
+        )
+        other_block = MasterTimeBlock(
+            master_id=other.id, start_at=morning + timedelta(hours=1), end_at=morning + timedelta(hours=2),
+        )
+        booking = Booking(
+            master_id=target.id, service_id=service.id, customer_name="Synthetic customer",
+            customer_phone="+380500000001", start_at=morning, end_at=morning + timedelta(minutes=30),
+            status=BookingStatus.confirmed,
+        )
+        session.add_all([existing_window, existing_block, other_window, other_block, booking])
+        await session.commit()
+
+    def headers(user):
+        return {"Authorization": "Bearer " + create_scoped_access_token(user.id, "admin")}
+
+    app = FastAPI()
+    app.include_router(routes.backoffice_router)
+
+    async def get_session():
+        async with database() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = get_session
+    params = {"date_from": morning.isoformat(), "date_to": (morning + timedelta(days=2)).isoformat()}
+    availability = "/masters/me/availability"
+    blocks = "/masters/me/time-blocks"
+
+    async with AsyncClient(transport=ASGITransport(app), base_url="http://synthetic.test") as client:
+        assert (await client.get(availability, params=params)).status_code == 401
+
+        created_window = await client.post(
+            availability + "/windows", headers=headers(actor),
+            json=interval(afternoon, afternoon + timedelta(hours=2)),
+        )
+        created_day = await client.post(availability + "/days", headers=headers(actor), json={"dates": [str(tomorrow)]})
+        created_block = await client.post(
+            blocks, headers=headers(actor), json=interval(afternoon, afternoon + timedelta(minutes=30)),
+        )
+        for response in (created_window, created_day, created_block):
+            assert response.status_code == 201, response.text
+        assert created_window.json()["master_id"] == created_day.json()[0]["master_id"] == target.id
+        assert created_block.json()["master_id"] == target.id
+
+        window_id, day_id, block_id = created_window.json()["id"], created_day.json()[0]["id"], created_block.json()["id"]
+        for path, target_ids, other_id in (
+            (availability, {existing_window.id, window_id, day_id}, other_window.id),
+            (blocks, {existing_block.id, block_id}, other_block.id),
+        ):
+            source_list = await client.get(path, headers=headers(actor), params=params)
+            other_list = await client.get(path, headers=headers(outsider), params=params)
+            assert source_list.status_code == other_list.status_code == 200
+            assert {row["id"] for row in source_list.json()} == target_ids
+            assert {row["master_id"] for row in source_list.json()} == {target.id}
+            assert [row["id"] for row in other_list.json()] == [other_id]
+            assert (await client.delete(f"{path}/{other_id}", headers=headers(actor))).status_code == 403
+            assert (await client.delete(f"{path}/{min(target_ids)}", headers=headers(outsider))).status_code == 403
+
+        assert (await client.delete(f"{availability}/{existing_window.id}", headers=headers(actor))).status_code == 409
+        for path, row_id in (
+            (availability, window_id), (availability, day_id), (blocks, block_id), (blocks, existing_block.id),
+        ):
+            assert (await client.delete(f"{path}/{row_id}", headers=headers(actor))).status_code == 204
+
+        remaining_windows = await client.get(availability, headers=headers(actor), params=params)
+        remaining_blocks = await client.get(blocks, headers=headers(actor), params=params)
+        assert [row["id"] for row in remaining_windows.json()] == [existing_window.id]
+        assert remaining_blocks.json() == []

@@ -155,9 +155,10 @@ async def list_reviews(
 
 @backoffice_router.post("/refresh", response_model=GoogleBusinessReviewsResponse)
 async def refresh_reviews(
-    _: object = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> GoogleBusinessReviewsResponse:
+    ensure_review_admin(current_user)
     try:
         return await service.get_reviews(session, force_refresh=True)
     except GoogleBusinessReviewsError as exc:

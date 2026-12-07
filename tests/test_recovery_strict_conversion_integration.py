@@ -1,7 +1,6 @@
 """Chronological same-offer recovery conversion without altering legacy metrics."""
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 from unittest.mock import patch
 
@@ -13,6 +12,7 @@ from sqlalchemy import text
 from app.api.v1.routes import booking_recovery as routes
 from app.core.database import get_db_session
 from app.dependencies.auth import get_current_admin_user
+from app.models.admin_user import AdminUser
 from app.models.booking_recovery import BookingRecoveryEventType as Event
 from app.services.booking_recovery_analytics import BookingRecoveryAnalyticsService
 from test_segments_integration import anyio_backend, database
@@ -72,6 +72,8 @@ async def test_strict_same_offer_chronology_cohort_and_http_legacy_contract(data
                 await service.record(session, event_type=kind, event_key=f"{name}:{kind.value}",
                                      anonymous_session_id=anonymous, search_context_id=context,
                                      offer_id="offer-a-123456789", occurred_at=at + timedelta(minutes=minute))
+        staff = AdminUser(email="recovery-staff@example.com", hashed_password="unused-test-hash")
+        session.add(staff)
         await session.commit()
         await session.execute(text("SELECT set_config('TimeZone', :zone, true)"), {"zone": zone})
 
@@ -80,7 +82,7 @@ async def test_strict_same_offer_chronology_cohort_and_http_legacy_contract(data
         async def same_session():
             yield session
         app.dependency_overrides[get_db_session] = same_session
-        app.dependency_overrides[get_current_admin_user] = lambda: SimpleNamespace(id=1, is_superuser=False)
+        app.dependency_overrides[get_current_admin_user] = lambda: staff
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with patch("app.services.booking_recovery_analytics.datetime", ObservedDatetime):
                 response = await client.get("/booking-recovery/summary", params={"date_from": "2026-10-01", "date_to": "2026-10-04"})

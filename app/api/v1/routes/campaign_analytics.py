@@ -2,11 +2,11 @@ from fastapi import APIRouter, Depends, Query, HTTPException
 from pydantic import AwareDatetime
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_superuser
 from app.schemas.campaign_analytics import CampaignOfferAnalytics
 from app.services.campaign_analytics import offer_analytics
 
-backoffice_router = APIRouter(dependencies=[Depends(get_current_admin_user)])
+backoffice_router = APIRouter(dependencies=[Depends(get_superuser)])
 
 
 @backoffice_router.get("/campaign-offer-analytics", response_model=CampaignOfferAnalytics,

@@ -5,10 +5,8 @@ import hmac
 import secrets
 from datetime import UTC, datetime, timedelta
 
-import jwt
-
 from app.core.config import settings
-from app.core.security import ALGORITHM, JWTError, decode_token
+from app.core.security import ALGORITHM, JWTError, decode_token, jwt
 
 
 def session_version(customer) -> int:

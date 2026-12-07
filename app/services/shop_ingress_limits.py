@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import math
+from secrets import randbelow
 from datetime import timedelta
+from ipaddress import IPv6Address, ip_address, ip_network
 from typing import Literal
 
 from fastapi import HTTPException, Request
@@ -16,11 +18,11 @@ from app.models.shop_ingress_limits import ShopIngressAdmission
 # Admission commits independently even while authentication holds a business
 # connection. A separate bounded pool avoids circular waits under saturation.
 ingress_engine = create_async_engine(settings.sqlalchemy_database_uri, pool_size=2,
-                                     max_overflow=2, pool_timeout=3, pool_pre_ping=True)
+                                     max_overflow=2, pool_timeout=3, pool_pre_ping=True, hide_parameters=True)
 AsyncSessionLocal = async_sessionmaker(ingress_engine, expire_on_commit=False)
 
 
-IngressAction = Literal['otp_send', 'otp_verify', 'checkout', 'feedback', 'review', 'profile', 'search', 'cart', 'reminder', 'reminder_email', 'balance_login']
+IngressAction = Literal['otp_send', 'otp_verify', 'checkout', 'feedback', 'review', 'profile', 'search', 'cart', 'reminder', 'reminder_email', 'balance_login', 'backoffice_auth', 'master_register']
 # Per-subject cooldowns do not include the source: moving to another IP cannot reset them.
 SUBJECT_BUDGETS = {'feedback': (1, 30), 'review': (1, 15), 'profile': (1, 1), 'cart': (60, 60)}
 
@@ -54,6 +56,13 @@ async def _admit(action: IngressAction, identity: str, limit: int, window: int, 
                     retry_after = max(1, math.ceil((oldest + timedelta(seconds=window) - now).total_seconds()))
                 else:
                     session.add(ShopIngressAdmission(source_key=key, action=action, admitted_at=now))
+                if action in {"backoffice_auth", "master_register"} and randbelow(128) == 0:
+                    # Retire buckets for sources and account names that never return.
+                    expired = select(ShopIngressAdmission.id).where(
+                        ShopIngressAdmission.action == action,
+                        ShopIngressAdmission.admitted_at <= now - timedelta(minutes=15),
+                    ).order_by(ShopIngressAdmission.admitted_at).limit(512).with_for_update(skip_locked=True)
+                    await session.execute(delete(ShopIngressAdmission).where(ShopIngressAdmission.id.in_(expired)))
     except Exception:
         raise HTTPException(status_code=503, detail={
             'code': 'ingress_unavailable', 'message': 'Request admission is temporarily unavailable',
@@ -79,8 +88,7 @@ async def admit_shop_ingress(request: Request, action: IngressAction, *, session
               'search': settings.search_source_limit,
               'cart': settings.cart_source_limit,
               'reminder': settings.checkout_reminder_source_limit}
-    source = request.client.host if request.client and request.client.host else 'unknown'
-    await _admit(action, f'shop-ingress:v1:{action}:{source}', limits[action],
+    await _admit(action, f'shop-ingress:v1:{action}:{_source(request)}', limits[action],
                  settings.source_limit_window_seconds, session_factory=session_factory)
 
 
@@ -102,3 +110,54 @@ async def admit_balance_login(request: Request, allowed_email: str | None) -> No
     await _admit("balance_login", f"shop-balance:source:{source}", 20, 60, required=True)
     if allowed_email is not None:
         await _admit("balance_login", f"shop-balance:account:{allowed_email}", 10, 60, required=True)
+
+
+def _source(request: Request) -> str:
+    return request.client.host if request.client and request.client.host else "unknown"
+
+
+def _credential_source(request: Request) -> str:
+    host = _source(request)
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return host
+    if isinstance(address, IPv6Address):
+        if address.ipv4_mapped:
+            return str(address.ipv4_mapped)
+        return str(ip_network(f"{address}/64", strict=False))
+    return str(address)
+
+
+async def admit_backoffice_login(request: Request) -> None:
+    await _admit("backoffice_auth", f"login:source:{_credential_source(request)}", 20, 60, required=True)
+
+
+async def admit_backoffice_account(request: Request, email: str) -> None:
+    await _admit("backoffice_auth", f"login:pair:{_credential_source(request)}:{email}", 5, 60, required=True)
+    # A single source cannot exhaust the shared account budget. Rejected
+    # attempts do not extend either window.
+    await _admit("backoffice_auth", f"login:account:{email}", 25, 30, required=True)
+
+
+async def admit_master_registration(request: Request) -> None:
+    await _admit("master_register", f"registration:source:{_credential_source(request)}", 12, 60, required=True)
+
+
+async def admit_registration_verification_source(request: Request) -> None:
+    await _admit("master_register", f"registration:verify-source:{_credential_source(request)}", 30, 60,
+                 required=True)
+
+
+async def admit_registration_email(request: Request, email: str) -> None:
+    await _admit("master_register", f"registration:email-source:{_credential_source(request)}:{email}", 3, 900,
+                 required=True)
+    await _admit("master_register", f"registration:email-send:{email}", 10, 900, required=True)
+
+
+async def admit_registration_send(verification_key: str) -> None:
+    await _admit("master_register", f"registration:handle-send:{verification_key}", 1, 60, required=True)
+
+
+async def admit_registration_confirm(verification_key: str) -> None:
+    await _admit("master_register", f"registration:handle-confirm:{verification_key}", 5, 900, required=True)

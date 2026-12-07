@@ -24,6 +24,7 @@ from sqlalchemy.orm import load_only, selectinload
 
 from app.core.config import settings
 from app.core.database import get_db_session
+from app.services.sales_access import restricted_master
 from app.dependencies.shop_input import SearchText
 from app.dependencies.auth import (
     get_current_admin_user,
@@ -1020,6 +1021,7 @@ def _backoffice_product_response(
     ]
     display_urls = product_image_urls(product)
     data = ProductResponse.model_validate(product).model_dump()
+    data["purchase_unit_cost"] = product.current_purchase_unit_cost
     barbershop_price = product.barbershop_price if show_shop_price or master else None
     if not show_shop_price:
         data["shop_price"] = None
@@ -1028,6 +1030,7 @@ def _backoffice_product_response(
     return BackofficeProductResponse(
         **data,
         barbershop_price=barbershop_price,
+        barbershop_price_override=product.barbershop_price_override if show_shop_price else None,
         effective_shop_price=product.effective_shop_price if show_shop_price else None,
         display_image_url=display_urls[0] if display_urls else None,
         display_image_urls=display_urls,
@@ -1040,7 +1043,7 @@ def _backoffice_product_response(
 @backoffice_router.get("/{product_id}/image-variants", response_model=list[ProductImageVariantResponse])
 async def list_product_image_variants(
     product_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[ProductImageVariantResponse]:
     product = await session.get(Product, product_id)
@@ -1057,7 +1060,7 @@ async def list_product_image_variants(
 @backoffice_router.get("/{product_id}/images", response_model=list[ProductImageResponse])
 async def list_product_images(
     product_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[ProductImageResponse]:
     images = await product_image_service.list_images(session, product_id)
@@ -1144,6 +1147,9 @@ async def backoffice_list_products(
     actor: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[BackofficeProductResponse]:
+    master = await restricted_master(session, actor)
+    if master and not (actor.can_record_sales and actor.can_accept_qr_payments):
+        raise HTTPException(403, "Sales and QR payment permissions required")
     visibility = await CatalogVisibility.load(session)
     parsed_is_active = parse_optional_bool_query(is_active, "is_active")
     parsed_category_id = parse_optional_int_query(category_id, "category_id")
@@ -1183,6 +1189,9 @@ async def backoffice_get_product(
     actor: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BackofficeProductResponse:
+    master = await restricted_master(session, actor)
+    if master and not (actor.can_record_sales and actor.can_accept_qr_payments):
+        raise HTTPException(403, "Sales and QR payment permissions required")
     visibility = await CatalogVisibility.load(session)
     stmt = (
         select(Product)
@@ -1193,7 +1202,6 @@ async def backoffice_get_product(
     product = result.scalar_one_or_none()
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
-    master = await restricted_master(session, actor)
     return _backoffice_product_response(product, visibility, show_shop_price=actor.is_superuser, master=master)
 
 
@@ -1226,6 +1234,8 @@ async def update_product(
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
     changes = payload.model_dump(exclude_unset=True)
+    if "barbershop_price_override" in changes and not current_user.is_superuser:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator access required to change barbershop price")
     if not current_user.is_superuser and changes.get("shop_price") is None:
         changes.pop("shop_price", None)
     updated = await service.update_product(session, product, changes)

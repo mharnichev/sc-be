@@ -166,7 +166,7 @@ class OrderService:
             validate_code_usage=bool(payload.promo_code),
             lock_code=bool(payload.promo_code),
             **({"pos_promotion_id": pos_promotion_id} if pos and pos_promotion_id is not None else {}),
-            **({"barbershop_pricing": True} if pos and barbershop_pricing else {}),
+            **({"barbershop_pricing": barbershop_pricing or "supplier"} if pos else {}),
         )
 
         subtotal = Decimal("0.00")

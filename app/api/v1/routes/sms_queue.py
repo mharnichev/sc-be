@@ -5,12 +5,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_superuser
 from app.models.sms_queue import SmsAccountThrottle, SmsQueueJob
 from app.schemas.common import PaginatedResponse
 from app.schemas.sms_queue import SmsAccountQueueProgress, SmsQueueConfiguration, SmsQueueJobResponse
 
-backoffice_router = APIRouter(dependencies=[Depends(get_current_admin_user)])
+backoffice_router = APIRouter(dependencies=[Depends(get_superuser)])
 
 
 def queue_configuration() -> SmsQueueConfiguration:

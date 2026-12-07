@@ -4,8 +4,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.core.security import JWTError, create_scoped_token, decode_token, verify_password
@@ -14,6 +15,12 @@ from app.models.admin_user import AdminUser
 
 ADMIN_ACCESS_SCOPE = "admin"
 ADMIN_REFRESH_SCOPE = "admin_refresh"
+DUMMY_PASSWORD_HASH = "$2b$12$2zBu8eiWq1BITlfGoGO9RerWvWbE4pkbUjaOiQh7v0SjF10milO3y"
+
+
+def login_failed() -> HTTPException:
+    return HTTPException(status_code=401, detail="Incorrect email or password",
+                         headers={"WWW-Authenticate": "Bearer"})
 
 
 @dataclass(frozen=True)
@@ -24,12 +31,24 @@ class TokenPair:
 
 class AuthService:
     async def authenticate(self, session: AsyncSession, email: str, password: str) -> AdminUser:
-        result = await session.execute(select(AdminUser).where(AdminUser.email == email))
-        user = result.scalar_one_or_none()
-        if not user or not verify_password(password, user.hashed_password):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
-        if not user.is_active:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inactive user")
+        # Older account-creation paths can store mixed-case addresses.
+        matches = (await session.scalars(
+            select(AdminUser)
+            .where(func.lower(AdminUser.email) == email.lower())
+            .order_by((AdminUser.email == email).desc())
+            .limit(2)
+        )).all()
+        user = matches[0] if matches and (len(matches) == 1 or matches[0].email == email) else None
+        valid = 0 < len(password.encode("utf-8")) <= 1024 and "\x00" not in password
+        candidate = password if valid else "invalid-password"
+        password_hash = user.hashed_password if user and valid else DUMMY_PASSWORD_HASH
+        try:
+            verified = await run_in_threadpool(verify_password, candidate, password_hash)
+        except ValueError:
+            await run_in_threadpool(verify_password, candidate, DUMMY_PASSWORD_HASH)
+            verified = False
+        if not (valid and verified and user and user.is_active):
+            raise login_failed()
         return user
 
     def issue_token_pair(self, user: AdminUser, *, session_expires_at: datetime | None = None) -> TokenPair:
@@ -45,11 +64,13 @@ class AuthService:
                 subject=user.id,
                 scope=ADMIN_ACCESS_SCOPE,
                 expires_at=access_expires_at,
+                session_version=user.session_version or 0,
             ),
             refresh_token=create_scoped_token(
                 subject=user.id,
                 scope=ADMIN_REFRESH_SCOPE,
                 expires_at=session_expires_at,
+                session_version=user.session_version or 0,
             ),
         )
 
@@ -72,7 +93,7 @@ class AuthService:
             raise self._credentials_exception()
 
         user = await session.get(AdminUser, user_id)
-        if not user or not user.is_active:
+        if not user or not user.is_active or payload.get("sv", 0) != (user.session_version or 0):
             raise self._credentials_exception()
 
         return self.issue_token_pair(user, session_expires_at=session_expires_at)
