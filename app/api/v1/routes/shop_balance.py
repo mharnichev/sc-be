@@ -3,8 +3,6 @@ from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from jose import JWTError
-
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_serializer, field_validator
@@ -13,7 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.core.security import create_scoped_token, decode_token
+from app.core.security import JWTError, create_scoped_token, decode_token
 from app.dependencies.auth import get_current_admin_user
 from app.models.admin_user import AdminUser
 from app.models.shop_balance import ShopBalanceEntry
