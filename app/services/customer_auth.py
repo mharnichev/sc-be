@@ -150,7 +150,7 @@ class CustomerAuthService:
         result = await session.execute(
             select(Customer).where(Customer.phone.in_(phone_aliases(normalized_phone)))
             .order_by(Customer.phone != normalized_phone, Customer.id).limit(1)
-            .with_for_update(key_share=True).execution_options(populate_existing=True)
+            .with_for_update().execution_options(populate_existing=True)
         )
         customer = result.scalar_one_or_none()
         is_new_customer = False
@@ -161,6 +161,11 @@ class CustomerAuthService:
             await session.flush()
             is_new_customer = True
         else:
+            if not customer.is_active:
+                # Consume the valid code while refusing authentication so it
+                # cannot be replayed after an administrator reactivates the account.
+                await session.commit()
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Could not validate credentials")
             customer.phone_verified_at = now
             customer.last_login_at = now
 
@@ -250,12 +255,21 @@ class CustomerAuthService:
         phone = data.get("phone")
         if phone:
             data["phone"] = self.normalize_phone(phone)
-        if phone and data["phone"] != customer.phone:
+        phone_change_requested = bool(phone and data["phone"] != customer.phone)
+        if phone_change_requested:
             await self._lock_phone_identity(session, data["phone"])
+        if phone_change_requested or ("is_active" in data and data["is_active"] is not None):
             customer = (await session.execute(select(Customer).where(Customer.id == customer.id)
-                .with_for_update(key_share=True).execution_options(populate_existing=True))).scalar_one()
-            if data["phone"] != customer.phone:
+                .with_for_update().execution_options(populate_existing=True))).scalar_one()
+            phone_changed = bool(phone and data["phone"] != customer.phone)
+            active_changed = (
+                "is_active" in data
+                and data["is_active"] is not None
+                and data["is_active"] != customer.is_active
+            )
+            if phone_changed:
                 customer.phone_verified_at = None
+            if phone_changed or active_changed:
                 customer.session_version = session_version(customer) + 1
                 customer.retained_access_token_hash = None
 
@@ -304,6 +318,8 @@ class CustomerAuthService:
         )
         if order_count or booking_count or has_campaign_history is not None:
             customer.is_active = False
+            customer.session_version = session_version(customer) + 1
+            customer.retained_access_token_hash = None
             await session.commit()
             return
 

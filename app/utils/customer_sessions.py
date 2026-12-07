@@ -27,6 +27,8 @@ def issue_customer_token(customer) -> str:
 
 
 def customer_token_allowed(customer, token: str) -> bool:
+    if not getattr(customer, "is_active", False):
+        return False
     try:
         payload = decode_token(token)
     except (JWTError, ValueError, TypeError):
