@@ -26,6 +26,8 @@ from app.schemas.order import (
     CustomerOrderResponse,
     OrderCreate,
     OrderFulfillmentResponse,
+    ProcurementOrderContext,
+    ProcurementOrderItemContext,
     PublicOrderResponse,
     PreliminaryDocumentResponse,
     PreliminaryDocumentCreate,
@@ -40,6 +42,7 @@ from app.schemas.shipment import (ShipmentCreate, ShipmentCommand, ShipmentFixtu
 from app.schemas.mock_cod import (MockCODPaymentCreate, MockReturnShipmentCreate, MockParcelReceiptCreate,
     MockSettlementResponse)
 from app.services import local_sales, order_archive, sales_access
+from app.services.inventory import outstanding_procurement_filters
 from app.services.order import OrderService
 from app.services.shop_ingress_limits import admit_shop_ingress
 from app.services.order_documents import digest, operation_key, make_document, token_document_id, printable
@@ -147,6 +150,23 @@ async def create_order(
     return PublicOrderResponse.model_validate(refreshed)
 
 
+async def require_order_access(
+    session: AsyncSession, actor: AdminUser, *, allow_procurement: bool = False,
+) -> Literal["operations", "barber", "procurement"]:
+    if actor.is_superuser:
+        return "operations"
+    if await sales_access.restricted_master(session, actor):
+        local_sales.require_permission(actor)
+        if not actor.can_accept_qr_payments:
+            raise HTTPException(403, "Sales and QR payment permissions required")
+        return "barber"
+    if actor.can_record_sales or actor.can_manage_shipments or actor.can_fiscalize_sales or actor.can_fiscalize_returns:
+        return "operations"
+    if allow_procurement and actor.can_post_inventory:
+        return "procurement"
+    raise HTTPException(403, "Order operations permission required")
+
+
 @backoffice_router.get("", response_model=PaginatedResponse[OrderSummaryResponse])
 async def list_orders(
     pagination: PaginationDep,
@@ -166,10 +186,7 @@ async def list_orders(
         if term.isascii() and term.isdecimal() and len(term) <= 10 and int(term) <= 2147483647:
             fields.append(Order.id == int(term))
         stmt = stmt.where(or_(*fields))
-    if await sales_access.restricted_master(session, current_admin):
-        local_sales.require_permission(current_admin)
-        if not current_admin.can_accept_qr_payments:
-            raise HTTPException(403, "Sales and QR payment permissions required")
+    if await require_order_access(session, current_admin) == "barber":
         stmt = stmt.where(Order.created_by_user_id == current_admin.id,
             Order.channel == "backoffice_pos")
     items, total = await repo.list(session, stmt=stmt, page=pagination.page, page_size=pagination.page_size)
@@ -218,6 +235,7 @@ async def get_order_fulfillment(
     current_admin: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> OrderFulfillmentResponse:
+    await require_order_access(session, current_admin)
     stmt = select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
     order = (await session.execute(stmt)).scalar_one_or_none()
     if order is None:
@@ -226,12 +244,29 @@ async def get_order_fulfillment(
     return OrderFulfillmentResponse.model_validate(order)
 
 
-@backoffice_router.get("/{order_id}", response_model=BackofficeOrderResponse)
+@backoffice_router.get("/{order_id}", response_model=BackofficeOrderResponse | ProcurementOrderContext)
 async def get_order(
     order_id: int,
     current_admin: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
-) -> BackofficeOrderResponse:
+) -> BackofficeOrderResponse | ProcurementOrderContext:
+    access = await require_order_access(session, current_admin, allow_procurement=True)
+    if access == "procurement":
+        rows = (await session.execute(
+            select(Order.customer_name, OrderItem.id, OrderItem.quantity, OrderItem.quantity_from_stock)
+            .join(Order, Order.id == OrderItem.order_id)
+            .where(Order.id == order_id, *outstanding_procurement_filters())
+            .order_by(OrderItem.id)
+        )).all()
+        if not rows:
+            raise HTTPException(404, "Order not found")
+        return ProcurementOrderContext(
+            id=order_id, customer_name=rows[0].customer_name,
+            items=[
+                ProcurementOrderItemContext(id=row.id, quantity=row.quantity, quantity_from_stock=row.quantity_from_stock)
+                for row in rows
+            ],
+        )
     stmt = select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
     result = await session.execute(stmt)
     order = result.scalar_one_or_none()
@@ -256,6 +291,8 @@ async def update_order_status(
         await order_archive.cancel(session, current_admin, order_id,
             OrderCancellationCommand(expected_revision=payload.expected_revision, comment=payload.comment), idempotency_key)
         return await get_order(order_id, current_admin, session)
+    if not (current_admin.is_superuser or current_admin.can_manage_shipments):
+        raise HTTPException(403, "Order operations permission required")
     await service.update_status(
         session,
         order_id,
@@ -330,6 +367,7 @@ async def admin_document(
     current_admin: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> HTMLResponse:
+    await require_order_access(session, current_admin)
     await sales_access.own_sale(session, current_admin, await local_sales.load(session, order_id))
     document = (await session.execute(
         select(PreliminaryDocument).where(
@@ -349,6 +387,8 @@ async def create_preliminary_document(
     session: AsyncSession = Depends(get_db_session),
 ) -> PreliminaryDocumentResponse:
     await sales_access.deny_master(session, current_admin)
+    if not (current_admin.is_superuser or current_admin.can_record_sales):
+        raise HTTPException(403, "Order operations permission required")
     key = operation_key(idempotency_key, f"preliminary:{current_admin.id}:{order_id}")
     request_hash = digest(payload.model_dump())
     order = (await session.execute(

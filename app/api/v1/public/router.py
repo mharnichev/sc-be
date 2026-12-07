@@ -8,6 +8,7 @@ from app.api.v1.routes import (
     booking_alternatives,
     booking_recovery,
     bookings,
+    master_registration,
     brands,
     categories,
     customers,
@@ -62,3 +63,5 @@ router.include_router(fiscal_returns.public_router, tags=['mock:fiscal-returns']
 
 from app.api.v1.routes import checkout_reminders
 router.include_router(checkout_reminders.public_router, tags=["public:checkout-reminders"])
+
+router.include_router(master_registration.public_router, tags=["public:master-registration"])

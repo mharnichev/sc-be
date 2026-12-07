@@ -31,6 +31,15 @@ from app.models.order import Order, OrderItem, OrderStatus, ProcurementStatus
 from app.models.product import Product
 
 
+def outstanding_procurement_filters(statuses: Iterable[ProcurementStatus] | None = None):
+    wanted = tuple(statuses or (ProcurementStatus.to_order, ProcurementStatus.ordered))
+    return (
+        OrderItem.procurement_status.in_(wanted),
+        OrderItem.quantity_to_order > OrderItem.quantity_received_for_order,
+        Order.status.not_in((OrderStatus.cancelled, OrderStatus.completed)),
+    )
+
+
 def normalize_barcode(value: str | None) -> str | None:
     """Validate without altering scanner text, including leading zeroes."""
     if value is None:
@@ -297,16 +306,11 @@ class InventoryService:
         session: AsyncSession,
         statuses: Iterable[ProcurementStatus] | None = None,
     ) -> list[dict[str, Any]]:
-        wanted = tuple(statuses or (ProcurementStatus.to_order, ProcurementStatus.ordered))
         stmt = (
             select(OrderItem, Product)
             .join(Product, Product.id == OrderItem.product_id)
             .join(Order, Order.id == OrderItem.order_id)
-            .where(
-                OrderItem.procurement_status.in_(wanted),
-                OrderItem.quantity_to_order > OrderItem.quantity_received_for_order,
-                Order.status.not_in((OrderStatus.cancelled, OrderStatus.completed)),
-            )
+            .where(*outstanding_procurement_filters(statuses))
             .order_by(Product.name.asc(), OrderItem.order_id.asc(), OrderItem.id.asc())
         )
         grouped: dict[int, dict[str, Any]] = {}

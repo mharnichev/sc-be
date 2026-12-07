@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_catalog_manager
 from app.dependencies.common import PaginationDep
 from app.models.brand import Brand
 from app.repositories.base import BaseRepository
@@ -69,7 +69,7 @@ async def get_brand(brand_id: int, session: AsyncSession = Depends(get_db_sessio
 async def backoffice_list_brands(
     pagination: PaginationDep,
     search: str | None = Query(default=None),
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[BrandResponse]:
     stmt = select(Brand).order_by(Brand.name.asc())
@@ -87,7 +87,7 @@ async def backoffice_list_brands(
 @backoffice_router.get("/{brand_id}", response_model=BrandResponse)
 async def backoffice_get_brand(
     brand_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> BrandResponse:
     brand = await repo.get(session, brand_id)
@@ -99,7 +99,7 @@ async def backoffice_get_brand(
 @backoffice_router.post("", response_model=BrandResponse, status_code=status.HTTP_201_CREATED)
 async def create_brand(
     payload: BrandCreate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> BrandResponse:
     brand = await repo.create(session, payload.model_dump())
@@ -110,7 +110,7 @@ async def create_brand(
 async def update_brand(
     brand_id: int,
     payload: BrandUpdate,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> BrandResponse:
     brand = await repo.get(session, brand_id)
@@ -123,7 +123,7 @@ async def update_brand(
 @backoffice_router.delete("/{brand_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_brand(
     brand_id: int,
-    _: object = Depends(get_current_admin_user),
+    _: object = Depends(get_catalog_manager),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
     brand = await repo.get(session, brand_id)

@@ -6,13 +6,14 @@ import hmac
 import secrets
 from typing import Any
 
-from jose import JWTError, jwt
+import jwt
+from jwt.exceptions import InvalidTokenError as JWTError
 from passlib.context import CryptContext
 
 from app.core.config import settings
 
 ALGORITHM = "HS256"
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+pwd_context = CryptContext(schemes=["bcrypt", "bcrypt_sha256"], deprecated="auto")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -31,10 +32,12 @@ def create_access_token(subject: str | Any, expires_delta: timedelta | None = No
     return jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
 
 
-def create_scoped_token(subject: str | Any, scope: str, expires_at: datetime, *, token_id: str | None = None) -> str:
+def create_scoped_token(subject: str | Any, scope: str, expires_at: datetime, *, token_id: str | None = None, session_version: int = 0) -> str:
     payload = {"sub": str(subject), "scope": scope, "exp": expires_at}
     if token_id is not None:
         payload["jti"] = token_id
+    if session_version:
+        payload["sv"] = session_version
     return jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
 
 

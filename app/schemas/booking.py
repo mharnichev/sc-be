@@ -270,9 +270,11 @@ class MasterBase(BaseModel):
 
 class MasterCreate(MasterBase):
     password: str | None = Field(default=None, min_length=6, max_length=128)
+    login_enabled: bool | None = None
 
 
 class MasterUpdate(BaseModel):
+    login_enabled: bool | None = None
     full_name: str | None = Field(default=None, min_length=2, max_length=255)
     last_name: str | None = Field(default=None, min_length=2, max_length=255)
     first_name_en: str | None = Field(default=None, min_length=2, max_length=255)
@@ -336,6 +338,7 @@ class MasterResponse(TimestampedResponse):
 
 
 class MasterBackofficeResponse(MasterResponse):
+    login_enabled: bool | None = None
     passport_photo_url: str | None = None
     passport_photo_upload_id: int | None = None
     passport_photo: UploadResponse | None = None
