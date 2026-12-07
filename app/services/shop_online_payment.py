@@ -12,11 +12,10 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi import HTTPException
-from jose import JWTError
 from sqlalchemy import func, select
 
 from app.core.config import settings
-from app.core.security import decode_token
+from app.core.security import JWTError, decode_token
 from app.models.admin_user import AdminUser
 from app.models.order import Order, OrderIntent, OrderStatus
 from app.models.shop_payments import ShopPaymentIntent
