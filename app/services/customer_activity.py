@@ -178,7 +178,11 @@ class CustomerActivityService:
         ):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired activity link")
         customer = await session.get(Customer, access.customer_id)
-        if customer is None or int(getattr(access, "session_version", 0) or 0) != session_version(customer):
+        if (
+            customer is None
+            or not customer.is_active
+            or int(getattr(access, "session_version", 0) or 0) != session_version(customer)
+        ):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid activity link")
         access.last_used_at = now
         access.use_count += 1

@@ -11,6 +11,7 @@ from app.core.security import decode_token
 from app.dependencies.auth import get_current_master
 from app.models.admin_user import AdminUser
 from app.services.auth import ADMIN_ACCESS_SCOPE, ADMIN_REFRESH_SCOPE, AuthService
+from app.utils.customer_sessions import customer_token_allowed, issue_customer_token
 
 
 class FakeSession:
@@ -45,6 +46,20 @@ def current_user(*, is_superuser: bool = False, can_post_inventory: bool = False
         created_at=now,
         updated_at=now,
     )
+
+
+def test_customer_bearer_token_is_rejected_for_inactive_customer() -> None:
+    customer = SimpleNamespace(id=123, is_active=False, session_version=0)
+    token = issue_customer_token(customer)
+
+    assert not customer_token_allowed(customer, token)
+
+
+def test_customer_bearer_token_remains_valid_for_active_customer() -> None:
+    customer = SimpleNamespace(id=123, is_active=True, session_version=0)
+    token = issue_customer_token(customer)
+
+    assert customer_token_allowed(customer, token)
 
 
 def test_backoffice_token_pair_uses_admin_and_refresh_scopes() -> None:
