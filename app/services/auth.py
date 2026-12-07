@@ -4,12 +4,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
-from jose import JWTError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.security import create_scoped_token, decode_token, verify_password
+from app.core.security import JWTError, create_scoped_token, decode_token, verify_password
 from app.models.admin_user import AdminUser
 
 

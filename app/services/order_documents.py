@@ -9,12 +9,11 @@ import re
 from uuid import UUID
 
 from fastapi import HTTPException
-from jose import JWTError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from app.core.security import create_scoped_token, decode_token
+from app.core.security import JWTError, create_scoped_token, decode_token
 from app.models.order import Order, OrderIntent, PreliminaryDocument
 
 NOTICE = "Попереднє замовлення. Не є фіскальним чеком"

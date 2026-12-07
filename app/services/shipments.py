@@ -9,11 +9,10 @@ from html import escape
 from uuid import uuid4
 
 from fastapi import HTTPException
-from jose import JWTError
 from sqlalchemy import select
 
 from app.core.config import settings
-from app.core.security import decode_token
+from app.core.security import JWTError, decode_token
 from app.models.order import Order, OrderHandover, OrderStatus
 from app.models.shipment import Shipment, ShipmentEvent, MockCarrierRecord
 from app.schemas.order import BackofficeOrderResponse
