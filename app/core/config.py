@@ -131,6 +131,14 @@ class Settings(BaseSettings):
             raise ValueError("Pilot checkout requires SHOP_CHECKOUT_ENABLED=false")
         return self
 
+    @model_validator(mode="after")
+    def browser_session_absolute_lifetimes_cover_idle_ttls(self):
+        if self.backoffice_browser_session_absolute_ttl_days < self.backoffice_browser_session_idle_ttl_days:
+            raise ValueError("Backoffice browser session absolute TTL must cover its idle TTL")
+        if self.customer_browser_session_absolute_ttl_days < self.customer_browser_session_idle_ttl_days:
+            raise ValueError("Customer browser session absolute TTL must cover its idle TTL")
+        return self
+
     shop_order_operations_enabled: bool = Field(default=False, alias="SHOP_ORDER_OPERATIONS_ENABLED")
     shop_fiscal_mock_enabled: bool = Field(default=False, alias="SHOP_FISCAL_MOCK_ENABLED")
     shop_carrier_returns_mock_enabled: bool = Field(default=False, alias="SHOP_CARRIER_RETURNS_MOCK_ENABLED")
@@ -161,6 +169,18 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = Field(default=60, alias="ACCESS_TOKEN_EXPIRE_MINUTES")
     backoffice_refresh_token_expire_days: int = Field(default=7, alias="BACKOFFICE_REFRESH_TOKEN_EXPIRE_DAYS")
     customer_access_token_expire_days: int = Field(default=30, alias="CUSTOMER_ACCESS_TOKEN_EXPIRE_DAYS")
+    backoffice_browser_session_idle_ttl_days: int = Field(
+        default=7, ge=1, le=3650, alias="BACKOFFICE_BROWSER_SESSION_IDLE_TTL_DAYS",
+    )
+    backoffice_browser_session_absolute_ttl_days: int = Field(
+        default=30, ge=1, le=3650, alias="BACKOFFICE_BROWSER_SESSION_ABSOLUTE_TTL_DAYS",
+    )
+    customer_browser_session_idle_ttl_days: int = Field(
+        default=30, ge=1, le=3650, alias="CUSTOMER_BROWSER_SESSION_IDLE_TTL_DAYS",
+    )
+    customer_browser_session_absolute_ttl_days: int = Field(
+        default=365, ge=1, le=3650, alias="CUSTOMER_BROWSER_SESSION_ABSOLUTE_TTL_DAYS",
+    )
     otp_code_ttl_minutes: int = Field(default=10, alias="OTP_CODE_TTL_MINUTES")
     otp_resend_interval_seconds: int = Field(default=120, alias="OTP_RESEND_INTERVAL_SECONDS")
     otp_max_sends_per_day: int = Field(default=3, alias="OTP_MAX_SENDS_PER_DAY")

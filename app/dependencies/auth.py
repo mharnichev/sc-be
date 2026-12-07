@@ -61,6 +61,18 @@ async def get_current_admin_user(
     return user
 
 
+async def get_current_admin_browser_user(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> AdminUser:
+    if ADMIN_COOKIE not in request.cookies:
+        raise _credentials_exception()
+    user = await _resolve_admin(request, None, session)
+    if user is None:
+        raise _credentials_exception()
+    return user
+
+
 async def get_current_admin_user_for_bootstrap(
     request: Request,
     token: str | None = Depends(oauth2_scheme),
@@ -208,6 +220,25 @@ async def get_current_customer(
     session: AsyncSession = Depends(get_db_session),
 ) -> Customer:
     return await _get_required_customer(request, credentials, browser, session)
+
+
+async def get_current_customer_browser_user(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> Customer:
+    if CUSTOMER_COOKIE not in request.cookies:
+        raise _credentials_exception()
+    browser = await _read_customer_browser_session(request, session)
+    if browser is None or browser.customer_id is None:
+        raise _credentials_exception()
+    customer = await session.get(Customer, browser.customer_id)
+    if (
+        customer is None
+        or not customer.is_active
+        or browser.principal_version != session_version(customer)
+    ):
+        raise _credentials_exception()
+    return customer
 
 
 async def get_current_customer_for_bootstrap(

@@ -154,9 +154,12 @@ async def test_cart_merge_cookie_binding_and_guest_bearer_paths(database, monkey
         session.add_all([cookie_customer, bearer_customer, product])
         await session.flush()
         cookie_value = secrets.token_urlsafe(32)
+        cookie_expiry = datetime.now(UTC) + timedelta(days=1)
         session.add(AccountSession(
             token_hash=token_hash(cookie_value), kind=CUSTOMER_BROWSER,
-            expires_at=datetime.now(UTC) + timedelta(days=1), customer_id=cookie_customer.id,
+            expires_at=cookie_expiry,
+            absolute_expires_at=cookie_expiry,
+            customer_id=cookie_customer.id,
             principal_version=session_version(cookie_customer),
         ))
         cookie_customer_id, bearer_customer_id, product_id = cookie_customer.id, bearer_customer.id, product.id

@@ -10,7 +10,8 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db_session
 from app.dependencies.auth import (
-    customer_bearer_scheme, get_current_admin_user, get_current_customer, get_current_customer_for_bootstrap,
+    customer_bearer_scheme, get_current_admin_user, get_current_customer, get_current_customer_browser_user,
+    get_current_customer_for_bootstrap,
     get_customer_browser_session, get_customer_browser_session_for_logout, get_superuser,
 )
 from app.dependencies.common import PaginationDep, parse_optional_bool_query
@@ -29,6 +30,8 @@ from app.schemas.auth import (
     CustomerOtpRequestResponse,
     CustomerOtpVerifyRequest,
     CustomerPhoneChangeConfirm,
+    BrowserSessionRenewRequest,
+    BrowserSessionRenewResponse,
     CustomerProfileUpdate,
     PublicCustomerProfileUpdate,
     CustomerResponse,
@@ -41,7 +44,14 @@ from app.schemas.booking import BookingBackofficeResponse, CustomerBookingStatsI
 from app.schemas.order import OrderSummaryResponse
 from app.schemas.shop import CartItemCreate, CartItemResponse, CartMergeRequest, WishlistItemCreate, WishlistItemResponse
 from app.services.customer_auth import CustomerAuthService
-from app.services.account_sessions import CUSTOMER_COOKIE, end_browser_session, no_store, require_browser_origin, start_browser_session
+from app.services.account_sessions import (
+    CUSTOMER_COOKIE,
+    end_browser_session,
+    no_store,
+    renew_browser_session,
+    require_browser_origin,
+    start_browser_session,
+)
 from app.services.shop_ingress_limits import admit_shop_ingress, admit_shop_subject
 from app.services.catalog_assembly import build_shop_product_response, review_stats as _review_stats
 from app.services.catalog_visibility import CatalogVisibility
@@ -115,6 +125,33 @@ async def customer_logout(
     _browser: AccountSession | None = Depends(get_customer_browser_session_for_logout),
 ) -> None:
     await end_browser_session(session, request, response, CUSTOMER_COOKIE, _browser)
+
+
+@public_router.post(
+    "/auth/session/renew",
+    response_model=BrowserSessionRenewResponse,
+    dependencies=[Depends(require_browser_origin)],
+)
+async def renew_customer_browser_session(
+    payload: BrowserSessionRenewRequest,
+    request: Request,
+    response: Response,
+    current_customer: Customer = Depends(get_current_customer_browser_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> BrowserSessionRenewResponse:
+    no_store(response)
+    renewal = await renew_browser_session(
+        session,
+        request,
+        CUSTOMER_COOKIE,
+        current_customer,
+        recent_user_activity=payload.recent_user_activity,
+    )
+    return BrowserSessionRenewResponse(
+        expires_at=renewal.expires_at,
+        absolute_expires_at=renewal.absolute_expires_at,
+        renew_after=renewal.renew_after,
+    )
 
 
 @public_router.get("/me", response_model=CustomerResponse)
