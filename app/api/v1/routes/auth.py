@@ -8,7 +8,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_admin_browser_session, get_current_admin_user_for_bootstrap
+from app.models.account_session import AccountSession
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.schemas.auth import (
@@ -97,14 +98,15 @@ async def close_browser_session(
     request: Request,
     response: Response,
     session: AsyncSession = Depends(get_db_session),
+    _browser: AccountSession | None = Depends(get_admin_browser_session),
 ) -> None:
-    await end_browser_session(session, request, response, ADMIN_COOKIE)
+    await end_browser_session(session, request, response, ADMIN_COOKIE, _browser)
 
 
 @backoffice_router.get("/me", response_model=AdminUserResponse)
 async def me(
     response: Response,
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_current_admin_user_for_bootstrap),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminUserResponse:
     no_store(response)

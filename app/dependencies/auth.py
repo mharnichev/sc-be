@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import Depends, HTTPException, Request, Response, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,27 +11,43 @@ from app.models.account_session import AccountSession
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.customer import Customer
-from app.services.account_sessions import ADMIN_COOKIE, CUSTOMER_COOKIE, clear_browser_cookie, read_browser_session
+from app.services.account_sessions import ADMIN_COOKIE, CUSTOMER_COOKIE, read_browser_session
 from app.services.sales_access import deny_master, restricted_master
 from app.utils.customer_sessions import customer_token_allowed, session_version
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/backoffice/auth/login", auto_error=False)
 customer_bearer_scheme = HTTPBearer(auto_error=False)
 optional_bearer_scheme = HTTPBearer(auto_error=False)
+EXPECTED_PRINCIPAL_HEADER = "X-Expected-Principal"
 
 
-def _credentials_exception(cookie: str | None = None) -> HTTPException:
-    headers = {"WWW-Authenticate": "Bearer"}
-    if cookie:
-        response = Response()
-        clear_browser_cookie(response, cookie)
-        headers["Set-Cookie"] = response.headers["Set-Cookie"]
-        headers["Cache-Control"] = response.headers["Cache-Control"]
+def _credentials_exception() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
-        headers=headers,
+        headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
     )
+
+
+def _principal_context_exception() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="principal_context_changed",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _require_expected_principal(
+    request: Request,
+    expected: str,
+    *,
+    allow_missing: bool = False,
+) -> None:
+    actual = request.headers.get(EXPECTED_PRINCIPAL_HEADER)
+    if actual is None and allow_missing:
+        return
+    if actual != expected:
+        raise _principal_context_exception()
 
 
 async def get_current_admin_user(
@@ -41,7 +57,18 @@ async def get_current_admin_user(
 ) -> AdminUser:
     user = await _resolve_admin(request, token, session)
     if user is None:
-        raise _credentials_exception(ADMIN_COOKIE if ADMIN_COOKIE in request.cookies else None)
+        raise _credentials_exception()
+    return user
+
+
+async def get_current_admin_user_for_bootstrap(
+    request: Request,
+    token: str | None = Depends(oauth2_scheme),
+    session: AsyncSession = Depends(get_db_session),
+) -> AdminUser:
+    user = await _resolve_admin(request, token, session, allow_missing_principal=True)
+    if user is None:
+        raise _credentials_exception()
     return user
 
 
@@ -50,18 +77,61 @@ async def get_optional_admin_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(optional_bearer_scheme),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminUser | None:
-    return await _resolve_admin(request, credentials.credentials if credentials else None, session)
+    user = await _resolve_admin(request, credentials.credentials if credentials else None, session)
+    if ADMIN_COOKIE in request.cookies and user is None:
+        raise _credentials_exception()
+    return user
 
 
-async def _resolve_admin(request: Request, token: str | None, session: AsyncSession) -> AdminUser | None:
+async def get_admin_browser_session(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> AccountSession | None:
+    browser = await _read_admin_browser_session(request, session)
+    if browser is None and request.headers.get(EXPECTED_PRINCIPAL_HEADER) is not None:
+        raise _principal_context_exception()
+    return browser
+
+
+async def _read_admin_browser_session(
+    request: Request,
+    session: AsyncSession,
+    *,
+    allow_missing_principal: bool = False,
+) -> AccountSession | None:
+    if ADMIN_COOKIE not in request.cookies:
+        return None
+    browser = await read_browser_session(session, request, ADMIN_COOKIE)
+    if browser is None or browser.admin_id is None:
+        return None
+    _require_expected_principal(
+        request,
+        f"admin:{browser.admin_id}",
+        allow_missing=allow_missing_principal,
+    )
+    return browser
+
+
+async def _resolve_admin(
+    request: Request,
+    token: str | None,
+    session: AsyncSession,
+    *,
+    allow_missing_principal: bool = False,
+) -> AdminUser | None:
     if ADMIN_COOKIE in request.cookies:
-        browser = await read_browser_session(session, request, ADMIN_COOKIE)
-        if browser is None or browser.admin_id is None:
+        browser = await _read_admin_browser_session(
+            request, session, allow_missing_principal=allow_missing_principal,
+        )
+        if browser is None:
             return None
         user = await session.get(AdminUser, browser.admin_id)
         if not user or not user.is_active or browser.principal_version != session_version(user):
             return None
         return user
+
+    if token is None and request.headers.get(EXPECTED_PRINCIPAL_HEADER) is not None:
+        raise _principal_context_exception()
 
     try:
         payload = decode_token(token or "")
@@ -80,42 +150,99 @@ async def get_customer_browser_session(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
 ) -> AccountSession | None:
+    return await _read_customer_browser_session(request, session)
+
+
+async def get_customer_browser_session_for_bootstrap(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> AccountSession | None:
+    return await _read_customer_browser_session(request, session, allow_missing_principal=True)
+
+
+async def get_customer_browser_session_for_logout(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> AccountSession | None:
+    browser = await _read_customer_browser_session(request, session, ignore_invalid=True)
+    if browser is None and request.headers.get(EXPECTED_PRINCIPAL_HEADER) is not None:
+        raise _principal_context_exception()
+    return browser
+
+
+async def _read_customer_browser_session(
+    request: Request,
+    session: AsyncSession,
+    *,
+    allow_missing_principal: bool = False,
+    ignore_invalid: bool = False,
+) -> AccountSession | None:
     if CUSTOMER_COOKIE not in request.cookies:
         return None
     browser = await read_browser_session(session, request, CUSTOMER_COOKIE)
-    if browser is None:
-        raise _credentials_exception(CUSTOMER_COOKIE)
+    if browser is None or browser.customer_id is None:
+        if ignore_invalid:
+            return None
+        raise _credentials_exception()
+    _require_expected_principal(
+        request,
+        f"customer:{browser.customer_id}",
+        allow_missing=allow_missing_principal,
+    )
     return browser
 
 
 async def get_current_customer(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(customer_bearer_scheme),
     browser: AccountSession | None = Depends(get_customer_browser_session),
     session: AsyncSession = Depends(get_db_session),
 ) -> Customer:
-    customer = await _resolve_customer(credentials, browser, session)
+    return await _get_required_customer(request, credentials, browser, session)
+
+
+async def get_current_customer_for_bootstrap(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(customer_bearer_scheme),
+    browser: AccountSession | None = Depends(get_customer_browser_session_for_bootstrap),
+    session: AsyncSession = Depends(get_db_session),
+) -> Customer:
+    return await _get_required_customer(request, credentials, browser, session)
+
+
+async def _get_required_customer(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+    browser: AccountSession | None,
+    session: AsyncSession,
+) -> Customer:
+    customer = await _resolve_customer(request, credentials, browser, session)
     if customer is None:
-        raise _credentials_exception(CUSTOMER_COOKIE if browser is not None else None)
+        raise _credentials_exception()
     return customer
 
 
 async def get_optional_current_customer(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(optional_bearer_scheme),
     browser: AccountSession | None = Depends(get_customer_browser_session),
     session: AsyncSession = Depends(get_db_session),
 ) -> Customer | None:
-    customer = await _resolve_customer(credentials, browser, session)
+    customer = await _resolve_customer(request, credentials, browser, session)
     if browser is not None and customer is None:
-        raise _credentials_exception(CUSTOMER_COOKIE)
+        raise _credentials_exception()
     return customer
 
 
 async def _resolve_customer(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None,
     browser: AccountSession | None,
     session: AsyncSession,
 ) -> Customer | None:
     token = credentials.credentials if credentials else None
+    if browser is None and token is None and request.headers.get(EXPECTED_PRINCIPAL_HEADER) is not None:
+        raise _principal_context_exception()
     customer_id = browser.customer_id if browser else _subject_in_scope(token, "customer")
     if customer_id is None:
         return None

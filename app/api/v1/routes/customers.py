@@ -10,7 +10,8 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db_session
 from app.dependencies.auth import (
-    customer_bearer_scheme, get_current_admin_user, get_current_customer, get_customer_browser_session, get_superuser,
+    customer_bearer_scheme, get_current_admin_user, get_current_customer, get_current_customer_for_bootstrap,
+    get_customer_browser_session, get_customer_browser_session_for_logout, get_superuser,
 )
 from app.dependencies.common import PaginationDep, parse_optional_bool_query
 from app.models.customer import Customer
@@ -111,12 +112,16 @@ async def verify_customer_session(
 @public_router.post("/auth/logout", status_code=204, dependencies=[Depends(require_browser_origin)])
 async def customer_logout(
     request: Request, response: Response, session: AsyncSession = Depends(get_db_session),
+    _browser: AccountSession | None = Depends(get_customer_browser_session_for_logout),
 ) -> None:
-    await end_browser_session(session, request, response, CUSTOMER_COOKIE)
+    await end_browser_session(session, request, response, CUSTOMER_COOKIE, _browser)
 
 
 @public_router.get("/me", response_model=CustomerResponse)
-async def customer_me(response: Response, current_customer: Customer = Depends(get_current_customer)) -> CustomerResponse:
+async def customer_me(
+    response: Response,
+    current_customer: Customer = Depends(get_current_customer_for_bootstrap),
+) -> CustomerResponse:
     no_store(response)
     return CustomerResponse.model_validate(current_customer)
 
