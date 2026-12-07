@@ -460,6 +460,10 @@ Each refresh token works once. After an old session token expires or fails refre
 
 The browser UI signs in with `POST /api/v1/backoffice/auth/session` and signs out with `DELETE` on the same route.
 Both require the browser's same-origin request. The browser uses its secure session cookie to read `/me`.
+After the initial `/me`, cookie-authenticated requests must include `X-Expected-Principal: admin:<id>`.
+If the active browser account changes, the API returns `409` with `detail: principal_context_changed`;
+reload the session before a new user action instead of automatically repeating the original request.
+Bearer clients do not need this header.
 
 Fetch the current backoffice user:
 

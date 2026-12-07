@@ -5,6 +5,11 @@ The shop browser verifies OTP with `POST /customers/auth/verify-session`, which 
 a secure session cookie. Browser mutations require the same origin. `POST /customers/auth/logout` ends the
 browser session. API clients use the Bearer token returned by `POST /customers/auth/verify-otp`.
 
+After loading the profile, browser requests using the session cookie must include
+`X-Expected-Principal: customer:<id>`. The initial `GET /customers/me` may omit this header. A changed
+browser account returns `409` with `detail: principal_context_changed`; reload the session before a new
+user action and do not automatically repeat the original request. Bearer clients do not need this header.
+
 ## Order history
 
 `GET /orders/me?page=1&page_size=20` returns `{total,page,page_size,items}`. Page

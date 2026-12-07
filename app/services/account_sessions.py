@@ -88,7 +88,34 @@ async def remove_browser_session(session: AsyncSession, request: Request, cookie
         ))
 
 
-async def end_browser_session(session: AsyncSession, request: Request, response: Response, cookie: str) -> None:
-    await remove_browser_session(session, request, cookie)
+async def end_browser_session(
+    session: AsyncSession,
+    request: Request,
+    response: Response,
+    cookie: str,
+    browser_session: AccountSession | None,
+) -> None:
+    no_store(response)
+    token = request.cookies.get(cookie)
+    kind = BROWSER_SESSION_KINDS[cookie]
+    if (
+        browser_session is None
+        or token is None
+        or not _COOKIE_TOKEN.fullmatch(token)
+        or browser_session.kind != kind
+        or browser_session.token_hash != token_hash(token)
+    ):
+        return
+
+    deleted_token = await session.scalar(
+        delete(AccountSession).where(
+            AccountSession.token_hash == browser_session.token_hash,
+            AccountSession.kind == kind,
+            AccountSession.expires_at > datetime.now(UTC),
+        ).returning(AccountSession.token_hash)
+    )
+    if deleted_token is None:
+        await session.rollback()
+        return
     await session.commit()
     clear_browser_cookie(response, cookie)
