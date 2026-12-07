@@ -125,7 +125,8 @@ async def test_direct_api_pilot_denies_before_order_service(pilot, monkeypatch, 
         json={**body, "customer_id": 10, "shop_checkout_pilot_customer_ids": "10"},
         headers={"Idempotency-Key": str(uuid4()), "X-Customer-ID": "10", "X-Shop-Checkout-Enabled": "true",
                  **({"Authorization": authorization} if authorization else {})})
-    assert response.status_code == (401 if identity in {"invalid", "basic", "expired", "admin", "forged", "revoked"} else 503), response.text
+    unauthorized = {"invalid", "basic", "expired", "admin", "forged", "revoked", "inactive"}
+    assert response.status_code == (401 if identity in unauthorized else 503), response.text
     async with factory() as session:
         assert await session.scalar(select(func.count()).select_from(Order)) == 0
         assert await session.scalar(select(func.count()).select_from(OrderIntent)) == 0

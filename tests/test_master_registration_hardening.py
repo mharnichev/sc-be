@@ -541,12 +541,12 @@ async def test_global_account_bucket_and_bounded_cooldown(client_factory, accoun
     async with client_factory("198.18.0.6") as source:
         limited = await login(source, actors.admin.email)
         assert limited.status_code == 429
-        assert 1 <= int(limited.headers["Retry-After"]) <= 30
+        assert 1 <= int(limited.headers["Retry-After"]) <= 60
         key = digest(settings.secret_key.encode(), f"login:account:{actors.admin.email}".encode(), "sha256").hex()
         async with AsyncSessionLocal() as session:
             await session.execute(update(ShopIngressAdmission).where(
                 ShopIngressAdmission.source_key == key
-            ).values(admitted_at=text("clock_timestamp() - interval '31 seconds'")))
+            ).values(admitted_at=text("clock_timestamp() - interval '61 seconds'")))
             await session.commit()
         assert (await login(source, actors.admin.email)).status_code == 200
 

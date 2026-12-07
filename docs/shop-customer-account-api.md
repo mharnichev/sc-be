@@ -1,8 +1,9 @@
 # Shop customer account API
 
-These contracts are for `sc-fe/apps/shop`. Routes are relative to `/api/v1/public`.
-Customer routes require `Authorization: Bearer <customer access_token>` returned by
-`POST /customers/auth/verify-otp`.
+Routes are relative to `/api/v1/public`.
+The shop browser verifies OTP with `POST /customers/auth/verify-session`, which returns the profile and sets
+a secure session cookie. Browser mutations require the same origin. `POST /customers/auth/logout` ends the
+browser session. API clients use the Bearer token returned by `POST /customers/auth/verify-otp`.
 
 ## Order history
 
