@@ -96,6 +96,7 @@ class AuthService:
             admin_id=user.id,
             principal_version=session_version(user),
             expires_at=expires_at,
+            absolute_expires_at=expires_at,
         ))
         await session.commit()
         return tokens

@@ -30,6 +30,16 @@ class BackofficeBrowserLogin(BaseModel):
     password: str = Field(min_length=1, max_length=1024)
 
 
+class BrowserSessionRenewRequest(BaseModel):
+    recent_user_activity: bool = Field(strict=True)
+
+
+class BrowserSessionRenewResponse(BaseModel):
+    expires_at: datetime
+    absolute_expires_at: datetime
+    renew_after: datetime | None
+
+
 class AdminUserResponse(TimestampedResponse):
     id: int
     email: EmailStr

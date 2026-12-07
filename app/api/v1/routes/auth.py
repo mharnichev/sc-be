@@ -8,12 +8,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_admin_browser_session, get_current_admin_user_for_bootstrap
+from app.dependencies.auth import (
+    get_admin_browser_session,
+    get_current_admin_browser_user,
+    get_current_admin_user_for_bootstrap,
+)
 from app.models.account_session import AccountSession
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.schemas.auth import (
     AdminUserResponse,
+    BrowserSessionRenewRequest,
+    BrowserSessionRenewResponse,
     BackofficeBrowserLogin,
     BackofficeTokenResponse,
     RefreshTokenRequest,
@@ -23,6 +29,7 @@ from app.services.account_sessions import (
     end_browser_session,
     no_store,
     require_browser_origin,
+    renew_browser_session,
     start_browser_session,
 )
 from app.services.auth import AuthService, login_failed
@@ -101,6 +108,33 @@ async def close_browser_session(
     _browser: AccountSession | None = Depends(get_admin_browser_session),
 ) -> None:
     await end_browser_session(session, request, response, ADMIN_COOKIE, _browser)
+
+
+@backoffice_router.post(
+    "/session/renew",
+    response_model=BrowserSessionRenewResponse,
+    dependencies=[Depends(require_browser_origin)],
+)
+async def renew_admin_browser_session(
+    payload: BrowserSessionRenewRequest,
+    request: Request,
+    response: Response,
+    current_user: AdminUser = Depends(get_current_admin_browser_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> BrowserSessionRenewResponse:
+    no_store(response)
+    renewal = await renew_browser_session(
+        session,
+        request,
+        ADMIN_COOKIE,
+        current_user,
+        recent_user_activity=payload.recent_user_activity,
+    )
+    return BrowserSessionRenewResponse(
+        expires_at=renewal.expires_at,
+        absolute_expires_at=renewal.absolute_expires_at,
+        renew_after=renewal.renew_after,
+    )
 
 
 @backoffice_router.get("/me", response_model=AdminUserResponse)

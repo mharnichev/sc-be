@@ -18,6 +18,7 @@ class AccountSession(Base):
             "AND principal_version IS NOT NULL)",
             name="principal",
         ),
+        CheckConstraint("absolute_expires_at >= expires_at", name="absolute_after_idle"),
     )
 
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -26,3 +27,4 @@ class AccountSession(Base):
     customer_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"), index=True)
     principal_version: Mapped[int] = mapped_column(nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    absolute_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
