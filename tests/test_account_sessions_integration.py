@@ -111,6 +111,14 @@ async def test_browser_session_lifecycle(account_app, login_path, body, me_path,
         assert profile.status_code == 200
         principal_kind = "admin" if cookie == ADMIN_COOKIE else "customer"
         expected = {"X-Expected-Principal": f"{principal_kind}:{profile.json()['id']}"}
+        protected_path = "/test/protected-admin" if cookie == ADMIN_COOKIE else "/test/protected-customer"
+        unbound = await client.get(protected_path)
+        assert (
+            unbound.status_code == 409
+            and unbound.json()["detail"] == "principal_context_changed"
+            and unbound.headers["cache-control"] == "no-store"
+            and "set-cookie" not in unbound.headers
+        )
         assert (await client.get(me_path, headers=expected)).status_code == 200
         if cookie == CUSTOMER_COOKIE:
             phone_payload = {"phone": NEW_PHONE, "otp_code": CODE}
