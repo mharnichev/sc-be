@@ -39,7 +39,7 @@ from app.schemas.auth import (
 from app.schemas.common import PaginatedResponse
 from app.schemas.booking import BookingBackofficeResponse, CustomerBookingStatsItem, CustomerBookingStatsResponse
 from app.schemas.order import OrderSummaryResponse
-from app.schemas.shop import CartItemCreate, CartItemResponse, WishlistItemCreate, WishlistItemResponse
+from app.schemas.shop import CartItemCreate, CartItemResponse, CartMergeRequest, WishlistItemCreate, WishlistItemResponse
 from app.services.customer_auth import CustomerAuthService
 from app.services.account_sessions import CUSTOMER_COOKIE, end_browser_session, no_store, require_browser_origin, start_browser_session
 from app.services.shop_ingress_limits import admit_shop_ingress, admit_shop_subject
@@ -359,6 +359,45 @@ async def add_cart_item(
         pricing=prices[item.product_id],
         visibility=visibility,
     )
+
+
+@public_router.post("/cart/merge", status_code=status.HTTP_204_NO_CONTENT)
+async def merge_cart_items(
+    payload: CartMergeRequest,
+    current_customer: Customer = Depends(get_current_customer),
+    session: AsyncSession = Depends(get_db_session),
+) -> None:
+    await admit_shop_subject('cart', f'customer:{current_customer.id}')
+    visibility = await CatalogVisibility.load(session)
+    product_ids = [item.product_id for item in payload.items]
+    products = (await session.scalars(select(Product).where(Product.id.in_(product_ids)))).all()
+    visible_product_ids = {
+        product.id for product in products
+        if visibility.product_state(product).is_effectively_visible
+    }
+
+    # Share the lock with add/delete and checkout so this merge is one
+    # linearized cart operation across API workers.
+    await session.execute(select(func.pg_advisory_xact_lock(
+        func.hashtextextended(f"shop-cart:{current_customer.id}", 0))))
+    existing = (await session.scalars(select(CustomerCartItem).where(
+        CustomerCartItem.customer_id == current_customer.id,
+        CustomerCartItem.product_id.in_(visible_product_ids),
+    ))).all() if visible_product_ids else []
+    items_by_product = {item.product_id: item for item in existing}
+    for incoming in payload.items:
+        if incoming.product_id not in visible_product_ids:
+            continue
+        item = items_by_product.get(incoming.product_id)
+        if item is None:
+            session.add(CustomerCartItem(
+                customer_id=current_customer.id,
+                product_id=incoming.product_id,
+                quantity=incoming.quantity,
+            ))
+        else:
+            item.quantity = max(item.quantity, incoming.quantity)
+    await session.commit()
 
 
 @public_router.delete("/cart/{product_id}", status_code=status.HTTP_204_NO_CONTENT)
