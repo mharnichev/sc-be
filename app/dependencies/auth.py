@@ -184,6 +184,15 @@ async def _read_customer_browser_session(
         if ignore_invalid:
             return None
         raise _credentials_exception()
+    customer = await session.get(Customer, browser.customer_id)
+    if (
+        customer is None
+        or not customer.is_active
+        or browser.principal_version != session_version(customer)
+    ):
+        if ignore_invalid:
+            return None
+        raise _credentials_exception()
     _require_expected_principal(
         request,
         f"customer:{browser.customer_id}",
@@ -225,12 +234,36 @@ async def _get_required_customer(
 async def get_optional_current_customer(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(optional_bearer_scheme),
-    browser: AccountSession | None = Depends(get_customer_browser_session),
     session: AsyncSession = Depends(get_db_session),
 ) -> Customer | None:
+    if CUSTOMER_COOKIE in request.cookies:
+        # An invalid cookie must not make an otherwise optional shop request
+        # fail, and must never fall through to a Bearer identity from another
+        # tab. Preserve cookie precedence without clearing it: a late response
+        # must not delete a newer session cookie issued in another tab.
+        browser = await read_browser_session(session, request, CUSTOMER_COOKIE)
+        if browser is None:
+            if request.headers.get(EXPECTED_PRINCIPAL_HEADER) is not None:
+                raise _principal_context_exception()
+            return None
+        if browser.customer_id is None:
+            if request.headers.get(EXPECTED_PRINCIPAL_HEADER) is not None:
+                raise _principal_context_exception()
+            return None
+        customer = await session.get(Customer, browser.customer_id)
+        if (
+            customer is None
+            or not customer.is_active
+            or browser.principal_version != session_version(customer)
+        ):
+            if request.headers.get(EXPECTED_PRINCIPAL_HEADER) is not None:
+                raise _principal_context_exception()
+            return None
+        _require_expected_principal(request, f"customer:{browser.customer_id}")
+        return customer
+
+    browser = None
     customer = await _resolve_customer(request, credentials, browser, session)
-    if browser is not None and customer is None:
-        raise _credentials_exception()
     return customer
 
 

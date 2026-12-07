@@ -65,6 +65,7 @@ async def account_app(database, monkeypatch):
     app.add_api_route("/test/optional-admin", optional_admin)
     app.add_api_route("/test/protected-customer", protected_customer)
     app.add_api_route("/test/optional-customer", optional_customer)
+    app.add_api_route("/test/optional-customer-post", optional_customer, methods=["POST"])
     app.add_api_route("/test/protected-master", protected_master)
 
     async def session_dependency():
@@ -243,14 +244,32 @@ async def test_customer_binding_rejects_stale_tab_without_clearing_cookie(accoun
         )
         assert invalid_cookie_logout.status_code == 409
         assert "set-cookie" not in invalid_cookie_logout.headers
-        invalid_optional = await client_b.get("/test/optional-customer")
-        assert invalid_optional.status_code == 401
-        assert "set-cookie" not in invalid_optional.headers
-        assert client_b.cookies.get(CUSTOMER_COOKIE) == cookie_b
-
         async with database() as session:
             customer = await session.get(Customer, customer_b)
             bearer_token = CustomerAuthService().issue_access_token(customer)
+        invalid_optional = await client_b.get(
+            "/test/optional-customer",
+            headers={"Authorization": f"Bearer {bearer_token}"},
+        )
+        assert invalid_optional.status_code == 200
+        assert invalid_optional.json() == {"id": None}
+        assert "set-cookie" not in invalid_optional.headers
+        invalid_expected = await client_b.get(
+            "/test/optional-customer", headers={"X-Expected-Principal": f"customer:{customer_b}"},
+        )
+        assert invalid_expected.status_code == 409
+        assert invalid_expected.json()["detail"] == "principal_context_changed"
+        assert "set-cookie" not in invalid_expected.headers
+        invalid_protected = await client_b.get(
+            "/test/protected-customer", headers={"Authorization": f"Bearer {bearer_token}"},
+        )
+        assert invalid_protected.status_code == 401
+        assert "set-cookie" not in invalid_protected.headers
+        invalid_csrf = await client_b.post("/test/optional-customer-post")
+        assert invalid_csrf.status_code == 403
+        assert "set-cookie" not in invalid_csrf.headers
+        assert client_b.cookies.get(CUSTOMER_COOKIE) == cookie_b
+
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as bearer_client:
             bearer_response = await bearer_client.get(
                 "/test/protected-customer",
@@ -261,6 +280,55 @@ async def test_customer_binding_rejects_stale_tab_without_clearing_cookie(accoun
             )
         assert bearer_response.status_code == 200
         assert bearer_response.json() == {"id": customer_b}
+
+
+@pytest.mark.anyio
+async def test_revoked_customer_cookie_is_guest_only_on_optional_routes(account_app, database):
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
+        login = await client.post(
+            "/public/customers/auth/verify-session",
+            json={"phone": PHONE, "otp_code": CODE},
+            headers={"Origin": ORIGIN},
+        )
+        assert login.status_code == 200
+        customer_id = login.json()["customer"]["id"]
+        assert client.cookies.get(CUSTOMER_COOKIE)
+
+        active_unbound = await client.get("/test/optional-customer")
+        assert active_unbound.status_code == 409
+        assert active_unbound.json()["detail"] == "principal_context_changed"
+        assert "set-cookie" not in active_unbound.headers
+
+        async with database() as session:
+            customer = await session.get(Customer, customer_id)
+            customer.session_version += 1
+            await session.commit()
+            bearer_token = CustomerAuthService().issue_access_token(customer)
+
+        revoked_guest = await client.get(
+            "/test/optional-customer", headers={"Authorization": f"Bearer {bearer_token}"},
+        )
+        assert revoked_guest.status_code == 200
+        assert revoked_guest.json() == {"id": None}
+        assert "set-cookie" not in revoked_guest.headers
+        assert client.cookies.get(CUSTOMER_COOKIE) is not None
+
+        revoked_expected = await client.get(
+            "/test/optional-customer", headers={"X-Expected-Principal": f"customer:{customer_id}"},
+        )
+        assert revoked_expected.status_code == 409
+        assert revoked_expected.json()["detail"] == "principal_context_changed"
+        assert "set-cookie" not in revoked_expected.headers
+
+        revoked_protected = await client.get(
+            "/test/protected-customer", headers={"Authorization": f"Bearer {bearer_token}"},
+        )
+        assert revoked_protected.status_code == 401
+        assert "set-cookie" not in revoked_protected.headers
+
+        revoked_csrf = await client.post("/test/optional-customer-post")
+        assert revoked_csrf.status_code == 403
+        assert "set-cookie" not in revoked_csrf.headers
 
 
 @pytest.mark.anyio
