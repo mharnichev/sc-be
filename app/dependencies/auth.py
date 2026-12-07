@@ -2,12 +2,11 @@ from __future__ import annotations
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordBearer
-from jose import JWTError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.core.security import decode_token, get_token_scope, get_token_subject
+from app.core.security import JWTError, decode_token, get_token_scope, get_token_subject
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.customer import Customer
