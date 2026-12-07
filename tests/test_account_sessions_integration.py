@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from app.api.v1.routes import auth, customers
 from app.core.config import settings
@@ -25,6 +26,11 @@ CODE = "123456"
 @pytest.fixture
 async def account_app(database, monkeypatch):
     monkeypatch.setattr(settings, "cors_origins", [ORIGIN, "https://sibling.soulcuts.test"])
+
+    async def allow_auth_attempt(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(auth, "admit_backoffice_account", allow_auth_attempt)
     app = FastAPI()
     app.include_router(auth.backoffice_router, prefix="/backoffice/auth")
     app.include_router(customers.public_router, prefix="/public/customers")
@@ -98,3 +104,45 @@ async def test_admin_api_refresh_consumes_previous_token_without_extending_expir
         assert first.json()["refresh_token"] != original
         assert decode_token(first.json()["refresh_token"])["exp"] == decode_token(original)["exp"]
         assert (await client.post("/backoffice/auth/refresh", json={"refresh_token": original})).status_code == 401
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["password", "role"])
+async def test_admin_epoch_change_revokes_browser_and_api_sessions(account_app, database, change):
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as browser_client:
+        browser_login = await browser_client.post(
+            "/backoffice/auth/session",
+            json={"username": USERNAME, "password": PASSWORD},
+            headers={"Origin": ORIGIN},
+        )
+        assert browser_login.status_code == 204
+
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as api_client:
+        api_login = await api_client.post(
+            "/backoffice/auth/login",
+            data={"username": USERNAME, "password": PASSWORD},
+        )
+        assert api_login.status_code == 200
+        access_token = api_login.json()["access_token"]
+        refresh_token = api_login.json()["refresh_token"]
+
+        async with database() as session:
+            user = (await session.scalars(select(AdminUser).where(AdminUser.email == USERNAME))).one()
+            if change == "password":
+                user.hashed_password = get_password_hash("replacement-password")
+            else:
+                user.is_superuser = False
+            user.session_version += 1
+            await session.commit()
+
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as revoked_browser:
+            revoked_browser.cookies.update(browser_client.cookies)
+            denied = await revoked_browser.get("/backoffice/auth/me")
+            assert denied.status_code == 401
+            assert "set-cookie" in denied.headers
+
+        bearer = {"Authorization": f"Bearer {access_token}"}
+        assert (await api_client.get("/backoffice/auth/me", headers=bearer)).status_code == 401
+        assert (await api_client.post(
+            "/backoffice/auth/refresh", json={"refresh_token": refresh_token},
+        )).status_code == 401

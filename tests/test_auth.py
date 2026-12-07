@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 
 from app.api.v1.routes import auth as auth_routes
 from app.core.security import decode_token
@@ -12,6 +12,10 @@ from app.dependencies.auth import get_current_master
 from app.models.admin_user import AdminUser
 from app.services.auth import ADMIN_ACCESS_SCOPE, ADMIN_REFRESH_SCOPE, AuthService
 from app.utils.customer_sessions import customer_token_allowed, issue_customer_token
+
+
+async def call_auth_me(*, current_user, session):
+    return await auth_routes.me(response=Response(), current_user=current_user, session=session)
 
 
 class FakeSession:
@@ -102,7 +106,7 @@ async def test_get_current_master_rejects_unlinked_user() -> None:
 async def test_auth_me_returns_barber_linkage_for_active_or_inactive_master(master_is_active: bool) -> None:
     session = FakeSession(None, master=SimpleNamespace(id=7, is_active=master_is_active))
 
-    response = await auth_routes.me(current_user=current_user(), session=session)
+    response = await call_auth_me(current_user=current_user(), session=session)
 
     assert response.role == "barber"
     assert response.master_id == 7
@@ -114,7 +118,7 @@ async def test_auth_me_returns_barber_linkage_for_active_or_inactive_master(mast
 
 @pytest.mark.anyio
 async def test_auth_me_returns_admin_role_for_unlinked_superuser() -> None:
-    response = await auth_routes.me(
+    response = await call_auth_me(
         current_user=current_user(is_superuser=True),
         session=FakeSession(None),
     )
@@ -125,7 +129,7 @@ async def test_auth_me_returns_admin_role_for_unlinked_superuser() -> None:
 
 @pytest.mark.anyio
 async def test_auth_me_returns_admin_role_for_linked_superuser() -> None:
-    response = await auth_routes.me(
+    response = await call_auth_me(
         current_user=current_user(is_superuser=True),
         session=FakeSession(None, master=SimpleNamespace(id=7, is_active=False)),
     )
@@ -136,7 +140,7 @@ async def test_auth_me_returns_admin_role_for_linked_superuser() -> None:
 
 @pytest.mark.anyio
 async def test_auth_me_returns_no_role_for_unlinked_non_superuser() -> None:
-    response = await auth_routes.me(
+    response = await call_auth_me(
         current_user=current_user(is_superuser=False),
         session=FakeSession(None),
     )
@@ -150,7 +154,7 @@ async def test_auth_me_returns_no_role_for_unlinked_non_superuser() -> None:
     (False, False, False), (False, True, True), (True, False, True),
 ])
 async def test_auth_me_returns_effective_inventory_permission(is_superuser, can_post_inventory, expected) -> None:
-    response = await auth_routes.me(
+    response = await call_auth_me(
         current_user=current_user(is_superuser=is_superuser, can_post_inventory=can_post_inventory),
         session=FakeSession(None),
     )
@@ -162,7 +166,7 @@ async def test_auth_me_returns_effective_inventory_permission(is_superuser, can_
     (False, False, False), (False, True, True), (True, False, True),
 ])
 async def test_auth_me_returns_effective_sales_permission(is_superuser, can_record_sales, expected) -> None:
-    response = await auth_routes.me(
+    response = await call_auth_me(
         current_user=current_user(is_superuser=is_superuser, can_record_sales=can_record_sales),
         session=FakeSession(None),
     )
@@ -174,7 +178,7 @@ async def test_auth_me_returns_effective_sales_permission(is_superuser, can_reco
     (False, False, False), (False, True, True), (True, False, True), (True, True, True),
 ])
 async def test_auth_me_returns_effective_shipment_permission(is_superuser, can_manage_shipments, expected):
-    response = await auth_routes.me(
+    response = await call_auth_me(
         current_user=current_user(is_superuser=is_superuser, can_manage_shipments=can_manage_shipments),
         session=FakeSession(None),
     )
@@ -185,7 +189,7 @@ async def test_auth_me_returns_effective_shipment_permission(is_superuser, can_m
 @pytest.mark.parametrize("superuser, sales, settings, expected", [(False, False, False, (False, False)), (False, True, False, (True, False)), (False, False, True, (False, True)), (True, False, False, (True, True))])
 async def test_me_exposes_effective_fiscal_permissions(superuser, sales, settings, expected):
     user = current_user(is_superuser=superuser, can_fiscalize_sales=sales, can_manage_fiscal_settings=settings)
-    result = await auth_routes.me(current_user=user, session=FakeSession(None))
+    result = await call_auth_me(current_user=user, session=FakeSession(None))
     assert (result.can_fiscalize_sales, result.can_manage_fiscal_settings) == expected
 
 
@@ -194,7 +198,7 @@ async def test_me_exposes_effective_fiscal_permissions(superuser, sales, setting
     (False, False, False), (False, True, True), (True, False, True), (True, True, True),
 ])
 async def test_auth_me_returns_effective_return_permission(is_superuser, can_fiscalize_returns, expected):
-    response = await auth_routes.me(
+    response = await call_auth_me(
         current_user=current_user(is_superuser=is_superuser, can_fiscalize_returns=can_fiscalize_returns),
         session=FakeSession(None),
     )
