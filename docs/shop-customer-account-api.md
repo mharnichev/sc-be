@@ -33,6 +33,19 @@ matching a profile's phone or email does not grant history access. A customer
 order is associated only when checkout carries a valid customer bearer token.
 There is no automatic guest-order claim/link operation.
 
+## Cart merge
+
+`POST /customers/cart/merge` requires an authenticated customer and accepts
+`{items:[{product_id,quantity}]}` with 1–100 unique products and quantities
+from 1 to 999. It merges the submitted guest cart into the authenticated
+customer's server cart by keeping the larger quantity for each product; it
+does not add the two quantities. Success is HTTP 204.
+
+If any submitted product is missing or hidden from the catalog, the endpoint
+returns HTTP 409 and changes no cart rows. The client should keep the guest
+cart and retry after the unavailable item is removed or visible again. An
+unauthenticated request returns HTTP 401.
+
 ## Contact request
 
 `POST /feedback/email` remains compatible with `{name,email,text}`. Optional
