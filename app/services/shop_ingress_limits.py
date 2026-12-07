@@ -137,7 +137,7 @@ async def admit_backoffice_account(request: Request, email: str) -> None:
     normalized_email = email.lower()
     await _admit("backoffice_auth", f"login:pair:{_credential_source(request)}:{normalized_email}", 5, 60, required=True)
     # This account-scoped budget is shared across sources and is fail-closed.
-    await _admit("backoffice_auth", f"login:account:{normalized_email}", 25, 30, required=True)
+    await _admit("backoffice_auth", f"login:account:{normalized_email}", 25, 60, required=True)
 
 
 async def admit_master_registration(request: Request) -> None:
