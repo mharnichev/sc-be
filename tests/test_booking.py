@@ -32,6 +32,7 @@ from app.models.booking import (
     MasterTimeBlock,
 )
 from app.models.customer import Customer
+from app.models.admin_user import AdminUser
 from app.models.promotion import Promotion, PromotionDiscountType, PromotionEligibilityType
 from app.models.booking_funnel import BookingFunnelEvent, BookingFunnelEventSource, BookingFunnelEventType
 from app.models.upload import Upload
@@ -275,12 +276,13 @@ async def test_booking_redirect_noop_update_is_not_blocked(
 
     monkeypatch.setattr(booking_routes, "ensure_booking_redirect_master_valid", must_not_validate)
     monkeypatch.setattr(booking_routes, "ensure_redirect_change_has_no_future_state", must_not_validate)
+    current_user, session = fake_admin_session(execute_values=[master, master])
 
     response = await booking_routes.admin_update_master(
         master_id=1,
         payload=MasterUpdate(booking_redirect_master_id=2),
-        current_user=SimpleNamespace(is_superuser=True),
-        session=FakeSession(execute_values=[master, master]),
+        current_user=current_user,
+        session=session,
     )
 
     assert response.booking_redirect_master_id == 2
@@ -656,9 +658,10 @@ class FakeScalarList:
 
 
 class FakeSession:
-    def __init__(self, *, master=None, get_value=None, execute_values=None):
+    def __init__(self, *, master=None, get_value=None, execute_values=None, admin_user=None):
         self.master = master or SimpleNamespace(id=1, is_active=True, services=[SimpleNamespace(id=1)])
         self.get_value = get_value
+        self.admin_user = admin_user
         self.execute_values = list(execute_values or [])
         self.customer_rows = [item for item in self.execute_values
                               if isinstance(item, Customer) or (hasattr(item, "phone") and hasattr(item, "id"))]
@@ -697,6 +700,20 @@ class FakeSession:
     async def scalars(self, statement):
         return FakeExecuteResult([]).scalars()
 
+    async def scalar(self, statement):
+        descriptions = getattr(statement, "column_descriptions", [])
+        entity = descriptions[0].get("entity") if descriptions else None
+        if entity is not AdminUser or self.admin_user is None:
+            return None
+        params = statement.compile().params
+        if (
+            not self.admin_user.is_active
+            or self.admin_user.id != params.get("id_1")
+            or self.admin_user.session_version != params.get("session_version_1")
+        ):
+            return None
+        return self.admin_user
+
     async def get(self, _model, _entity_id):
         return self.get_value
 
@@ -734,6 +751,18 @@ class RecordingFakeSession(FakeSession):
     async def execute(self, statement):
         self.statements.append(statement)
         return await super().execute(statement)
+
+
+def fake_admin_session(
+    *, admin_id=99, is_superuser=True, session_version=0, is_active=True, session_type=FakeSession, **kwargs,
+):
+    admin = SimpleNamespace(
+        id=admin_id,
+        session_version=session_version,
+        is_active=is_active,
+        is_superuser=is_superuser,
+    )
+    return admin, session_type(admin_user=admin, **kwargs)
 
 
 class FailingBookingFunnelSession(FakeSession):
@@ -2765,7 +2794,7 @@ async def test_superuser_admin_availability_list_resolves_redirect_master_filter
         created_at=at(7),
         updated_at=at(7),
     )
-    session = RecordingFakeSession(execute_values=[[window]])
+    current_user, session = fake_admin_session(execute_values=[[window]], session_type=RecordingFakeSession)
 
     async def fake_resolve_booking_master(_session, master_id, **_kwargs):
         return SimpleNamespace(id=master_id), SimpleNamespace(id=2)
@@ -2776,7 +2805,7 @@ async def test_superuser_admin_availability_list_resolves_redirect_master_filter
         date_from=at(0),
         date_to=at(23),
         master_id=1,
-        current_user=SimpleNamespace(id=99, is_superuser=True),
+        current_user=current_user,
         session=session,
     )
 
@@ -2798,7 +2827,7 @@ async def test_superuser_admin_time_block_list_resolves_redirect_master_filter_t
         created_at=at(9),
         updated_at=at(9),
     )
-    session = RecordingFakeSession(execute_values=[1, [block]])
+    current_user, session = fake_admin_session(execute_values=[1, [block]], session_type=RecordingFakeSession)
 
     async def fake_resolve_booking_master(_session, master_id, **_kwargs):
         return SimpleNamespace(id=master_id), SimpleNamespace(id=2)
@@ -2808,7 +2837,7 @@ async def test_superuser_admin_time_block_list_resolves_redirect_master_filter_t
     response = await booking_routes.admin_list_time_blocks(
         pagination=SimpleNamespace(page=1, page_size=20),
         master_id=1,
-        current_user=SimpleNamespace(id=99, is_superuser=True),
+        current_user=current_user,
         session=session,
     )
 
@@ -2829,14 +2858,14 @@ async def test_admin_time_block_date_filters_use_exact_overlap_bounds() -> None:
         created_at=at(9),
         updated_at=at(9),
     )
-    session = RecordingFakeSession(execute_values=[1, [block]])
+    current_user, session = fake_admin_session(execute_values=[1, [block]], session_type=RecordingFakeSession)
 
     response = await booking_routes.admin_list_time_blocks(
         pagination=SimpleNamespace(page=1, page_size=20),
         master_id=None,
         date_from=at(8),
         date_to=at(20),
-        current_user=SimpleNamespace(id=99, is_superuser=True),
+        current_user=current_user,
         session=session,
     )
 
@@ -2860,7 +2889,9 @@ async def test_admin_calendar_ranges_are_unpaginated_and_resolve_redirect_master
     for index, booking in enumerate(bookings, start=1):
         booking.id = index
         booking.master_id = 2
-    booking_session = RecordingFakeSession(execute_values=[bookings])
+    current_user, booking_session = fake_admin_session(
+        execute_values=[bookings], session_type=RecordingFakeSession,
+    )
     blocks = [
         MasterTimeBlock(
             id=index,
@@ -2873,7 +2904,7 @@ async def test_admin_calendar_ranges_are_unpaginated_and_resolve_redirect_master
         )
         for index in range(1, 126)
     ]
-    block_session = RecordingFakeSession(execute_values=[blocks])
+    block_session = RecordingFakeSession(execute_values=[blocks], admin_user=current_user)
     date_from = at(0)
     date_to = date_from + timedelta(days=7)
 
@@ -2882,14 +2913,14 @@ async def test_admin_calendar_ranges_are_unpaginated_and_resolve_redirect_master
         date_to=date_to,
         master_id=1,
         booking_status=None,
-        current_user=SimpleNamespace(is_superuser=True),
+        current_user=current_user,
         session=booking_session,
     )
     block_response = await booking_routes.admin_list_calendar_time_blocks(
         date_from=date_from,
         date_to=date_to,
         master_id=1,
-        current_user=SimpleNamespace(is_superuser=True),
+        current_user=current_user,
         session=block_session,
     )
 
@@ -2906,6 +2937,7 @@ async def test_admin_calendar_ranges_are_unpaginated_and_resolve_redirect_master
 @pytest.mark.anyio
 async def test_admin_calendar_range_cannot_exceed_31_days() -> None:
     date_from = at(0)
+    current_user, session = fake_admin_session()
 
     with pytest.raises(HTTPException) as exc_info:
         await booking_routes.admin_list_calendar_bookings(
@@ -2913,8 +2945,8 @@ async def test_admin_calendar_range_cannot_exceed_31_days() -> None:
             date_to=date_from + timedelta(days=31, seconds=1),
             master_id=None,
             booking_status=None,
-            current_user=SimpleNamespace(is_superuser=True),
-            session=FakeSession(),
+            current_user=current_user,
+            session=session,
         )
 
     assert exc_info.value.status_code == 400
@@ -2972,10 +3004,11 @@ async def test_admin_can_create_booking_in_past(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr(booking_routes, "service", FakeBookingService())
 
+    current_user, session = fake_admin_session(execute_values=[booking])
     response = await booking_routes.admin_create_booking(
         payload=payload,
-        current_user=SimpleNamespace(id=99, is_superuser=True),
-        session=FakeSession(execute_values=[booking]),
+        current_user=current_user,
+        session=session,
     )
 
     assert captured["allow_past"] is True
@@ -3006,11 +3039,12 @@ async def test_master_user_cannot_create_booking_in_past_through_admin_route(
 
     monkeypatch.setattr(booking_routes, "service", FakeBookingService())
 
+    current_user, session = fake_admin_session(admin_id=10, is_superuser=False)
     with pytest.raises(HTTPException) as exc_info:
         await booking_routes.admin_create_booking(
             payload=payload,
-            current_user=SimpleNamespace(id=10, is_superuser=False),
-            session=FakeSession(),
+            current_user=current_user,
+            session=session,
         )
 
     assert exc_info.value.status_code == 403
@@ -3283,6 +3317,8 @@ async def test_admin_creates_redirected_master_schedule_on_target(
 
     monkeypatch.setattr(booking_routes.service, "resolve_booking_master", fake_resolve_booking_master)
 
+    current_user, block_session = fake_admin_session(get_value=source_master)
+    window_session = FakeSession(get_value=source_master, execute_values=[None], admin_user=current_user)
     block = await booking_routes.admin_create_time_block(
         payload=AdminMasterTimeBlockCreate(
             master_id=1,
@@ -3290,8 +3326,8 @@ async def test_admin_creates_redirected_master_schedule_on_target(
             end_at=at(13),
             reason="Lunch",
         ),
-        current_user=SimpleNamespace(is_superuser=True),
-        session=FakeSession(get_value=source_master),
+        current_user=current_user,
+        session=block_session,
     )
     window = await booking_routes.admin_create_availability_window(
         payload=AdminMasterAvailabilityWindowCreate(
@@ -3299,8 +3335,8 @@ async def test_admin_creates_redirected_master_schedule_on_target(
             start_at=availability_start,
             end_at=availability_start + timedelta(hours=2),
         ),
-        current_user=SimpleNamespace(is_superuser=True),
-        session=FakeSession(get_value=source_master, execute_values=[None]),
+        current_user=current_user,
+        session=window_session,
     )
 
     assert block.master_id == 2
@@ -3334,12 +3370,12 @@ async def test_admin_can_update_time_block_to_past_interval() -> None:
         created_at=datetime.now(tz=KYIV_TZ),
         updated_at=datetime.now(tz=KYIV_TZ),
     )
-    session = FakeSession(get_value=block)
+    current_user, session = fake_admin_session(get_value=block)
 
     response = await admin_update_time_block(
         block_id=7,
         payload=AdminMasterTimeBlockUpdate(start_at=past_at(9), end_at=past_at(10), reason="Edited"),
-        current_user=SimpleNamespace(is_superuser=True),
+        current_user=current_user,
         session=session,
     )
 
@@ -3368,8 +3404,8 @@ async def test_admin_time_block_reassignment_resolves_redirect_target(
     target_master = SimpleNamespace(id=2, booking_redirect_master_id=None)
 
     class SequenceGetSession(FakeSession):
-        def __init__(self):
-            super().__init__()
+        def __init__(self, *, admin_user):
+            super().__init__(admin_user=admin_user)
             self.get_values = [block, source_master]
 
         async def get(self, _model, _entity_id):
@@ -3380,12 +3416,13 @@ async def test_admin_time_block_reassignment_resolves_redirect_target(
         return source_master, target_master
 
     monkeypatch.setattr(booking_routes.service, "resolve_booking_master", fake_resolve_booking_master)
-    session = SequenceGetSession()
+    current_user = SimpleNamespace(id=99, session_version=0, is_active=True, is_superuser=True)
+    session = SequenceGetSession(admin_user=current_user)
 
     response = await admin_update_time_block(
         block_id=7,
         payload=AdminMasterTimeBlockUpdate(master_id=1),
-        current_user=SimpleNamespace(is_superuser=True),
+        current_user=current_user,
         session=session,
     )
 
@@ -3506,11 +3543,11 @@ async def test_admin_can_delete_availability_with_active_booking() -> None:
     target_date = next_open_date()
     start_at = datetime.combine(target_date, datetime.min.time(), tzinfo=KYIV_TZ).replace(hour=10)
     window = MasterAvailabilityWindow(id=7, master_id=1, start_at=start_at, end_at=start_at + timedelta(hours=4))
-    session = FakeSession(get_value=window, execute_values=[[SimpleNamespace(id=12)]])
+    current_user, session = fake_admin_session(get_value=window, execute_values=[[SimpleNamespace(id=12)]])
 
     await booking_routes.admin_delete_availability_window(
         window_id=7,
-        current_user=SimpleNamespace(is_superuser=True),
+        current_user=current_user,
         session=session,
     )
 
@@ -3520,11 +3557,11 @@ async def test_admin_can_delete_availability_with_active_booking() -> None:
 
 @pytest.mark.anyio
 async def test_creating_base_service_as_admin_does_not_copy_to_existing_barbers() -> None:
-    session = FakeSession()
+    current_user, session = fake_admin_session()
 
     response = await booking_routes.admin_create_base_service(
         payload=BaseServiceCreate(title_uk="Стрижка", title_en="Haircut", duration_minutes=60, price=900),
-        current_user=SimpleNamespace(is_superuser=True),
+        current_user=current_user,
         session=session,
     )
 
@@ -3540,11 +3577,11 @@ async def test_creating_base_service_as_admin_does_not_copy_to_existing_barbers(
 @pytest.mark.anyio
 async def test_admin_can_delete_barber() -> None:
     master = Master(id=7, full_name="Mock Barber", is_active=True)
-    session = FakeSession(get_value=master, execute_values=[None])
+    current_user, session = fake_admin_session(get_value=master, execute_values=[None])
 
     await booking_routes.admin_delete_master(
         master_id=7,
-        current_user=SimpleNamespace(is_superuser=True),
+        current_user=current_user,
         session=session,
     )
 
@@ -3556,11 +3593,11 @@ async def test_admin_can_delete_barber() -> None:
 @pytest.mark.anyio
 async def test_admin_soft_deletes_barber_with_bookings() -> None:
     master = Master(id=7, full_name="Booked Barber", is_active=True)
-    session = FakeSession(get_value=master, execute_values=[1])
+    current_user, session = fake_admin_session(get_value=master, execute_values=[1])
 
     await booking_routes.admin_delete_master(
         master_id=7,
-        current_user=SimpleNamespace(is_superuser=True),
+        current_user=current_user,
         session=session,
     )
 
@@ -3694,9 +3731,10 @@ async def test_listing_base_services() -> None:
         BaseService(id=2, name="B", duration_minutes=60, price=200, is_active=True, created_at=now, updated_at=now),
     ]
 
+    current_user, session = fake_admin_session(execute_values=[services])
     response = await booking_routes.admin_list_base_services(
-        current_user=SimpleNamespace(is_superuser=True),
-        session=FakeSession(execute_values=[services]),
+        current_user=current_user,
+        session=session,
     )
 
     assert [item.name for item in response] == ["A", "B"]
@@ -4152,7 +4190,7 @@ async def test_barber_can_disable_base_linked_service(monkeypatch) -> None:
 
 @pytest.mark.anyio
 async def test_admin_can_sync_missing_default_services_for_barber() -> None:
-    session = FakeSession(
+    current_user, session = fake_admin_session(
         get_value=SimpleNamespace(id=7),
         execute_values=[
             [
@@ -4173,7 +4211,7 @@ async def test_admin_can_sync_missing_default_services_for_barber() -> None:
 
     response = await booking_routes.admin_sync_default_barber_services(
         barber_id=7,
-        current_user=SimpleNamespace(is_superuser=True),
+        current_user=current_user,
         session=session,
     )
 
