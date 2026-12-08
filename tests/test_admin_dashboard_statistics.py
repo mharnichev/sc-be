@@ -8,6 +8,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.v1.routes import statistics as statistics_routes
+from app.models.admin_user import AdminUser
 from app.services.admin_dashboard_statistics import (
     MAX_DASHBOARD_RANGE_DAYS,
     AdminDashboardStatisticsService,
@@ -469,14 +470,35 @@ async def test_dashboard_route_is_superuser_only_and_forwards_master_filter(monk
     fake = FakeDashboardService()
     monkeypatch.setattr(statistics_routes, "admin_dashboard_statistics_service", fake)
 
+    class CurrentAdminSession:
+        def __init__(self, current_user):
+            self.current_user = current_user
+
+        async def scalar(self, statement):
+            descriptions = getattr(statement, "column_descriptions", [])
+            entity = descriptions[0].get("entity") if descriptions else None
+            if entity is not AdminUser:
+                return None
+            params = statement.compile().params
+            if (
+                self.current_user.id != params.get("id_1")
+                or self.current_user.session_version != params.get("session_version_1")
+                or not self.current_user.is_active
+            ):
+                return None
+            return self.current_user
+
+    regular_admin = SimpleNamespace(id=19, session_version=0, is_active=True, is_superuser=False)
+    superuser = SimpleNamespace(id=20, session_version=0, is_active=True, is_superuser=True)
+
     with pytest.raises(HTTPException) as forbidden:
         await statistics_routes.get_admin_dashboard_statistics(
             date_from=date(2026, 7, 1),
             date_to=date(2026, 7, 31),
             compare_to_previous=True,
             master_id=7,
-            current_user=SimpleNamespace(is_superuser=False),
-            session=SimpleNamespace(),
+            current_user=regular_admin,
+            session=CurrentAdminSession(regular_admin),
         )
     assert forbidden.value.status_code == 403
     assert fake.called_with is None
@@ -486,8 +508,8 @@ async def test_dashboard_route_is_superuser_only_and_forwards_master_filter(monk
         date_to=date(2026, 7, 31),
         compare_to_previous=False,
         master_id=7,
-        current_user=SimpleNamespace(is_superuser=True),
-        session=SimpleNamespace(),
+        current_user=superuser,
+        session=CurrentAdminSession(superuser),
     )
     assert result == "dashboard"
     assert fake.called_with == {
