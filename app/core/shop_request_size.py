@@ -25,7 +25,6 @@ class ShopRequestSizeMiddleware:
         registration = path.rstrip("/") == "/api/v1/public/master-registrations"
         backoffice_auth = path.startswith("/api/v1/backoffice/auth/")
         backoffice_sign_in = path.rstrip("/") in {
-            "/api/v1/backoffice/auth/login",
             "/api/v1/backoffice/auth/session",
         }
         verification = path.startswith("/api/v1/public/master-registrations/email-verifications/")

@@ -26,7 +26,11 @@ class AdminPrincipal:
     id: int
     session_version: int
     is_active: bool
+    is_locked: bool
+    mfa_verified: bool
+    totp_required: bool
     is_superuser: bool
+    can_manage_admin_users: bool
     can_post_inventory: bool
     can_accept_qr_payments: bool
     can_record_sales: bool
@@ -67,6 +71,7 @@ def issue_admin_access_token(
     expires_at: datetime,
     idle_expires_at: datetime,
     absolute_expires_at: datetime,
+    mfa_verified: bool,
 ) -> str:
     return _encode(
         subject=user.id,
@@ -78,7 +83,11 @@ def issue_admin_access_token(
         absolute_expires_at=absolute_expires_at,
         principal_claims={
             "is_active": user.is_active,
+            "is_locked": user.is_locked,
+            "mfa_verified": mfa_verified,
+            "totp_required": user.totp_required,
             "is_superuser": user.is_superuser,
+            "can_manage_admin_users": user.can_manage_admin_users,
             "permissions": {
                 "can_post_inventory": user.can_post_inventory,
                 "can_accept_qr_payments": user.can_accept_qr_payments,
@@ -137,7 +146,7 @@ def decode_browser_access_token(
             "verify_exp": not allow_expired,
         },
     )
-    if payload.get("typ") != BROWSER_ACCESS_TYPE or payload.get("is_active") is not True:
+    if payload.get("typ") != BROWSER_ACCESS_TYPE or payload.get("is_active") is not True or payload.get("is_locked") is True:
         raise InvalidTokenError("Invalid browser access token")
     try:
         subject_id = int(payload["sub"])
@@ -166,14 +175,31 @@ def decode_browser_access_token(
             if any(type(value) is not bool for value in permission_claims.values()):
                 raise ValueError
             is_superuser = payload["is_superuser"]
+            is_locked = payload["is_locked"]
+            mfa_verified = payload["mfa_verified"]
+            totp_required = payload["totp_required"]
+            can_manage_admin_users = payload["can_manage_admin_users"]
             master_id = payload["master_id"]
-            if type(is_superuser) is not bool or (master_id is not None and type(master_id) is not int):
+            if (
+                type(is_superuser) is not bool
+                or type(is_locked) is not bool
+                or type(mfa_verified) is not bool
+                or type(totp_required) is not bool
+                or type(can_manage_admin_users) is not bool
+                or is_locked
+                or (totp_required and not mfa_verified)
+                or (master_id is not None and type(master_id) is not int)
+            ):
                 raise ValueError
             principal: BrowserPrincipal = AdminPrincipal(
                 id=subject_id,
                 session_version=principal_version,
                 is_active=True,
+                is_locked=is_locked,
+                mfa_verified=mfa_verified,
+                totp_required=totp_required,
                 is_superuser=is_superuser,
+                can_manage_admin_users=can_manage_admin_users,
                 master_id=master_id,
                 **permission_claims,
             )

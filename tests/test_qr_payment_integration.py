@@ -250,7 +250,7 @@ async def test_api_auth_qr_only_role_exact_event_replay_and_receipt_print(databa
         user.can_record_sales=True
         user.can_accept_qr_payments=True
         await session.commit()
-        token=AuthService().issue_token_pair(user).access_token
+        token=AuthService().issue_access_token(user)
     async with AsyncClient(transport=ASGITransport(app=app),base_url='http://local.test') as client:
         url=f'/api/v1/backoffice/qr-payment-attempts/{attempt.id}'
         denied=await client.get(url)

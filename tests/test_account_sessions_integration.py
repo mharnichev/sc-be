@@ -1,6 +1,10 @@
 import asyncio
+import base64
 from datetime import UTC, datetime, timedelta
+import hashlib
+import hmac
 import jwt
+import struct
 from uuid import uuid4
 
 import pytest
@@ -8,10 +12,10 @@ from fastapi import Depends, FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 
-from app.api.v1.routes import auth, customers
+from app.api.v1.routes import admin_users, auth, customers
 from app.core.config import settings
 from app.core.database import get_db_session
-from app.core.security import decode_token, get_password_hash, hash_otp_code
+from app.core.security import get_password_hash, hash_otp_code
 from app.models.account_session import AccountSession
 from app.dependencies.auth import (
     get_current_admin_user,
@@ -68,6 +72,15 @@ BROWSER_RENEW_CASES = [
 ]
 
 
+def totp_code(secret: str, *, at: datetime | None = None) -> str:
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    counter = int((at or datetime.now(UTC)).timestamp()) // 30
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{value % 1_000_000:06d}"
+
+
 def refresh_cookie_name(cookie: str) -> str:
     return ADMIN_REFRESH_COOKIE if cookie == ADMIN_COOKIE else CUSTOMER_REFRESH_COOKIE
 
@@ -103,6 +116,7 @@ async def account_app(database, monkeypatch):
     monkeypatch.setattr(auth, "admit_backoffice_account", allow_auth_attempt)
     app = FastAPI()
     app.include_router(auth.backoffice_router, prefix="/backoffice/auth")
+    app.include_router(admin_users.backoffice_router, prefix="/backoffice/admin-users")
     app.include_router(customers.public_router, prefix="/public/customers")
 
     async def protected_admin(current_user: AdminUser = Depends(get_current_admin_user)):
@@ -159,6 +173,8 @@ async def test_browser_session_lifecycle(account_app, database, login_path, body
         assert (await client.post(login_path, json=body)).status_code == 403
         response = await client.post(login_path, json=body, headers={"Origin": ORIGIN})
         assert response.status_code == 200
+        if cookie == ADMIN_COOKIE:
+            assert response.json()["next_step"] == "authenticated"
         assert "no-store" in response.headers["cache-control"]
         if response.content:
             assert "access_token" not in response.json()
@@ -240,6 +256,142 @@ async def test_browser_session_lifecycle(account_app, database, login_path, body
         assert "set-cookie" not in denied.headers
         assert client.cookies.get(cookie) == expired_snapshot
         assert int(denied.headers["content-length"]) == len(denied.content)
+
+
+@pytest.mark.anyio
+async def test_database_totp_flag_forces_enrollment_and_authenticator_code(account_app, database):
+    async with database() as session:
+        admin = await session.scalar(select(AdminUser).where(AdminUser.email == USERNAME))
+        admin.totp_required = True
+        await session.commit()
+
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
+        login = await client.post(
+            "/backoffice/auth/session",
+            json={"username": USERNAME, "password": PASSWORD},
+            headers={"Origin": ORIGIN},
+        )
+        assert login.status_code == 200
+        assert login.json()["next_step"] == "totp_setup"
+        assert "access_token" not in login.json()
+
+        setup = await client.post("/backoffice/auth/session/totp/setup", headers={"Origin": ORIGIN})
+        assert setup.status_code == 200
+        assert setup.headers["cache-control"] == "no-store, private"
+        secret = setup.json()["secret"]
+        assert setup.json()["otpauth_uri"].startswith("otpauth://totp/")
+        async with database() as session:
+            admin = await session.scalar(select(AdminUser).where(AdminUser.email == USERNAME))
+            assert admin.totp_pending_secret_encrypted
+            assert admin.totp_pending_secret_encrypted != secret
+
+        enabled = await client.post(
+            "/backoffice/auth/session/totp/setup/confirm",
+            json={"code": totp_code(secret)},
+            headers={"Origin": ORIGIN},
+        )
+        assert enabled.status_code == 200
+        assert enabled.json()["next_step"] == "authenticated"
+        assert client.cookies.get(ADMIN_COOKIE)
+        assert client.cookies.get(ADMIN_REFRESH_COOKIE)
+        profile = await client.get("/backoffice/auth/me")
+        assert profile.status_code == 200
+
+        admin_id = profile.json()["id"]
+        logout = await client.delete(
+            "/backoffice/auth/session",
+            headers={"Origin": ORIGIN, "X-Expected-Principal": f"admin:{admin_id}"},
+        )
+        assert logout.status_code == 204
+
+        challenge = await client.post(
+            "/backoffice/auth/session",
+            json={"username": USERNAME, "password": PASSWORD},
+            headers={"Origin": ORIGIN},
+        )
+        assert challenge.status_code == 200
+        assert challenge.json()["next_step"] == "totp_code"
+        invalid = f"{(int(totp_code(secret)) + 1) % 1_000_000:06d}"
+        rejected = await client.post(
+            "/backoffice/auth/session/verify-totp",
+            json={"code": invalid},
+            headers={"Origin": ORIGIN},
+        )
+        assert rejected.status_code == 401
+        verified = await client.post(
+            "/backoffice/auth/session/verify-totp",
+            json={"code": totp_code(secret)},
+            headers={"Origin": ORIGIN},
+        )
+        assert verified.status_code == 200
+        assert verified.json()["next_step"] == "authenticated"
+        assert (await client.get("/backoffice/auth/me")).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_superuser_delegates_admin_management_and_manager_can_lock_other_admin(account_app):
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as root_client:
+        root_login = await root_client.post(
+            "/backoffice/auth/session",
+            json={"username": USERNAME, "password": PASSWORD},
+            headers={"Origin": ORIGIN},
+        )
+        assert root_login.status_code == 200
+        root = await root_client.get("/backoffice/auth/me")
+        root_id = root.json()["id"]
+        root_headers = {"Origin": ORIGIN, "X-Expected-Principal": f"admin:{root_id}"}
+        created_manager = await root_client.post(
+            "/backoffice/admin-users",
+            json={"email": "manager@example.com", "password": "manager-password-123", "can_manage_admin_users": True},
+            headers=root_headers,
+        )
+        assert created_manager.status_code == 201
+        assert created_manager.json()["can_manage_admin_users"] is True
+
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as manager_client:
+        manager_login = await manager_client.post(
+            "/backoffice/auth/session",
+            json={"username": "manager@example.com", "password": "manager-password-123"},
+            headers={"Origin": ORIGIN},
+        )
+        assert manager_login.status_code == 200
+        manager = await manager_client.get("/backoffice/auth/me")
+        manager_id = manager.json()["id"]
+        manager_headers = {"Origin": ORIGIN, "X-Expected-Principal": f"admin:{manager_id}"}
+        assert (await manager_client.get("/backoffice/admin-users", headers=manager_headers)).status_code == 200
+        denied_escalation = await manager_client.post(
+            "/backoffice/admin-users",
+            json={"email": "another-manager@example.com", "password": "manager-password-456", "can_manage_admin_users": True},
+            headers=manager_headers,
+        )
+        assert denied_escalation.status_code == 403
+        denied_permission_grant = await manager_client.post(
+            "/backoffice/admin-users",
+            json={"email": "fiscal-admin@example.com", "password": "fiscal-password-456", "can_fiscalize_sales": True},
+            headers=manager_headers,
+        )
+        assert denied_permission_grant.status_code == 403
+        created_staff = await manager_client.post(
+            "/backoffice/admin-users",
+            json={"email": "staff-two@example.com", "password": "staff-password-123"},
+            headers=manager_headers,
+        )
+        assert created_staff.status_code == 201
+        staff_id = created_staff.json()["id"]
+        locked = await manager_client.post(f"/backoffice/admin-users/{staff_id}/lock", headers=manager_headers)
+        assert locked.status_code == 200
+        assert locked.json()["is_locked"] is True
+
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as locked_client:
+            rejected = await locked_client.post(
+                "/backoffice/auth/session",
+                json={"username": "staff-two@example.com", "password": "staff-password-123"},
+                headers={"Origin": ORIGIN},
+            )
+            assert rejected.status_code == 401
+        unlocked = await manager_client.post(f"/backoffice/admin-users/{staff_id}/unlock", headers=manager_headers)
+        assert unlocked.status_code == 200
+        assert unlocked.json()["is_locked"] is False
 
 
 @pytest.mark.anyio
@@ -1371,39 +1523,22 @@ async def test_admin_and_master_binding_reject_stale_tab_and_preserve_bearer(acc
         assert "set-cookie" not in invalid_optional.headers
         assert client_b.cookies.get(ADMIN_COOKIE) == expired_admin_cookie
 
-        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as bearer_client:
-            bearer_login = await bearer_client.post(
-                "/backoffice/auth/login",
-                data={"username": "barber@example.com", "password": PASSWORD},
-            )
-            assert bearer_login.status_code == 200
-            bearer_response = await bearer_client.get(
-                "/test/protected-admin",
-                headers={
-                    "Authorization": f"Bearer {bearer_login.json()['access_token']}",
-                    "X-Expected-Principal": "admin:999",
-                },
-            )
-        assert bearer_response.status_code == 200
-        assert bearer_response.json() == {"id": admin_b_id}
+        assert (await client_b.post("/backoffice/auth/login", data={
+            "username": "barber@example.com", "password": PASSWORD,
+        })).status_code == 404
 
 
 @pytest.mark.anyio
-async def test_admin_api_refresh_consumes_previous_token_without_extending_expiry(account_app):
+async def test_legacy_admin_token_endpoints_are_removed(account_app):
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
         login = await client.post("/backoffice/auth/login", data={"username": USERNAME, "password": PASSWORD})
-        assert login.status_code == 200
-        original = login.json()["refresh_token"]
-        first = await client.post("/backoffice/auth/refresh", json={"refresh_token": original})
-        assert first.status_code == 200
-        assert first.json()["refresh_token"] != original
-        assert decode_token(first.json()["refresh_token"])["exp"] == decode_token(original)["exp"]
-        assert (await client.post("/backoffice/auth/refresh", json={"refresh_token": original})).status_code == 401
+        refresh = await client.post("/backoffice/auth/refresh", json={"refresh_token": "unused"})
+        assert login.status_code == refresh.status_code == 404
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("change", ["password", "role"])
-async def test_admin_epoch_change_revokes_browser_and_api_sessions(account_app, database, change):
+async def test_admin_epoch_change_revokes_browser_sessions(account_app, database, change):
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as browser_client:
         browser_login = await browser_client.post(
             "/backoffice/auth/session",
@@ -1413,23 +1548,14 @@ async def test_admin_epoch_change_revokes_browser_and_api_sessions(account_app, 
         assert browser_login.status_code == 200
         browser_principal_id = (await browser_client.get("/backoffice/auth/me")).json()["id"]
 
-    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as api_client:
-        api_login = await api_client.post(
-            "/backoffice/auth/login",
-            data={"username": USERNAME, "password": PASSWORD},
-        )
-        assert api_login.status_code == 200
-        access_token = api_login.json()["access_token"]
-        refresh_token = api_login.json()["refresh_token"]
-
-        async with database() as session:
-            user = (await session.scalars(select(AdminUser).where(AdminUser.email == USERNAME))).one()
-            if change == "password":
-                user.hashed_password = get_password_hash("replacement-password")
-            else:
-                user.is_superuser = False
-            user.session_version += 1
-            await session.commit()
+    async with database() as session:
+        user = (await session.scalars(select(AdminUser).where(AdminUser.email == USERNAME))).one()
+        if change == "password":
+            user.hashed_password = get_password_hash("replacement-password")
+        else:
+            user.is_superuser = False
+        user.session_version += 1
+        await session.commit()
 
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as revoked_browser:
             revoked_browser.cookies.update(browser_client.cookies)
@@ -1449,12 +1575,6 @@ async def test_admin_epoch_change_revokes_browser_and_api_sessions(account_app, 
             assert browser_refresh.status_code == 401
             assert browser_refresh.json()["detail"]["code"] == "session_expired"
             assert "set-cookie" not in browser_refresh.headers
-
-        bearer = {"Authorization": f"Bearer {access_token}"}
-        assert (await api_client.get("/backoffice/auth/me", headers=bearer)).status_code == 401
-        assert (await api_client.post(
-            "/backoffice/auth/refresh", json={"refresh_token": refresh_token},
-        )).status_code == 401
 
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as new_browser_client:
             new_browser = await new_browser_client.post(

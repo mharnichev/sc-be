@@ -17,17 +17,10 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
 
 
-class BackofficeTokenResponse(TokenResponse):
-    refresh_token: str
-
-
-class RefreshTokenRequest(BaseModel):
-    refresh_token: str = Field(min_length=1, max_length=2048)
-
-
 class BackofficeBrowserLogin(BaseModel):
     username: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=1, max_length=1024)
+    totp_code: str | None = Field(default=None, min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
 
 
 class BrowserSessionRenewRequest(BaseModel):
@@ -42,11 +35,61 @@ class BrowserSessionRenewResponse(BaseModel):
     absolute_expires_at: datetime
 
 
+class AdminSessionLoginResponse(BaseModel):
+    next_step: Literal["authenticated", "totp_setup", "totp_code"]
+    challenge_expires_at: datetime | None = None
+    server_time: datetime | None = None
+    session_generation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    access_expires_at: datetime | None = None
+    idle_expires_at: datetime | None = None
+    absolute_expires_at: datetime | None = None
+
+
+class AdminTotpCode(BaseModel):
+    code: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
+
+
+class AdminAccountCreate(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=12, max_length=128)
+    can_manage_admin_users: bool = False
+    can_post_inventory: bool = False
+    can_accept_qr_payments: bool = False
+    can_record_sales: bool = False
+    can_manage_shipments: bool = False
+    can_fiscalize_returns: bool = False
+    can_fiscalize_sales: bool = False
+    can_manage_fiscal_settings: bool = False
+    is_superuser: bool = False
+
+    @field_validator("password")
+    @classmethod
+    def password_fits_bcrypt(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72 or "\x00" in value:
+            raise ValueError("Password must be at most 72 UTF-8 bytes and contain no NUL")
+        return value
+
+
+class AdminAccountPasswordReset(BaseModel):
+    password: str = Field(min_length=12, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def password_fits_bcrypt(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72 or "\x00" in value:
+            raise ValueError("Password must be at most 72 UTF-8 bytes and contain no NUL")
+        return value
+
+
 class AdminUserResponse(TimestampedResponse):
     id: int
     email: EmailStr
     is_active: bool
+    is_locked: bool = False
+    totp_enabled: bool = False
+    totp_required: bool = False
     is_superuser: bool
+    can_manage_admin_users: bool = False
     can_post_inventory: bool = False
     can_accept_qr_payments: bool = False
     can_record_sales: bool = False

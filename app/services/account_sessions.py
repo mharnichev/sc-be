@@ -134,11 +134,14 @@ async def start_browser_session(
     *,
     cookie: str,
     user: AdminUser | Customer,
+    mfa_verified: bool = False,
 ) -> BrowserSessionRenewal:
     require_browser_origin(request)
     now = datetime.now(UTC).replace(microsecond=0)
     session_kind = BROWSER_SESSION_KINDS[cookie]
     if isinstance(user, AdminUser):
+        if not user.is_active or user.is_locked or ((user.totp_required or user.totp_enabled) and not mfa_verified):
+            raise _browser_session_credentials_exception()
         idle_lifespan = timedelta(days=settings.backoffice_browser_session_idle_ttl_days)
         absolute_lifespan = timedelta(days=settings.backoffice_browser_session_absolute_ttl_days)
         principal = {"admin_id": user.id, "principal_version": session_version(user)}
@@ -160,6 +163,7 @@ async def start_browser_session(
         kind=session_kind,
         expires_at=idle_expires_at,
         absolute_expires_at=absolute_expires_at,
+        mfa_verified=mfa_verified,
         family_id=family_id,
         refresh_ciphertext=_encrypt_refresh_token(family_id, refresh_token),
         **principal,
@@ -174,6 +178,7 @@ async def start_browser_session(
         access_expires_at=access_expires_at,
         idle_expires_at=idle_expires_at,
         absolute_expires_at=absolute_expires_at,
+        mfa_verified=mfa_verified,
     )
     await session.commit()
     _set_browser_cookies(
@@ -265,7 +270,13 @@ async def renew_browser_session(
     if (
         locked_principal is None
         or not locked_principal.is_active
+        or (isinstance(locked_principal, AdminUser) and locked_principal.is_locked)
         or session_version(locked_principal) != account_session.principal_version
+        or (
+            isinstance(locked_principal, AdminUser)
+            and (locked_principal.totp_required or locked_principal.totp_enabled)
+            and not account_session.mfa_verified
+        )
         or account_session.expires_at <= now
         or account_session.absolute_expires_at <= now
     ):
@@ -327,6 +338,7 @@ async def renew_browser_session(
         access_expires_at=access_expires_at,
         idle_expires_at=account_session.expires_at,
         absolute_expires_at=account_session.absolute_expires_at,
+        mfa_verified=account_session.mfa_verified,
     )
     await session.commit()
     _set_browser_cookies(
@@ -433,6 +445,7 @@ def _issue_access_token(
     access_expires_at: datetime,
     idle_expires_at: datetime,
     absolute_expires_at: datetime,
+    mfa_verified: bool,
 ) -> str:
     if cookie == ADMIN_COOKIE and isinstance(user, AdminUser):
         return issue_admin_access_token(
@@ -442,6 +455,7 @@ def _issue_access_token(
             expires_at=access_expires_at,
             idle_expires_at=idle_expires_at,
             absolute_expires_at=absolute_expires_at,
+            mfa_verified=mfa_verified,
         )
     if cookie == CUSTOMER_COOKIE and isinstance(user, Customer):
         return issue_customer_access_token(

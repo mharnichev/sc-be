@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import re
-from urllib.parse import parse_qsl
+from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,11 +16,11 @@ from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.schemas.auth import (
     AdminUserResponse,
+    AdminSessionLoginResponse,
+    AdminTotpCode,
     BrowserSessionRenewRequest,
     BrowserSessionRenewResponse,
     BackofficeBrowserLogin,
-    BackofficeTokenResponse,
-    RefreshTokenRequest,
 )
 from app.services.account_sessions import (
     ADMIN_COOKIE,
@@ -31,6 +30,16 @@ from app.services.account_sessions import (
     renew_browser_session,
     start_browser_session,
 )
+from app.services.admin_mfa import (
+    clear_mfa_challenge,
+    decrypt_totp_secret,
+    encrypt_totp_secret,
+    new_totp_secret,
+    require_mfa_challenge,
+    set_mfa_challenge,
+    totp_uri,
+    verify_encrypted_totp,
+)
 from app.services.auth import AuthService, login_failed
 from app.services.shop_ingress_limits import admit_backoffice_account
 
@@ -38,55 +47,9 @@ backoffice_router = APIRouter()
 auth_service = AuthService()
 
 
-@backoffice_router.post("/login", response_model=BackofficeTokenResponse, openapi_extra={
-    "requestBody": {"required": True, "content": {"application/x-www-form-urlencoded": {"schema": {
-        "type": "object", "required": ["username", "password"],
-        "properties": {"username": {"type": "string"}, "password": {"type": "string", "format": "password"}},
-    }}}},
-})
-async def login(
-    request: Request,
-    response: Response,
-    session: AsyncSession = Depends(get_db_session),
-) -> BackofficeTokenResponse:
-    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
-        raise login_failed()
-    try:
-        body = (await request.body()).decode("ascii")
-        if re.search(r"%(?![0-9a-fA-F]{2})", body):
-            raise ValueError("Invalid form encoding")
-        form = parse_qsl(body, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=16)
-    except ValueError:
-        raise login_failed() from None
-    names = [value for key, value in form if key == "username"]
-    passwords = [value for key, value in form if key == "password"]
-    grant_type = [value for key, value in form if key == "grant_type"]
-    if len(names) != 1 or len(passwords) != 1 or grant_type not in ([], ["password"]):
-        raise login_failed()
-    email = names[0].strip()
-    if not email or len(email) > 255 or "\x00" in email:
-        raise login_failed()
-    await admit_backoffice_account(request, email.lower())
-    user = await auth_service.authenticate(session, email=email, password=passwords[0])
-    tokens = await auth_service.open_api_session(session, user)
-    no_store(response)
-    return BackofficeTokenResponse(access_token=tokens.access_token, refresh_token=tokens.refresh_token)
-
-
-@backoffice_router.post("/refresh", response_model=BackofficeTokenResponse)
-async def refresh(
-    payload: RefreshTokenRequest,
-    response: Response,
-    session: AsyncSession = Depends(get_db_session),
-) -> BackofficeTokenResponse:
-    tokens = await auth_service.refresh_token_pair(session, payload.refresh_token)
-    no_store(response)
-    return BackofficeTokenResponse(access_token=tokens.access_token, refresh_token=tokens.refresh_token)
-
-
 @backoffice_router.post(
     "/session",
-    response_model=BrowserSessionRenewResponse,
+    response_model=AdminSessionLoginResponse,
     dependencies=[Depends(require_browser_origin)],
 )
 async def open_browser_session(
@@ -94,14 +57,134 @@ async def open_browser_session(
     request: Request,
     response: Response,
     session: AsyncSession = Depends(get_db_session),
-) -> BrowserSessionRenewResponse:
+) -> AdminSessionLoginResponse:
+    no_store(response)
     email = payload.username.strip()
     if not email or len(email) > 255 or "\x00" in email:
         raise login_failed()
     await admit_backoffice_account(request, email.lower())
     user = await auth_service.authenticate(session, email=email, password=payload.password)
-    renewal = await start_browser_session(session, request, response, cookie=ADMIN_COOKIE, user=user)
-    return BrowserSessionRenewResponse(
+    verified_password_hash = user.hashed_password
+    user = await session.scalar(
+        select(AdminUser)
+        .where(AdminUser.id == user.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if user is None or user.hashed_password != verified_password_hash or not user.is_active or user.is_locked:
+        raise login_failed()
+    mfa_verified = False
+    if user.totp_enabled:
+        if payload.totp_code is None:
+            set_mfa_challenge(response, user)
+            return AdminSessionLoginResponse(
+                next_step="totp_code",
+                challenge_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            )
+        if not verify_encrypted_totp(user.totp_secret_encrypted or "", payload.totp_code):
+            raise login_failed()
+        mfa_verified = True
+    elif user.totp_required:
+        set_mfa_challenge(response, user)
+        return AdminSessionLoginResponse(
+            next_step="totp_setup",
+            challenge_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+    elif payload.totp_code is not None:
+        raise login_failed()
+    renewal = await start_browser_session(
+        session, request, response, cookie=ADMIN_COOKIE, user=user, mfa_verified=mfa_verified,
+    )
+    clear_mfa_challenge(response)
+    return AdminSessionLoginResponse(
+        next_step="authenticated",
+        server_time=renewal.server_time,
+        session_generation=renewal.session_generation,
+        access_expires_at=renewal.access_expires_at,
+        idle_expires_at=renewal.idle_expires_at,
+        absolute_expires_at=renewal.absolute_expires_at,
+    )
+
+
+@backoffice_router.post("/session/verify-totp", response_model=AdminSessionLoginResponse, dependencies=[Depends(require_browser_origin)])
+async def verify_admin_login_totp(
+    payload: AdminTotpCode,
+    request: Request,
+    response: Response,
+    session: AsyncSession = Depends(get_db_session),
+) -> AdminSessionLoginResponse:
+    no_store(response)
+    user = await require_mfa_challenge(request, session)
+    await admit_backoffice_account(request, user.email.lower())
+    if not user.totp_enabled or not verify_encrypted_totp(user.totp_secret_encrypted or "", payload.code):
+        raise login_failed()
+    clear_mfa_challenge(response)
+    renewal = await start_browser_session(
+        session, request, response, cookie=ADMIN_COOKIE, user=user, mfa_verified=True,
+    )
+    return AdminSessionLoginResponse(
+        next_step="authenticated",
+        server_time=renewal.server_time,
+        session_generation=renewal.session_generation,
+        access_expires_at=renewal.access_expires_at,
+        idle_expires_at=renewal.idle_expires_at,
+        absolute_expires_at=renewal.absolute_expires_at,
+    )
+
+
+@backoffice_router.post("/session/totp/setup", dependencies=[Depends(require_browser_origin)])
+async def begin_admin_totp_setup(
+    request: Request,
+    response: Response,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, str]:
+    no_store(response)
+    user = await require_mfa_challenge(request, session)
+    if user.totp_enabled:
+        raise HTTPException(
+            status_code=409,
+            detail="Authenticator is already enabled",
+            headers={"Cache-Control": "no-store, private"},
+        )
+    if user.totp_pending_secret_encrypted is None:
+        secret = new_totp_secret()
+        user.totp_pending_secret_encrypted = encrypt_totp_secret(secret)
+        await session.commit()
+    else:
+        secret = decrypt_totp_secret(user.totp_pending_secret_encrypted)
+    return {"secret": secret, "otpauth_uri": totp_uri(secret, user.email)}
+
+
+@backoffice_router.post("/session/totp/setup/confirm", response_model=AdminSessionLoginResponse, dependencies=[Depends(require_browser_origin)])
+async def confirm_admin_totp_setup(
+    payload: AdminTotpCode,
+    request: Request,
+    response: Response,
+    session: AsyncSession = Depends(get_db_session),
+) -> AdminSessionLoginResponse:
+    no_store(response)
+    user = await require_mfa_challenge(request, session)
+    await admit_backoffice_account(request, user.email.lower())
+    encrypted_secret = user.totp_pending_secret_encrypted
+    if encrypted_secret is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Start authenticator setup first",
+            headers={"Cache-Control": "no-store, private"},
+        )
+    if not verify_encrypted_totp(encrypted_secret, payload.code):
+        raise login_failed()
+    user.totp_secret_encrypted = encrypted_secret
+    user.totp_pending_secret_encrypted = None
+    user.totp_enabled_at = datetime.now(UTC)
+    await session.flush()
+    await session.refresh(user)
+    clear_mfa_challenge(response)
+    renewal = await start_browser_session(
+        session, request, response, cookie=ADMIN_COOKIE, user=user, mfa_verified=True,
+    )
+    return AdminSessionLoginResponse(
+        next_step="authenticated",
         server_time=renewal.server_time,
         session_generation=renewal.session_generation,
         access_expires_at=renewal.access_expires_at,
@@ -161,6 +244,7 @@ async def me(
     result = AdminUserResponse.model_validate(current_user)
     result.can_fiscalize_returns = current_user.is_superuser or current_user.can_fiscalize_returns
     result.can_fiscalize_sales = current_user.is_superuser or current_user.can_fiscalize_sales
+    result.can_manage_admin_users = current_user.is_superuser or current_user.can_manage_admin_users
     result.can_manage_fiscal_settings = current_user.is_superuser or current_user.can_manage_fiscal_settings
     result.can_manage_shipments = current_user.is_superuser or current_user.can_manage_shipments
     result.can_accept_qr_payments = current_user.is_superuser or getattr(current_user, "can_accept_qr_payments", False)

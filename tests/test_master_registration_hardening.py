@@ -58,7 +58,8 @@ async def client_factory():
         app.add_middleware(ShopRequestSizeMiddleware)
         app = ProxyHeadersMiddleware(app, trusted_hosts="127.0.0.1")
         transport = httpx.ASGITransport(app=app, client=(peer, 50000))
-        return httpx.AsyncClient(transport=transport, base_url="http://test", headers=headers)
+        base_url = next((origin for origin in settings.cors_origins if origin.startswith("https://")), settings.cors_origins[0])
+        return httpx.AsyncClient(transport=transport, base_url=base_url, headers=headers)
 
     yield make
     await engine.dispose()
@@ -92,11 +93,16 @@ async def accounts(client_factory):
 
 
 async def login(client, email, password=PASSWORD):
-    return await client.post(f"{BO}/auth/login", data={"username": email, "password": password})
+    origin = str(client.base_url).rstrip("/")
+    return await client.post(
+        f"{BO}/auth/session",
+        json={"username": email, "password": password},
+        headers={"Origin": origin},
+    )
 
 
 def bearer(user):
-    token = auth_service.AuthService().issue_token_pair(user).access_token
+    token = auth_service.AuthService().issue_access_token(user)
     return {"Authorization": "Bearer " + token}
 
 
@@ -464,7 +470,7 @@ async def test_inactive_master_login_is_independent_from_booking(client_factory,
             assert logged_in.status_code == 401
             return
         assert logged_in.status_code == 200
-        barber = {"Authorization": "Bearer " + logged_in.json()["access_token"]}
+        barber = {}
         async with AsyncSessionLocal() as session:
             service = BarberService(master_id=master["id"], name="Test cut", duration_minutes=45, price=500)
             session.add(service)
@@ -498,34 +504,29 @@ async def test_access_and_revocation(client_factory, accounts):
         assert [item["id"] for item in sales.json()["items"]] == [own_order]
         assert (await client.get(f"{BO}/orders/{own_order}/fulfillment", headers=seller)).status_code == 200
         assert (await client.get(f"{BO}/orders/{foreign_order}", headers=seller)).status_code == 404
-        tokens = auth_service.AuthService().issue_token_pair(actors.barber)
         endpoint = f"{BO}/masters/{master_id}"
         disabled = await client.put(endpoint, headers=admin, json={"login_enabled": False})
         assert disabled.status_code == 200
         assert disabled.json()["login_enabled"] is False
         assert (await client.get(f"{BO}/auth/me", headers=barber)).status_code == 401
-        assert (await client.post(f"{BO}/auth/refresh", json={"refresh_token": tokens.refresh_token})).status_code == 401
         enabled = await client.put(endpoint, headers=admin, json={"login_enabled": True})
         assert enabled.status_code == 200
         assert enabled.json()["login_enabled"] is True
-        assert (await client.post(f"{BO}/auth/refresh", json={"refresh_token": tokens.refresh_token})).status_code == 401
         assert (await client.get(f"{BO}/auth/me", headers=barber)).status_code == 401
 
-        current = (await login(client, actors.barber.email)).json()
+        current = await login(client, actors.barber.email)
         assert (await client.put(endpoint, headers=admin, json={"admin_user_id": None})).status_code == 200
-        assert (await client.get(f"{BO}/auth/me", headers={"Authorization": "Bearer " + current["access_token"]})).status_code == 401
-        assert (await client.post(f"{BO}/auth/refresh", json={"refresh_token": current["refresh_token"]})).status_code == 401
+        assert current.status_code == 200
+        assert (await client.get(f"{BO}/auth/me")).status_code == 401
 
         assert (await client.delete(f"{BO}/masters/{seller_id}", headers=admin)).status_code == 204
         assert (await client.get(f"{BO}/orders", headers=seller)).status_code == 401
 
         # Also exercise direct account disabling through the migration trigger.
-        staff_tokens = auth_service.AuthService().issue_token_pair(actors.staff)
         async with AsyncSessionLocal() as session:
             await session.execute(text("UPDATE admin_users SET is_active = false WHERE id = :id"), {"id": actors.staff.id})
             await session.execute(text("UPDATE admin_users SET is_active = true WHERE id = :id"), {"id": actors.staff.id})
             await session.commit()
-        assert (await client.post(f"{BO}/auth/refresh", json={"refresh_token": staff_tokens.refresh_token})).status_code == 401
 
 
 @pytest.mark.anyio

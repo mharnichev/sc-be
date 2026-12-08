@@ -6,6 +6,7 @@ from app.api.v1.routes import shop_np_direct_returns, shop_np_returns, shop_paym
 
 from app.api.v1.routes import (
     auth,
+    admin_users,
     blog,
     booking_recovery,
     bookings,
@@ -45,6 +46,7 @@ router.include_router(shop_np_direct_returns.backoffice_router, tags=["backoffic
 router.include_router(shop_payments.backoffice_router, tags=["backoffice:shop-payments"])
 router.include_router(shop_checkbox.backoffice_router, tags=["backoffice:shop-checkbox"])
 router.include_router(auth.backoffice_router, prefix="/auth", tags=["backoffice:auth"])
+router.include_router(admin_users.backoffice_router, prefix="/admin-users", tags=["backoffice:admin-users"])
 router.include_router(products.backoffice_router, prefix="/products", tags=["backoffice:products"])
 router.include_router(promotions.backoffice_router, prefix="/promotions", tags=["backoffice:promotions"])
 router.include_router(

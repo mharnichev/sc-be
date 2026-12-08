@@ -14,7 +14,7 @@ from app.core.config import settings
 from app.core.security import decode_token
 from app.dependencies.auth import _resolve_admin, get_current_master
 from app.models.admin_user import AdminUser
-from app.services.auth import ADMIN_ACCESS_SCOPE, ADMIN_REFRESH_SCOPE, AuthService
+from app.services.auth import ADMIN_ACCESS_SCOPE, AuthService
 from app.services.sales_access import current_admin_actor, load_active_poller_operator
 from app.utils.customer_sessions import customer_token_allowed, issue_customer_token
 
@@ -59,6 +59,10 @@ def current_user(*, is_superuser: bool = False, can_post_inventory: bool = False
         session_version=0,
         email="admin@example.com",
         is_active=True,
+        is_locked=False,
+        totp_required=False,
+        totp_enabled=False,
+        can_manage_admin_users=False,
         is_superuser=is_superuser,
         can_post_inventory=can_post_inventory,
         can_accept_qr_payments=can_accept_qr_payments,
@@ -86,18 +90,54 @@ def test_customer_bearer_token_remains_valid_for_active_customer() -> None:
     assert customer_token_allowed(customer, token)
 
 
-def test_backoffice_token_pair_uses_admin_and_refresh_scopes() -> None:
+def test_internal_admin_access_token_uses_admin_scope() -> None:
     user = AdminUser(id=123, email="admin@example.com", hashed_password="hash", is_active=True, is_superuser=True)
-    tokens = AuthService().issue_token_pair(user)
-
-    access_payload = decode_token(tokens.access_token)
-    refresh_payload = decode_token(tokens.refresh_token)
+    access_payload = decode_token(AuthService().issue_access_token(user))
 
     assert access_payload["sub"] == "123"
     assert access_payload["scope"] == ADMIN_ACCESS_SCOPE
-    assert refresh_payload["sub"] == "123"
-    assert refresh_payload["scope"] == ADMIN_REFRESH_SCOPE
-    assert refresh_payload["exp"] > access_payload["exp"]
+
+
+@pytest.mark.parametrize("totp_required,totp_enabled", [(True, False), (False, True)])
+def test_legacy_admin_token_cannot_be_issued_when_mfa_is_active(totp_required: bool, totp_enabled: bool) -> None:
+    user = AdminUser(
+        id=123,
+        email="admin@example.com",
+        hashed_password="hash",
+        is_active=True,
+        totp_required=totp_required,
+        totp_secret_encrypted="encrypted-secret" if totp_enabled else None,
+        totp_enabled_at=datetime.now(UTC) if totp_enabled else None,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        AuthService().issue_access_token(user)
+
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("totp_required,totp_enabled", [(True, False), (False, True)])
+async def test_legacy_admin_bearer_token_is_rejected_when_mfa_is_active(totp_required: bool, totp_enabled: bool) -> None:
+    user = AdminUser(
+        id=123,
+        email="admin@example.com",
+        hashed_password="hash",
+        is_active=True,
+        session_version=0,
+        totp_required=totp_required,
+        totp_secret_encrypted="encrypted-secret" if totp_enabled else None,
+        totp_enabled_at=datetime.now(UTC) if totp_enabled else None,
+    )
+    token = jwt.encode(
+        {"sub": str(user.id), "scope": "admin", "sv": 0, "exp": datetime.now(UTC) + timedelta(minutes=1)},
+        settings.secret_key,
+        algorithm="HS256",
+    )
+
+    resolved = await _resolve_admin(Request({"type": "http", "method": "GET", "headers": []}), token, FakeSession(user))
+
+    assert resolved is None
 
 
 @pytest.mark.anyio

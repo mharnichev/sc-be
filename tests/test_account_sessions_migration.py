@@ -25,9 +25,9 @@ def test_browser_refresh_migration_is_single_short_alembic_head():
     config = Config(str(root / "alembic.ini"))
     config.set_main_option("script_location", str(root / "alembic"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["0175_browser_access_refresh"]
-    revision = script.get_revision("0175_browser_access_refresh")
-    assert revision.down_revision == "0174_session_absolute_expiry"
+    assert script.get_heads() == ["0176_admin_mfa_security"]
+    revision = script.get_revision("0176_admin_mfa_security")
+    assert revision.down_revision == "0175_browser_access_refresh"
     assert len(revision.revision) <= 32
 
 
@@ -176,6 +176,64 @@ async def test_0175_preserves_existing_sessions_and_bumps_admin_version_on_crede
             await connection.execute(text("UPDATE admin_users SET can_record_sales = true WHERE id = 1"))
             version = await connection.scalar(text("SELECT session_version FROM admin_users WHERE id = 1"))
             assert version == 2
+    finally:
+        await engine.dispose()
+        async with admin.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        await admin.dispose()
+
+
+@pytest.mark.anyio
+async def test_0176_adds_mfa_storage_and_revokes_sessions_when_required_flag_changes():
+    raw = os.environ.get("SEGMENTS_TEST_DATABASE_URL")
+    if not raw:
+        pytest.skip("Set SEGMENTS_TEST_DATABASE_URL to an isolated local PostgreSQL database")
+    parsed = make_url(raw)
+    if parsed.host not in {"localhost", "127.0.0.1", "::1"} or "test" not in (parsed.database or ""):
+        pytest.fail("Migration test database must be local and have 'test' in its name")
+
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "admin_mfa_security_migration",
+        root / "alembic/versions/0176_admin_mfa_and_security.py",
+    )
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    schema = "admin_mfa_migration_test_" + uuid4().hex
+    admin = create_async_engine(raw)
+    engine = create_async_engine(raw, connect_args={"server_settings": {"search_path": schema}})
+    try:
+        async with admin.begin() as connection:
+            await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+        async with engine.begin() as connection:
+            await connection.execute(text(
+                "CREATE TABLE admin_users ("
+                "id integer PRIMARY KEY, hashed_password varchar(255) NOT NULL, "
+                "is_active boolean NOT NULL DEFAULT true, "
+                "session_version integer NOT NULL DEFAULT 0, is_superuser boolean NOT NULL DEFAULT false, "
+                "can_post_inventory boolean NOT NULL DEFAULT false, can_accept_qr_payments boolean NOT NULL DEFAULT false, "
+                "can_record_sales boolean NOT NULL DEFAULT false, can_manage_shipments boolean NOT NULL DEFAULT false, "
+                "can_fiscalize_returns boolean NOT NULL DEFAULT false, can_fiscalize_sales boolean NOT NULL DEFAULT false, "
+                "can_manage_fiscal_settings boolean NOT NULL DEFAULT false)"
+            ))
+            await connection.execute(text(
+                "CREATE TABLE account_sessions (token_hash varchar(64) PRIMARY KEY)"
+            ))
+            await connection.execute(text("INSERT INTO admin_users (id, hashed_password) VALUES (1, 'hash')"))
+            await connection.execute(text("INSERT INTO account_sessions (token_hash) VALUES ('old-session')"))
+            await connection.execute(text(
+                "CREATE FUNCTION bump_admin_browser_auth_version() RETURNS trigger "
+                "LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$"
+            ))
+            await connection.execute(text(
+                "CREATE TRIGGER bump_admin_browser_auth_version BEFORE UPDATE ON admin_users "
+                "FOR EACH ROW EXECUTE FUNCTION bump_admin_browser_auth_version()"
+            ))
+            await connection.run_sync(lambda sync_connection: _run_migration(migration, sync_connection))
+            assert await connection.scalar(text("SELECT mfa_verified FROM account_sessions WHERE token_hash = 'old-session'")) is False
+            await connection.execute(text("UPDATE admin_users SET totp_required = true WHERE id = 1"))
+            assert await connection.scalar(text("SELECT session_version FROM admin_users WHERE id = 1")) == 1
     finally:
         await engine.dispose()
         async with admin.begin() as connection:
