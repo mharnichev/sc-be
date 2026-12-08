@@ -51,7 +51,7 @@ def normalize_barcode(value: str | None) -> str | None:
     return value
 
 
-def _equivalent_upc_barcode(barcode: str) -> str | None:
+def equivalent_upc_barcode(barcode: str) -> str | None:
     """Return the other representation of a valid UPC-A barcode."""
     upc = barcode[1:] if len(barcode) == 13 and barcode.startswith("0") else barcode
     if len(upc) != 12 or not upc.isascii() or not upc.isdecimal():
@@ -184,7 +184,7 @@ class InventoryService:
         )
         product = (await session.execute(stmt.where(Product.barcode == normalized))).scalar_one_or_none()
         if product is None:
-            alternate = _equivalent_upc_barcode(normalized)
+            alternate = equivalent_upc_barcode(normalized)
             if alternate is not None:
                 product = (await session.execute(stmt.where(Product.barcode == alternate))).scalar_one_or_none()
         if product is None:

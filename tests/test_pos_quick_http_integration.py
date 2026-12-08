@@ -450,6 +450,15 @@ async def test_my_sales_is_paginated_private_history_and_reopens_only_existing_c
     assert (await client.get(path)).status_code == 401
     assert (await client.get(BASE + "/sales", headers=auth(2))).status_code == 403
     assert (await client.get(path, headers=auth(1))).json()["total"] == 0
+    dated = await client.get(path, headers=auth(2), params={
+        "date_from": "2026-01-01", "date_to": "2026-01-01", "order_status": "pending", "page_size": 1,
+    })
+    assert dated.status_code == 200
+    assert dated.json()["total"] == 2 and len(dated.json()["items"]) == 1
+    outside = await client.get(path, headers=auth(2), params={"date_to": "2025-12-31"})
+    assert outside.json()["total"] == 0
+    invalid = await client.get(path, headers=auth(2), params={"date_from": "2026-02-01", "date_to": "2026-01-01"})
+    assert invalid.status_code == 422
     pages = []
     for number in (1, 2, 3):
         response = await client.get(path, headers=auth(2), params={"page": number, "page_size": 2})
@@ -572,3 +581,22 @@ async def test_master_pos_and_shop_apply_their_own_base_price(
         online = await OrderService().create_order(session, checkout_payload(product.id))
         assert online.channel == "shop"
         assert online.total_amount == Decimal("720.00")
+
+@pytest.mark.parametrize("actor", [1, 2])
+async def test_valid_upc_search_prefers_exact_stored_form(client, database, product, actor):
+    short = "036000291452"
+    padded = "0" + short
+    async with database() as session:
+        item = await session.get(Product, product.id)
+        item.barcode = short
+        await session.commit()
+        result = await client.get(BASE + "/products", headers=auth(actor), params={"q": padded})
+        assert result.json()["items"][0]["barcode"] == short
+        second = Product(name="A barcode match", slug=uuid4().hex, sku=uuid4().hex,
+                         price=Decimal("100"), stock_quantity=2, barcode=padded)
+        session.add(second)
+        await session.commit()
+    for scanned in (short, padded):
+        result = await client.get(BASE + "/products", headers=auth(actor), params={"q": scanned, "page_size": 1})
+        assert result.json()["total"] == 2
+        assert result.json()["items"][0]["barcode"] == scanned
