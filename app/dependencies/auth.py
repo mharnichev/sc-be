@@ -90,6 +90,8 @@ def _browser_principal(request: Request, *, cookie: str, allow_missing: bool) ->
         if request.cookies.get(refresh_cookie):
             raise _access_expired_exception()
         raise _credentials_exception()
+    state_key = "admin_session_generation" if expected_scope == "browser_admin" else "customer_session_generation"
+    setattr(request.state, state_key, claims.session_generation)
     return claims.principal
 
 

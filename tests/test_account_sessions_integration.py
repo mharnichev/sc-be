@@ -27,6 +27,7 @@ from app.models.customer_otp_code import CustomerOtpCode
 from app.services.account_sessions import (
     ADMIN_COOKIE, ADMIN_REFRESH_COOKIE, CUSTOMER_COOKIE, CUSTOMER_REFRESH_COOKIE,
 )
+from app.services.auth import AuthService
 from app.services.browser_access_tokens import CustomerPrincipal
 from app.services.customer_auth import CustomerAuthService
 from app.services.shop_online_payment import live_customer
@@ -153,7 +154,7 @@ async def account_app(database, monkeypatch):
     ("/public/customers/auth/verify-session", {"phone": PHONE, "otp_code": CODE},
      "/public/customers/me", "POST", "/public/customers/auth/logout", CUSTOMER_COOKIE),
 ])
-async def test_browser_session_lifecycle(account_app, login_path, body, me_path, logout_method, logout_path, cookie):
+async def test_browser_session_lifecycle(account_app, database, login_path, body, me_path, logout_method, logout_path, cookie):
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
         assert (await client.post(login_path, json=body)).status_code == 403
         response = await client.post(login_path, json=body, headers={"Origin": ORIGIN})
@@ -174,6 +175,7 @@ async def test_browser_session_lifecycle(account_app, login_path, body, me_path,
         assert "access_expires_at" in response.json()
         profile = await client.get(me_path)
         assert profile.status_code == 200
+        assert profile.headers["x-session-generation"] == generation
         principal_kind = "admin" if cookie == ADMIN_COOKIE else "customer"
         expected = {"X-Expected-Principal": f"{principal_kind}:{profile.json()['id']}"}
         protected_path = "/test/protected-admin" if cookie == ADMIN_COOKIE else "/test/protected-customer"
@@ -185,6 +187,17 @@ async def test_browser_session_lifecycle(account_app, login_path, body, me_path,
             and "set-cookie" not in unbound.headers
         )
         assert (await client.get(me_path, headers=expected)).status_code == 200
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as bearer_client:
+            async with database() as session:
+                if cookie == ADMIN_COOKIE:
+                    subject = await session.scalar(select(AdminUser).where(AdminUser.email == USERNAME))
+                    bearer = AuthService().issue_access_token(subject)
+                else:
+                    subject = await session.scalar(select(Customer).where(Customer.id == profile.json()["id"]))
+                    bearer = CustomerAuthService().issue_access_token(subject)
+            bearer_profile = await bearer_client.get(me_path, headers={"Authorization": f"Bearer {bearer}"})
+            assert bearer_profile.status_code == 200
+            assert "x-session-generation" not in bearer_profile.headers
         if cookie == CUSTOMER_COOKIE:
             phone_payload = {"phone": NEW_PHONE, "otp_code": CODE}
             denied = await client.post("/public/customers/me/phone-change/confirm", json=phone_payload,
@@ -227,6 +240,34 @@ async def test_browser_session_lifecycle(account_app, login_path, body, me_path,
         assert "set-cookie" not in denied.headers
         assert client.cookies.get(cookie) == expired_snapshot
         assert int(denied.headers["content-length"]) == len(denied.content)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("cookie", "login_path", "login_body", "me_path"),
+    [
+        (ADMIN_COOKIE, "/backoffice/auth/session", {"username": USERNAME, "password": PASSWORD}, "/backoffice/auth/me"),
+        (CUSTOMER_COOKIE, "/public/customers/auth/verify-session", {"phone": PHONE, "otp_code": CODE}, "/public/customers/me"),
+    ],
+)
+async def test_profile_bootstrap_requires_valid_browser_access_for_generation(
+    account_app, cookie, login_path, login_body, me_path,
+):
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as login_client:
+        login = await login_client.post(login_path, json=login_body, headers={"Origin": ORIGIN})
+        assert login.status_code == 200
+        refresh_token = login_client.cookies.get(refresh_cookie_name(cookie))
+        assert refresh_token
+
+        for access_token in (None, "invalid-access-cookie"):
+            async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
+                client.cookies.set(refresh_cookie_name(cookie), refresh_token, domain="soulcuts.test", path="/")
+                if access_token is not None:
+                    client.cookies.set(cookie, access_token, domain="soulcuts.test", path="/")
+                response = await client.get(me_path)
+                assert response.status_code == 401
+                assert response.json()["detail"]["code"] == "access_token_expired"
+                assert "x-session-generation" not in response.headers
 
 
 @pytest.mark.anyio

@@ -165,10 +165,14 @@ async def renew_customer_browser_session(
 
 @public_router.get("/me", response_model=CustomerResponse)
 async def customer_me(
+    request: Request,
     response: Response,
     current_customer: Customer = Depends(get_current_customer_for_bootstrap),
 ) -> CustomerResponse:
     no_store(response)
+    session_generation = getattr(request.state, "customer_session_generation", None)
+    if session_generation is not None:
+        response.headers["X-Session-Generation"] = session_generation
     return CustomerResponse.model_validate(current_customer)
 
 

@@ -149,11 +149,15 @@ async def renew_admin_browser_session(
 
 @backoffice_router.get("/me", response_model=AdminUserResponse)
 async def me(
+    request: Request,
     response: Response,
     current_user: AdminUser = Depends(get_current_admin_user_for_bootstrap),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminUserResponse:
     no_store(response)
+    session_generation = getattr(request.state, "admin_session_generation", None)
+    if session_generation is not None:
+        response.headers["X-Session-Generation"] = session_generation
     result = AdminUserResponse.model_validate(current_user)
     result.can_fiscalize_returns = current_user.is_superuser or current_user.can_fiscalize_returns
     result.can_fiscalize_sales = current_user.is_superuser or current_user.can_fiscalize_sales
