@@ -24,6 +24,7 @@ from app.schemas.pos import (
 from app.services.monobank_provider import MonobankError, invoice_payload, valid_invoice_text
 from app.services import local_sales,master_mono,master_mono_close,sales_access
 from app.services.order_documents import operation_key,claim_intent,digest,minor
+from app.services.inventory import equivalent_upc_barcode
 from app.services.order import snapshot_image_url
 from app.services.shop_promotion import shop_promotion_service
 from app.utils.shop_price_recommendation import MAX_PRICE
@@ -213,10 +214,22 @@ async def products(session,actor,*,q='',page=1,page_size=20):
     actor = await seller(session,actor)
     stmt=select(Product).outerjoin(Brand).where(Product.is_active.is_(True))
     term=q.strip()
+    ranking = []
     if term:
-        stmt=stmt.where(or_(*[field.icontains(term,autoescape=True) for field in (Product.name,Product.name_en,Product.sku,Product.barcode,Brand.name)]))
-    total=await session.scalar(select(func.count()).select_from(stmt.subquery()))
-    rows=list((await session.scalars(stmt.options(*product_options()).order_by(case((Product.barcode==term,0),else_=1),Product.name,Product.id).limit(page_size).offset((page-1)*page_size))).all())
+        fields = (Product.name, Product.name_en, Product.sku, Product.barcode, Brand.name)
+        matches = [field.icontains(term, autoescape=True) for field in fields]
+        priorities = [(Product.barcode == term, 0)]
+        alternate = equivalent_upc_barcode(term)
+        if alternate:
+            matches.append(Product.barcode == alternate)
+            priorities.append((Product.barcode == alternate, 1))
+        priorities.append((or_(*(func.lower(field) == func.lower(term) for field in
+                                (Product.sku, Product.name, Product.name_en))), 2))
+        ranking.append(case(*priorities, else_=3))
+        stmt = stmt.where(or_(*matches))
+    total = await session.scalar(select(func.count()).select_from(stmt.subquery()))
+    rows = (await session.scalars(stmt.options(*product_options())
+            .order_by(*ranking, Product.name, Product.id).limit(page_size).offset((page-1)*page_size))).all()
     return dict(items=await offers(session, rows, actor),total=total,page=page,page_size=page_size)
 
 async def employee(session,user_id):
@@ -478,12 +491,15 @@ async def sales(session,actor,*,q='',employee_user_id=None,order_status=None,dat
 
 
 async def my_sales(session, actor, *, scope: MySalesScope = "all", sort: MySalesSort = "newest",
-                   q="", page=1, page_size=20):
+                   q="", date_from=None, date_to=None, order_status=None, page=1, page_size=20):
     actor = await seller(session, actor)
     stmt = history_query().where(
         Order.created_by_user_id == actor.id,
         or_(POSCheckoutIntent.id.is_(None), POSCheckoutIntent.actor_id == actor.id),
     )
+    stmt = dates(stmt, date_from, date_to)
+    if order_status is not None:
+        stmt = stmt.where(Order.status == OrderStatus(order_status))
     if scope == "active":
         stmt = stmt.where(Order.status.not_in((OrderStatus.completed, OrderStatus.cancelled)))
     elif scope != "all":
