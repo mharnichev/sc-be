@@ -14,6 +14,7 @@ from app.models.inventory import InventoryMovement, InventoryMovementType
 from app.models.product import Product
 from app.schemas.order import POSOrderCreate, OrderPaymentCreate, OrderHandoverCreate, PublicOrderResponse
 from app.services import local_sales
+from app.services.sales_access import snapshot_admin_actor
 from app.services.order import OrderService
 from tests.test_inventory_integration import anyio_backend, database, checkout_dependencies, add_product, checkout_payload
 
@@ -54,13 +55,21 @@ async def test_simulated_lifecycle_is_durable_and_exactly_once(database, checkou
         # Authorization is reloaded from the database, including on replay.
         actor = await session.get(AdminUser, 1)
         prior_superuser, prior_sales = actor.is_superuser, actor.can_record_sales
+        stale_principal = snapshot_admin_actor(actor)
         actor.is_superuser = False
         actor.can_record_sales = False
         await session.commit()
-        revoked = SimpleNamespace(id=1, is_active=True, is_superuser=False, can_record_sales=False, can_post_inventory=True)
+    async with database() as session:
         with pytest.raises(HTTPException) as err:
-            await local_sales.command(session, revoked, a.id, payment, pay_key)
+            await local_sales.command(session, stale_principal, a.id, payment, pay_key)
+        assert err.value.status_code == 401
+    async with database() as session:
+        fresh_principal = snapshot_admin_actor(await session.get(AdminUser, 1))
+        with pytest.raises(HTTPException) as err:
+            await local_sales.command(session, fresh_principal, a.id, payment, pay_key)
         assert err.value.status_code == 403
+    async with database() as session:
+        actor = await session.get(AdminUser, 1)
         actor.is_superuser, actor.can_record_sales = prior_superuser, prior_sales
         await session.commit()
     handover = OrderHandoverCreate(expected_revision=2, evidence="Fixture handover")
@@ -165,11 +174,18 @@ async def test_actual_routes_require_auth_permissions_key_and_strict_money(datab
     transport = httpx.ASGITransport(app=application)
     async with httpx.AsyncClient(transport=transport, base_url="http://isolated.test") as client:
         assert (await client.get("/orders/pos-capabilities")).status_code == 401
-        actor = SimpleNamespace(id=1, is_active=True, is_superuser=False, can_record_sales=False, can_post_inventory=True)
-        application.dependency_overrides[get_current_admin_user] = lambda: actor
+        async with database() as session:
+            limited = AdminUser(id=2, email=f"no-sales-{uuid4()}@example.test", hashed_password="unused",
+                is_active=True, is_superuser=False, can_record_sales=False, can_post_inventory=True)
+            session.add(limited)
+            await session.commit()
+            await session.refresh(limited)
+            limited_principal = snapshot_admin_actor(limited)
+            authorized_principal = snapshot_admin_actor(await session.get(AdminUser, 1))
+        application.dependency_overrides[get_current_admin_user] = lambda: limited_principal
         body = {"items": [{"product_id": 999, "quantity": 1}]}
         assert (await client.post("/orders", json=body, headers={"Idempotency-Key": str(uuid4())})).status_code == 403
-        actor.can_record_sales = True
+        application.dependency_overrides[get_current_admin_user] = lambda: authorized_principal
         assert (await client.post("/orders", json=body)).status_code == 422
         assert (await client.post("/orders", json=body, headers={"Idempotency-Key": "predictable"})).status_code == 422
         for amount in (True, 1.5, "100"):

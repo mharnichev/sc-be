@@ -103,9 +103,9 @@ async def test_parallel_refund_lost_ack_late_receipt_and_once_only_stock(databas
 
 async def test_external_refund_before_handover_releases_reserve(database, checkout_dependencies, bank):
     config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
-    await asyncio.to_thread(alembic.downgrade, config, "0162_shop_balance_edits")
     product_id, order_id, accepted = await paid(database, bank)
-    await asyncio.to_thread(alembic.upgrade, config, "0163_master_mono_refunds")
+    await asyncio.to_thread(alembic.downgrade, config, "0162_shop_balance_edits")
+    await asyncio.to_thread(alembic.upgrade, config, "head")
     bank["mark_refunded"]("merchant-cabinet")
     bank["checks"].append({**receipt(), "type": "return"})
     result = await invoke(database, refunds.start, order_id,

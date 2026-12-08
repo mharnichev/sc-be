@@ -18,7 +18,7 @@ from app.models.order import OrderIntent
 from app.models.shop_mono_checkbox import ShopMonoCheckboxReceipt as Receipt, ShopMonoCheckboxObservation as Observation, ShopMonoCheckboxArtifact as Artifact
 from app.models.shop_sales import ShopOperationAudit
 from app.schemas.shop_mono_checkbox import DirectReceiptState
-from app.services import shop_sales as sales, shop_payments as payments
+from app.services import sales_access, shop_sales as sales, shop_payments as payments
 from app.services.order_documents import claim_intent, digest, operation_key
 
 
@@ -252,12 +252,13 @@ async def read(session, actor, order_id):
 
 async def refresh(session, actor, order_id, payload, raw_key):
     from app.services.monobank_provider import MonobankError
-    actor_id = actor.id
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
+    actor_id = actor_snapshot.id
     key = operation_key(raw_key, f"shop-mono-checkbox:{actor_id}:{order_id}")
     request_hash = digest(payload.model_dump(mode="json"))
     try:
         order = await sales.load_order(session, order_id)
-        actor = await sales.current_actor(session, actor, "read", order)
+        actor = await sales.current_actor(session, actor_snapshot, "read", order)
         previous = await session.get(OrderIntent, key)
         if previous:
             if previous.payload_hash != request_hash:
@@ -289,7 +290,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
             error_reporting.provider_failure("receipt_verify", error.code, order_id=order_id)
             proof, status = None, error.code
         order = await sales.load_order(session, order_id, lock=True)
-        actor = await sales.current_actor(session, SimpleNamespace(id=actor_id), "read", order)
+        actor = await sales.current_actor(session, actor_snapshot, "read", order)
         if await direct_refund_active(session, order.id):
             sales.fail("direct_refund_active", "Use the direct refund reconciliation for this invoice")
         command = await claim_intent(session, key, request_hash)

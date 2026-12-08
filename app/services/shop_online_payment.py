@@ -23,7 +23,7 @@ from app.models.shop_payments import ShopPaymentIntent
 from app.models.shop_online_payment import ShopOnlinePaymentRequest as Request
 from app.models.shop_sales import ShopOperationAudit
 from app.schemas.shop_online_payment import OnlinePaymentActions, OnlinePaymentOrder, OnlinePaymentState
-from app.services import shop_payments as payments, shop_sales as sales, shop_mono_checkbox as direct
+from app.services import sales_access, shop_payments as payments, shop_sales as sales, shop_mono_checkbox as direct
 from app.services import order_archive_payments
 from app.services.order_documents import claim_intent, digest, minor, operation_key
 from app.utils.customer_sessions import session_version
@@ -659,12 +659,13 @@ async def recovery_allowed(session, order):
 
 
 async def recover(session, actor, order_id, payload, raw_key):
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
     try:
         order = await sales.load_order(session, order_id)
-        actor = await sales.current_actor(session, actor, "read", order)
+        actor = await sales.current_actor(session, actor_snapshot, "read", order)
         if not actor.is_superuser and not actor.can_manage_fiscal_settings:
             raise HTTPException(403, "Manager recovery permission required")
-        actor_id = actor.id
+        actor_id = actor_snapshot.id
         _, provider = await guard(session, order)
         request = order.__dict__.get("shop_online_payment_request")
         if not request or not await recovery_allowed(session, order):
@@ -688,7 +689,7 @@ async def recover(session, actor, order_id, payload, raw_key):
                 or created > datetime.now(UTC)+timedelta(seconds=30)):
             sales.fail("shop_online_recovery_mismatch", "Invoice must match the exact durable checkout")
         order = await sales.load_order(session, order_id, lock=True)
-        actor = await sales.current_actor(session, SimpleNamespace(id=actor_id), "read", order)
+        actor = await sales.current_actor(session, actor_snapshot, "read", order)
         if not actor.is_superuser and not actor.can_manage_fiscal_settings:
             raise HTTPException(403, "Manager recovery permission required")
         await guard(session, order)

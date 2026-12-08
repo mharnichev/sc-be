@@ -1,7 +1,6 @@
 """Shop watch queue and local-only alert intents on migrated PostgreSQL."""
 import asyncio
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -13,14 +12,21 @@ from app.api.v1.routes import shop_operations_watch as routes
 from app.core.config import settings
 from app.core.database import get_db_session
 from app.dependencies.auth import get_current_admin_user
+from app.models.admin_user import AdminUser
 from app.schemas.shop_mono_checkbox_refunds import StartRefund
 from app.services import mono_checkbox_poll, shop_mono_checkbox_refunds, shop_operations_watch, shop_sales
+from app.services import sales_access
 from app.services.order_documents import digest
 from tests.test_shop_fiscal_integration import database, template_database  # noqa: F401
 from tests.test_shop_online_payment_integration import anyio_backend, online, prepared, start  # noqa: F401
 from tests.test_inventory_integration import checkout_dependencies  # noqa: F401
 
 pytestmark = pytest.mark.anyio
+
+
+async def admin_snapshot(database):
+    async with database() as session:
+        return sales_access.snapshot_admin_actor(await session.get(AdminUser, 1))
 
 
 @pytest.fixture
@@ -47,7 +53,9 @@ async def test_payment_and_receipt_queue_records_each_canonical_incident_once(
             yield session
 
     app.dependency_overrides[get_db_session] = db
-    app.dependency_overrides[get_current_admin_user] = lambda: SimpleNamespace(id=1)
+    async with database() as session:
+        admin = await session.get(AdminUser, 1)
+    app.dependency_overrides[get_current_admin_user] = lambda: admin
     path = "/shop-operations-watch"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
         async def queue():
@@ -104,7 +112,7 @@ async def test_payment_and_receipt_queue_records_each_canonical_incident_once(
 async def test_refund_queue_stage_progression_keeps_one_intent(
     database, checkout_dependencies, online, stale_watch, monkeypatch,
 ):
-    actor = SimpleNamespace(id=1)
+    actor = await admin_snapshot(database)
     order_id, _, token = await prepared(database)
     await start(database, order_id, token)
     sale_id = str(uuid4())
@@ -182,7 +190,7 @@ async def test_carrier_return_intent_tracks_actual_intake_without_duplicate(
 ):
     from tests import test_shop_np_direct_returns_integration as carrier
 
-    actor = SimpleNamespace(id=1)
+    actor = await admin_snapshot(database)
     data = await carrier.seed_dispatched(database, monkeypatch, online)
     order_id = data["order_id"]
     attached = await carrier.command(database, order_id, carrier.attachment(data), "attach")
@@ -207,7 +215,7 @@ async def test_financial_exception_alert_uses_first_exception_event(
 ):
     from tests import test_shop_payment_resolutions_integration as resolution
 
-    actor = SimpleNamespace(id=1)
+    actor = await admin_snapshot(database)
     flags = resolution.flags.__wrapped__(monkeypatch)
     _, _, state, case, invoice = await resolution.invoice_case(database, flags, monkeypatch)
     case = await resolution.inspect(database, case, invoice)
@@ -229,7 +237,7 @@ async def test_financial_exception_alert_uses_first_exception_event(
 async def test_known_pre_dispatch_failure_keeps_only_pending_order_triage(
     database, checkout_dependencies, online, stale_watch, monkeypatch,
 ):
-    actor = SimpleNamespace(id=1)
+    actor = await admin_snapshot(database)
     order_id, _, token = await prepared(database)
     online["readiness_hook"] = lambda: monkeypatch.setattr(settings, "shop_online_payment_link_confirmed", False)
     payment = await start(database, order_id, token)

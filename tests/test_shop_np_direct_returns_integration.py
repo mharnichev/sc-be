@@ -2,7 +2,6 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -13,6 +12,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.core.config import settings
+from app.models.admin_user import AdminUser
 from app.models.inventory import InventoryMovement, InventoryMovementType
 from app.models.product import Product
 from app.schemas import shop_np_direct_returns as dto
@@ -88,7 +88,8 @@ def attachment(data, *, manual=False):
 
 async def command(database, order_id, payload, operation, key=None):
     async with database() as session:
-        return await service.command(session, SimpleNamespace(id=1), order_id, payload, key or str(uuid4()), operation)
+        actor = await session.get(AdminUser, 1)
+        return await service.command(session, actor, order_id, payload, key or str(uuid4()), operation)
 
 
 def inspection(data, attached, *, received, restock):

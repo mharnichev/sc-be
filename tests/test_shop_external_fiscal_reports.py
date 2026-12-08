@@ -1,7 +1,7 @@
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from hmac import digest
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from app.api.v1.routes.shop_external_fiscal_reports import backoffice_router
 from app.core.database import get_db_session
 from app.dependencies.auth import get_current_admin_user
+from app.models.admin_user import AdminUser
 from app.schemas.shop_mono_checkbox_refunds import DirectFiscalEntry, DirectFiscalReport
 from app.services import mono_checkbox_poll as poll, shop_external_fiscal_reports as service
 from tests.test_shop_fiscal_integration import checkout_dependencies, database, template_database  # noqa: F401
@@ -108,7 +109,12 @@ async def test_endpoint_local_projection_and_independent_report(database, checko
     ])
     api = FastAPI()
     api.include_router(backoffice_router)
-    api.dependency_overrides[get_current_admin_user] = lambda: SimpleNamespace(id=1)
+
+    async def actor():
+        async with database() as session:
+            return await session.get(AdminUser, 1)
+
+    api.dependency_overrides[get_current_admin_user] = actor
 
     async def session():
         async with database() as db:
@@ -153,6 +159,8 @@ async def test_endpoint_local_projection_and_independent_report(database, checko
         assert report["revision"] == disabled["revision"]
         assert report["refund_status"] == "none"
 
+        safe_database_check = service.sales.test_database_is_safe
+
         async def unsafe_database(_session):
             return False
 
@@ -161,6 +169,29 @@ async def test_endpoint_local_projection_and_independent_report(database, checko
         assert blocked["local_projection"] == report["local_projection"]
         assert blocked["provider_x"]["status"] == blocked["provider_z"]["status"] == "unavailable"
         assert len(calls) == 2
+        monkeypatch.setattr(service.sales, "test_database_is_safe", safe_database_check)
+
+        provider = service.MockReportGateway(httpx.MockTransport(handler), KEY)
+        started, release = asyncio.Event(), asyncio.Event()
+        original_fetch = provider.fetch
+
+        async def delayed_fetch(kind, identity):
+            started.set()
+            await release.wait()
+            return await original_fetch(kind, identity)
+
+        provider.fetch = delayed_fetch
+        monkeypatch.setattr(service, "gateway", lambda: provider)
+        request = asyncio.create_task(client.get(path))
+        await asyncio.wait_for(started.wait(), 5)
+        async with database() as session:
+            admin = await session.get(AdminUser, 1)
+            admin.is_active = False
+            admin.session_version += 1
+            await session.commit()
+        release.set()
+        revoked = await asyncio.wait_for(request, 5)
+        assert revoked.status_code == 401
 
 
 @pytest.mark.parametrize("kind", ["x", "z"])

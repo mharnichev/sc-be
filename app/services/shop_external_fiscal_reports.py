@@ -14,7 +14,7 @@ from app.schemas.shop_external_fiscal_reports import (
     SyntheticReportEvidence,
 )
 from app.schemas.shop_mono_checkbox_refunds import DirectFiscalReport
-from app.services import shop_mono_checkbox as direct, shop_mono_checkbox_refunds as refunds, shop_sales as sales
+from app.services import sales_access, shop_mono_checkbox as direct, shop_mono_checkbox_refunds as refunds, shop_sales as sales
 
 
 _REPORT_BODY = TypeAdapter(SyntheticReportBatch | SyntheticReportEvidence)
@@ -104,8 +104,9 @@ async def compare(
 
 
 async def read(session, actor, order_id):
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
     order = await sales.load_order(session, order_id)
-    await sales.current_actor(session, actor, "read", order)
+    await sales.current_actor(session, actor_snapshot, "read", order)
     applicable = direct.has_direct_facts(order)
     sale = direct.accepted_receipt(order) if applicable else None
     refund = await refunds.record(session, order_id) if applicable else None
@@ -141,6 +142,8 @@ async def read(session, actor, order_id):
         await session.rollback()
         x = await compare(provider, "x", identity, local, causal_bounds)
         z = await compare(provider, "z", identity, local, causal_bounds)
+        order = await sales.load_order(session, order_id)
+        await sales.current_actor(session, actor_snapshot, "read", order)
     return ExternalFiscalReconciliation(
         order_id=order_id,
         revision=revision,

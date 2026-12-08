@@ -1,6 +1,5 @@
 """Physical direct-prepayment NP returns through an injected, pinned HTTP mock."""
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
@@ -21,7 +20,7 @@ from app.models.shop_np_direct_returns import (
 from app.models.shop_np_returns import ShopNPReturnCase
 from app.models.shop_sales import ShopOperationAudit
 from app.schemas import shop_np_direct_returns as dto
-from app.services import shop_np_returns as np_returns, shop_payment_resolutions as resolutions, shop_sales as sales
+from app.services import sales_access, shop_np_returns as np_returns, shop_payment_resolutions as resolutions, shop_sales as sales
 from app.services.np_return_provider import NPReturnError, NPReturnGateway
 from app.services.order_documents import claim_intent, digest, operation_key
 
@@ -341,11 +340,12 @@ async def reserve_ttn(session, return_ttn):
 async def command(session, actor, order_id, payload, raw_key, operation):
     from app.services import shop_mono_checkbox_refunds as refunds
 
-    actor_id = actor.id
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
+    actor_id = actor_snapshot.id
     key = operation_key(raw_key, f"shop-np-direct-return:{actor_id}:{operation}:{order_id}")
     request_hash = digest(payload.model_dump(mode="json"))
     try:
-        actor = await np_returns.actor_for(session, actor, operation)
+        actor = await np_returns.actor_for(session, actor_snapshot, operation)
         await sales.require_test_database(session, "np_direct_return_test_unsafe")
         replay = await session.get(OrderIntent, key)
         if replay and replay.payload_hash != request_hash:
@@ -374,7 +374,7 @@ async def command(session, actor, order_id, payload, raw_key, operation):
                 proof = await provider.verify_pair(original_ttn, return_ttn, linkage_kind=linkage_kind)
             except NPReturnError as error:
                 fail(error.code, "Nova Poshta could not verify the linked parcel pair")
-            actor = await np_returns.actor_for(session, SimpleNamespace(id=actor_id), operation)
+            actor = await np_returns.actor_for(session, actor_snapshot, operation)
 
         order = await sales.load_order(session, order_id, lock=True)
         intent = await claim_intent(session, key, request_hash)

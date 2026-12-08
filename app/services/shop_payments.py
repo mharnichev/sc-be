@@ -19,7 +19,7 @@ from app.models.order import OrderIntent, OrderPayment, OrderStatus
 from app.models.shop_payments import ShopPaymentIntent as Intent, ShopPaymentEvidence as Evidence
 from app.models.shop_sales import ShopPaymentConfirmation, ShopOperationAudit
 from app.schemas.shop_payments import PaymentReadiness, PaymentState
-from app.services import shop_sales as sales
+from app.services import sales_access, shop_sales as sales
 from app.services.order_documents import claim_intent, digest, minor, operation_key
 
 
@@ -228,12 +228,13 @@ async def record(session, order, actor, binding, proof, *, authority, source, re
 async def command(session, actor, order_id, payload, raw_key, operation):
     from app.services.monobank_provider import MonobankError
     paid_observed = False
-    actor_id = actor.id
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
+    actor_id = actor_snapshot.id
     key = operation_key(raw_key, f"shop-r2-{operation}:{actor_id}:{order_id}")
     request_hash = digest(payload.model_dump(mode="json"))
     try:
         order = await sales.load_order(session, order_id)
-        actor = await sales.current_actor(session, actor, "read", order)
+        actor = await sales.current_actor(session, actor_snapshot, "read", order)
         existing = await session.scalar(select(Intent).where(Intent.order_id == order_id))
         previous = await session.get(OrderIntent, key)
         if previous:
@@ -301,7 +302,7 @@ async def command(session, actor, order_id, payload, raw_key, operation):
                 except MonobankError as error:
                     error_reporting.provider_failure("payment_verify", error.code, order_id=order_id)
                     proof, status = None, error.code
-                actor = await sales.current_actor(session, SimpleNamespace(id=actor_id), "read", await sales.load_order(session, order_id))
+                actor = await sales.current_actor(session, actor_snapshot, "read", await sales.load_order(session, order_id))
                 order = await sales.load_order(session, order_id, lock=True)
                 await guard(session, gateway())
                 binding = await session.scalar(select(Intent).where(Intent.order_id == order_id).with_for_update().execution_options(populate_existing=True))

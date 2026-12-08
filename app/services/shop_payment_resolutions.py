@@ -20,7 +20,7 @@ from app.models.shop_checkbox import ShopCheckboxBinding as Binding,ShopCheckbox
 from app.models.shop_payment_resolutions import (ShopPaymentResolutionCase as Case,ShopPaymentResolutionObservation as Observation,
  ShopPaymentInvoiceCorrection as Correction,ShopPaymentBankClosure as Closure,ShopPaymentResolutionFinalization as Finalization,ShopPaymentFinancialException as ExceptionFact)
 from app.schemas import shop_payment_resolutions as dto
-from app.services import shop_sales as sales,shop_payments as payments,shop_checkbox as cb
+from app.services import sales_access, shop_sales as sales,shop_payments as payments,shop_checkbox as cb
 from app.services.order_documents import digest,operation_key,claim_intent,minor
 fail=sales.fail
 canonical=payments.canonical
@@ -274,11 +274,12 @@ async def release(session,order,case,actor,*,reference_prefix="shop-resolution")
 
 async def command(session,actor,identifier,payload,raw_key,operation):
     opening=operation in {'paid_cancellation','invoice_review'}
-    actor_id=actor.id
+    actor_snapshot=sales_access.snapshot_admin_actor(actor)
+    actor_id=actor_snapshot.id
     key=operation_key(raw_key,f'shop-resolution:{actor_id}:{operation}:{identifier}')
     request_hash=digest(payload.model_dump(mode='json'))
     try:
-        actor=await actor_for(session,actor,operation)
+        actor=await actor_for(session,actor_snapshot,operation)
         prior=await session.get(OrderIntent,key)
         if prior:
             if prior.payload_hash!=request_hash:fail('idempotency_conflict','Key already used with another body')
@@ -322,7 +323,7 @@ async def command(session,actor,identifier,payload,raw_key,operation):
                     inspections.append((invoice_id, await p.inspect_invoice(invoice_id), None))
                 except MonobankError as error:
                     inspections.append((invoice_id, None, error.code))
-            actor=await actor_for(session,SimpleNamespace(id=actor_id),operation)
+            actor=await actor_for(session,actor_snapshot,operation)
         order=await sales.load_order(session,order_id,lock=True)
         if not opening:case=await session.scalar(select(Case).where(Case.id==identifier).with_for_update().execution_options(populate_existing=True))
         await guard(session,case)

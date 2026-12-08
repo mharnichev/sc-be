@@ -5,12 +5,12 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from app.models.admin_user import AdminUser
 from app.models.product import Product
 from app.models.shop_sales import ShopOperationAudit
 from app.schemas.shop_online_payment import OnlinePaymentCancellationCommand
 from app.services import mono_checkbox_poll, shop_online_cancellation, shop_online_payment
 from tests.test_shop_fiscal_integration import anyio_backend, checkout_dependencies, database, template_database
-from tests.test_shop_online_admin_cancel_integration import ADMIN
 from tests.test_shop_online_payment_integration import online, prepared
 from tests.test_shop_payment_resume_integration import create_order
 
@@ -55,8 +55,9 @@ async def test_populated_recovery_keeps_links_reserves_and_audits(database, chec
     online["unknown"] = False
 
     async with database() as session:
-        state = await shop_online_cancellation.read(session, ADMIN, cancelled)
-        done = await shop_online_cancellation.cancel(session, ADMIN, cancelled,
+        admin = await session.get(AdminUser, 1)
+        state = await shop_online_cancellation.read(session, admin, cancelled)
+        done = await shop_online_cancellation.cancel(session, admin, cancelled,
             OnlinePaymentCancellationCommand(expected_revision=state.revision), str(uuid4()))
         assert done.status == "cancelled"
 
@@ -98,6 +99,7 @@ async def test_populated_recovery_keeps_links_reserves_and_audits(database, chec
         assert accepted.status == "accepted" and accepted.paid and accepted.page_url is None
         assert failure.payment_status == "failed" and failure.payment_failure.reconciliation_required
         assert failure.page_url is None and failure.payment_failure.missing == ["invoice_id", "bank_dispatch_result"]
-        assert (await shop_online_cancellation.read(session, ADMIN, cancelled)).status == "cancelled"
+        admin = await session.get(AdminUser, 1)
+        assert (await shop_online_cancellation.read(session, admin, cancelled)).status == "cancelled"
     assert online["calls"] == calls and online["posts"] == 4
     assert await snapshot() == before

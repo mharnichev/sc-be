@@ -1,7 +1,6 @@
 """Attach existing reverse parcels; carrier delivery and content receipt are distinct."""
 import json
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from fastapi import HTTPException
 from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
@@ -327,11 +326,12 @@ async def unresolved(session,register_id):
 async def command(session,actor,identifier,payload,raw_key,operation):
     from app.services import shop_checkbox as cb
     from app.services.np_return_provider import NPReturnError
-    actor_id=actor.id
+    actor_snapshot=sales_access.snapshot_admin_actor(actor)
+    actor_id=actor_snapshot.id
     key=operation_key(raw_key,f"shop-np-return:{actor_id}:{operation}:{identifier}")
     request_hash=digest(payload.model_dump(mode="json"))
     try:
-        actor=await actor_for(session,actor,operation)
+        actor=await actor_for(session,actor_snapshot,operation)
         previous=await session.get(OrderIntent,key)
         if previous:
             if previous.payload_hash!=request_hash:fail("idempotency_conflict","Key already used for another request")
@@ -364,7 +364,7 @@ async def command(session,actor,identifier,payload,raw_key,operation):
             await session.rollback()
             try:proof=await p.verify_pair(original_ttn,return_ttn,linkage_kind=kind)
             except NPReturnError as error:fail(error.code,"Carrier lookup could not verify the exact original and reverse parcels")
-            actor=await actor_for(session,SimpleNamespace(id=actor_id),operation)
+            actor=await actor_for(session,actor_snapshot,operation)
         order=await sales.load_order(session,order_id,lock=True)
         if operation!="attach":
             case=await session.scalar(select(Case).where(Case.id==identifier).with_for_update().execution_options(populate_existing=True))

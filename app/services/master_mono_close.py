@@ -2,7 +2,6 @@
 import asyncio
 import re
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -13,7 +12,7 @@ from app.models.master_mono import (
 )
 from app.models.order import OrderIntent, OrderItem, OrderStatus
 from app.schemas.master_mono import MasterMonoClosedRecheckResult, MasterMonoCloseResult
-from app.services import fiscal_automation, local_sales, master_mono
+from app.services import fiscal_automation, local_sales, master_mono, sales_access
 from app.services.monobank_provider import MonobankError
 from app.services.order_documents import digest, operation_key
 
@@ -114,7 +113,8 @@ def _replay(closure, key, payload):
 
 
 async def close(session, actor, order_id, payload, raw_key):
-    actor_id = actor.id
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
+    actor_id = actor_snapshot.id
     expected_revision = payload.expected_revision
     try:
         order = await _admin_order(session, actor, order_id)
@@ -131,12 +131,12 @@ async def close(session, actor, order_id, payload, raw_key):
         await master_mono.lock_invoice_reconciliation(session, order_id)
         existing = await session.get(MasterMonoExpiredClosure, order_id)
         if existing:
-            await _admin_order(session, SimpleNamespace(id=actor_id), order_id)
+            await _admin_order(session, actor_snapshot, order_id)
             result = _replay(existing, key, payload)
             await session.rollback()
             return result
 
-        current_actor, _ = await master_mono.actor_order(session, SimpleNamespace(id=actor_id), order_id, manager=True)
+        current_actor, _ = await master_mono.actor_order(session, actor_snapshot, order_id, manager=True)
         if not current_actor.is_superuser:
             master_mono.fail("master_mono_close_forbidden", "An administrator must close the expired sale", status=403)
         captured = await session.get(MasterMonoCreateCandidate, request_id)
@@ -154,7 +154,7 @@ async def close(session, actor, order_id, payload, raw_key):
         # Match the stock service lock order: items, order, then products.
         await session.execute(select(OrderItem.id).where(OrderItem.order_id == order_id)
             .order_by(OrderItem.id).with_for_update())
-        order = await _admin_order(session, SimpleNamespace(id=actor_id), order_id, check_test=not captured)
+        order = await _admin_order(session, actor_snapshot, order_id, check_test=not captured)
         existing = await session.get(MasterMonoExpiredClosure, order_id)
         if existing:
             result = _replay(existing, key, payload)
@@ -193,7 +193,7 @@ async def close(session, actor, order_id, payload, raw_key):
             # Preserve the first clean expiry even if the later audited release rolls back.
             # The next pass uses the same command revision and reads fresh fiscal and bank proof again.
             await session.commit()
-            return await close(session, SimpleNamespace(id=actor_id), order_id, payload, raw_key)
+            return await close(session, actor_snapshot, order_id, payload, raw_key)
         session.add(MasterMonoExpiredClosure(order_id=order_id, request_id=request_id, actor_id=actor_id,
             operation_key=key, bank_evidence_id=proof["proof_hash"],
             expected_revision=expected_revision, proof=proof, fiscal_proof=fiscal,

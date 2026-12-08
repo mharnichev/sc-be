@@ -1,6 +1,5 @@
 """Full POS refunds dispatched by Mono and reconciled against its bank and fiscal facts."""
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -103,6 +102,7 @@ def observed_refund(invoice, snapshot, ext_ref, earliest):
 
 async def start(session, actor, order_id, payload, raw_key):
     actor, order, row = await context(session, actor, order_id)
+    actor_ref = master_mono.sales_access.snapshot_admin_actor(actor)
     actor_id = actor.id
     key = operation_key(raw_key, f"pos-refund:{order_id}:{actor_id}")
     if row:
@@ -135,7 +135,6 @@ async def start(session, actor, order_id, payload, raw_key):
     ):
         fail("pos_refund_preflight_conflict")
 
-    actor_ref = SimpleNamespace(id=actor_id)
     actor, order, row = await context(session, actor_ref, order_id, lock=True)
     if row:
         if row.request_key == key and row.reason != payload.reason:
@@ -163,6 +162,7 @@ async def start(session, actor, order_id, payload, raw_key):
 
 async def reconcile(session, actor, order_id):
     current, order, row = await context(session, actor, order_id)
+    actor_ref = master_mono.sales_access.snapshot_admin_actor(current)
     snapshot = original(order)
     if not snapshot or (row and row.snapshot != snapshot):
         fail("pos_refund_original_changed")
@@ -186,7 +186,7 @@ async def reconcile(session, actor, order_id):
         fiscal = await provider.get_fiscal_checks(snapshot["invoice_id"])
     except MonobankError:
         pass
-    current, order, row = await context(session, SimpleNamespace(id=actor_id), order_id, lock=True)
+    current, order, row = await context(session, actor_ref, order_id, lock=True)
     if original(order) != snapshot or (row and (row.snapshot != snapshot or row.ext_ref != ext_ref)):
         fail("pos_refund_original_changed")
     if not row:
@@ -223,7 +223,7 @@ async def reconcile(session, actor, order_id):
     # Preserve provider evidence even if the stock ledger needs reconciliation.
     from app.services.order import OrderService
 
-    current, order, row = await context(session, SimpleNamespace(id=actor_id), order_id, lock=True)
+    current, order, row = await context(session, actor_ref, order_id, lock=True)
     if reserve_pending(order, row):
         try:
             await OrderService().update_status(

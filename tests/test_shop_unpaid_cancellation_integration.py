@@ -2,13 +2,13 @@
 
 import asyncio
 from datetime import UTC, datetime
-from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import func, select
 
 from app.models.inventory import InventoryMovement, InventoryMovementType
+from app.models.admin_user import AdminUser
 from app.models.order import Order, OrderPayment, OrderStatus
 from app.models.product import Product
 from app.models.shop_sales import ShopOperationAudit
@@ -56,7 +56,8 @@ async def test_deactivation_durability(database, checkout_dependencies, online, 
     monkeypatch.setattr(MonobankGateway, "deactivate_unpaid_shop_invoice", deactivate)
     async def cancel():
         async with database() as session:
-            return await service.cancel(session, SimpleNamespace(id=1), order_id, payload, bank_only=outcome == "archive")
+            actor = await session.get(AdminUser, 1)
+            return await service.cancel(session, actor, order_id, payload, bank_only=outcome == "archive")
 
     if outcome == "race":
         first = asyncio.create_task(cancel())
@@ -132,7 +133,8 @@ async def test_reconcile_dispatched_invoice_by_status(database, checkout_depende
 
     async def cancel():
         async with database() as session:
-            return await service.cancel(session, SimpleNamespace(id=1), order_id, payload)
+            actor = await session.get(AdminUser, 1)
+            return await service.cancel(session, actor, order_id, payload)
 
     with pytest.raises(HTTPException):
         await cancel()

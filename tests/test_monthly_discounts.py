@@ -26,13 +26,37 @@ def anyio_backend():
 
 
 class AsyncReadSession:
-    def __init__(self, session):
+    def __init__(self, session, admin_user):
         self.session = session
+        self.admin_user = admin_user
         self.reads = 0
+
+    async def scalar(self, statement):
+        entity = statement.column_descriptions[0].get("entity")
+        assert entity is AdminUser
+        return self.admin_user
 
     async def execute(self, statement):
         self.reads += 1
         return self.session.execute(statement)
+
+
+def admin_user(identifier: int, *, is_superuser: bool) -> AdminUser:
+    return AdminUser(
+        id=identifier,
+        email=f"admin-{identifier}@example.test",
+        hashed_password="synthetic-test-hash",
+        is_active=True,
+        session_version=0,
+        is_superuser=is_superuser,
+        can_post_inventory=False,
+        can_accept_qr_payments=False,
+        can_record_sales=False,
+        can_manage_shipments=False,
+        can_fiscalize_returns=False,
+        can_fiscalize_sales=False,
+        can_manage_fiscal_settings=False,
+    )
 
 
 @pytest.fixture
@@ -47,7 +71,8 @@ def report():
             BarberService(id=2, master_id=7, name="Beard", duration_minutes=30, price=8888),
         ])
         session.commit()
-        database = AsyncReadSession(session)
+        superuser = admin_user(99, is_superuser=True)
+        database = AsyncReadSession(session, superuser)
         app = FastAPI()
         app.include_router(routes.backoffice_router, prefix="/api/v1/backoffice")
 
@@ -55,7 +80,7 @@ def report():
             yield database
 
         app.dependency_overrides[get_db_session] = db
-        app.dependency_overrides[get_current_admin_user] = lambda: AdminUser(id=99, is_superuser=True)
+        app.dependency_overrides[get_current_admin_user] = lambda: superuser
         yield app, session, database
     engine.dispose()
 
@@ -229,7 +254,9 @@ async def test_invalid_query_is_rejected_without_loading_report(report, params):
 @pytest.mark.anyio
 async def test_non_superuser_is_forbidden_without_reading_customer_data(report):
     app, _, database = report
-    app.dependency_overrides[get_current_admin_user] = lambda: AdminUser(id=2, is_superuser=False)
+    non_superuser = admin_user(2, is_superuser=False)
+    database.admin_user = non_superuser
+    app.dependency_overrides[get_current_admin_user] = lambda: non_superuser
     response = await get_report(app)
     assert response.status_code == 403
     assert database.reads == 0

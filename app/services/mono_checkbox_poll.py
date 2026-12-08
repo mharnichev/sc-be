@@ -7,7 +7,6 @@ from app.core import error_reporting
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -16,7 +15,7 @@ from sqlalchemy import text
 from app.core.config import settings
 from app.schemas.shop_mono_checkbox import RefreshReceiptCommand
 from app.schemas.shop_payments import VerifyInvoiceCommand
-from app.services import shop_payments as payments, shop_sales as sales, shop_mono_checkbox as direct, master_mono
+from app.services import shop_payments as payments, shop_sales as sales, shop_mono_checkbox as direct, master_mono, sales_access
 from app.services import master_mono_refunds, order_archive_payments
 
 logger = logging.getLogger(__name__)
@@ -85,16 +84,16 @@ async def poll_once(session_factory):
             telemetry_token = error_reporting.poll_context.set(True)
             try:
                 async with session_factory() as session:
-                    actor = SimpleNamespace(id=row['operator_id'])
+                    actor = await sales_access.load_active_poller_operator(session, row["operator_id"])
                     if row['kind'] == 'master_refund':
                         await master_mono_refunds.reconcile(session, actor, row['order_id'])
                     elif row['kind'] == 'master':
-                        from app.schemas.master_mono import MasterMonoCommand
                         order = await sales.load_order(session, row['order_id'])
                         if order.status.value == "cancelled":
                             await master_mono.refresh_archived(session, actor, order.id)
                             checked += 1
                             continue
+                        from app.schemas.master_mono import MasterMonoCommand
                         await master_mono.refresh(session, actor, order.id,
                             MasterMonoCommand(expected_revision=order.revision), str(uuid4()))
                     else:

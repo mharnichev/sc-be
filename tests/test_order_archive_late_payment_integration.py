@@ -3,7 +3,6 @@
 import asyncio
 from datetime import UTC, datetime
 import json
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -12,6 +11,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.core.config import settings
+from app.models.admin_user import AdminUser
 from app.models.inventory import InventoryMovement, InventoryMovementType
 from app.models.master_mono import MasterMonoCreateCandidate, MasterMonoPayment, MasterMonoReceipt
 from app.models.order import Order, OrderPayment, OrderStatus
@@ -32,13 +32,13 @@ from tests.test_shop_payment_resume_integration import create_order
 
 
 pytestmark = pytest.mark.anyio
-ADMIN = SimpleNamespace(id=1)
 
 
 async def archive(database, order_id):
     async with database() as session:
+        actor = await session.get(AdminUser, 1)
         order = await session.get(Order, order_id)
-        return await order_archive.cancel(session, ADMIN, order_id,
+        return await order_archive.cancel(session, actor, order_id,
             OrderCancellationCommand(expected_revision=order.revision), str(uuid4()))
 
 
@@ -61,7 +61,8 @@ async def assert_late_payment(database, order_id, product_id):
         assert audit.facts["proof"]["status"] == "success"
         assert audit.facts["proof"]["reference"] == order.shop_payment_intent.reference
         assert audit.facts["proof"]["amount_minor"] == order.shop_payment_intent.amount_minor
-        result = await order_archive.read(session, ADMIN, order_id)
+        actor = await session.get(AdminUser, 1)
+        result = await order_archive.read(session, actor, order_id)
         assert result.late_payment_verified and result.reconciliation.payment
 
 
@@ -137,8 +138,9 @@ async def test_manager_can_recover_known_invoice_after_lost_archived_reply(datab
     await archive(database, order_id)
     assert await mono_checkbox_poll.poll_once(database) == {"checked": 0, "blocked": 0}
     async with database() as session:
+        actor = await session.get(AdminUser, 1)
         order = await session.get(Order, order_id)
-        recovered = await shop_online_payment.recover(session, ADMIN, order_id,
+        recovered = await shop_online_payment.recover(session, actor, order_id,
             OnlinePaymentRecovery(expected_revision=order.revision, invoice_id="syntheticOnlineInvoice"), str(uuid4()))
     assert not recovered.page_url and recovered.reason == "order_closed"
     reference = online["reference"]
@@ -174,9 +176,10 @@ async def test_already_started_payment_verification_keeps_success_after_archive(
 
     async def verify():
         async with database() as session:
+            actor = await session.get(AdminUser, 1)
             order = await session.get(Order, order_id)
             binding = order.shop_payment_intent
-            return await shop_payments.command(session, ADMIN, order_id, VerifyInvoiceCommand(
+            return await shop_payments.command(session, actor, order_id, VerifyInvoiceCommand(
                 expected_revision=order.revision, expected_profile_id=binding.profile_id,
                 expected_profile_hash=binding.profile_hash, invoice_id=binding.invoice_id), str(uuid4()), "verify")
 
@@ -206,7 +209,8 @@ async def assert_pos_archived_payment(database, order_id, product_id, *, canonic
         audit = (await session.scalars(select(ShopOperationAudit).where(
             ShopOperationAudit.order_id == order_id, ShopOperationAudit.operation == "owner_cancel_late_payment"))).one()
         assert audit.facts["proof"]["status"] == "success" and audit.facts["channel"] == "backoffice_pos"
-        state = await order_archive.read(session, ADMIN, order_id)
+        actor = await session.get(AdminUser, 1)
+        state = await order_archive.read(session, actor, order_id)
         assert state.late_payment_verified and state.reconciliation.payment
 
 

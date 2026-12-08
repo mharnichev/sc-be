@@ -570,6 +570,101 @@ async def test_pending_approval_serializes_with_z_and_cancel_never_reuses_previe
     assert (await counts(database))["shop_fiscal_acceptances"] == 1
 
 
+async def test_revoked_fiscal_document_creator_blocks_authorized_requester(database, checkout_dependencies):
+    await open_shift(database)
+    order_id, _ = await seed(database)
+    paid = await pay(database, order_id)
+    preview = await invoke(database, service.order_command, order_id,
+        RevisionCommand(expected_revision=paid.revision), str(uuid4()), "preview")
+    document = await invoke(database, service.order_command, order_id,
+        ApproveCommand(expected_revision=paid.revision, preview_id=preview.id, confirm=True), str(uuid4()), "approve")
+
+    async with database() as session:
+        creator = await session.get(AdminUser, 1)
+        creator.is_superuser = False
+        creator.can_fiscalize_sales = False
+        requester = AdminUser(email="second-fiscal-operator@example.test", hashed_password="unused",
+            is_active=True, can_fiscalize_sales=True)
+        session.add(requester)
+        await session.commit()
+        requester_id = requester.id
+
+    with pytest.raises(HTTPException) as error:
+        await invoke(database, service.document_command, document.id,
+            RevisionCommand(expected_revision=document.revision), str(uuid4()), "process", actor_id=requester_id)
+    assert error.value.status_code == 403
+    async with database() as session:
+        current = await session.get(ShopFiscalDocument, document.id)
+        assert current.status == "queued" and current.dispatched_at is None
+
+
+async def test_fiscal_dispatch_locks_requester_and_creator_in_id_order(database, checkout_dependencies, monkeypatch):
+    await open_shift(database)
+    order_id, _ = await seed(database)
+    paid = await pay(database, order_id)
+    preview = await invoke(database, service.order_command, order_id,
+        RevisionCommand(expected_revision=paid.revision), str(uuid4()), "preview")
+    queued = await invoke(database, service.order_command, order_id,
+        ApproveCommand(expected_revision=paid.revision, preview_id=preview.id, confirm=True), str(uuid4()), "approve")
+    async with database() as session:
+        requester = AdminUser(email="ordered-fiscal-requester@example.test", hashed_password="unused",
+            is_active=True, can_fiscalize_sales=True)
+        session.add(requester)
+        await session.commit()
+        requester_id = requester.id
+
+    creator_locked, update = asyncio.Event(), asyncio.Event()
+    async def revoke_requester_permission():
+        async with database() as session:
+            await session.scalar(select(AdminUser).where(AdminUser.id == 1).with_for_update())
+            creator_locked.set()
+            await update.wait()
+            requester = await session.scalar(select(AdminUser).where(AdminUser.id == requester_id).with_for_update())
+            requester.can_fiscalize_sales = False
+            await session.commit()
+
+    pair_requested, requester_guarded = asyncio.Event(), asyncio.Event()
+    lock_pair = shop_sales.lock_admin_actors_in_order
+    actor_guard = service.actor_for
+
+    async def observe_pair(session, *actor_ids):
+        if set(actor_ids) == {1, requester_id}:
+            pair_requested.set()
+        return await lock_pair(session, *actor_ids)
+
+    async def observe_requester_guard(session, actor, permission=None):
+        if actor.id == requester_id:
+            requester_guarded.set()
+        return await actor_guard(session, actor, permission)
+
+    monkeypatch.setattr(shop_sales, "lock_admin_actors_in_order", observe_pair)
+    monkeypatch.setattr(service, "actor_for", observe_requester_guard)
+    update_task = asyncio.create_task(revoke_requester_permission())
+    operation_task = None
+    try:
+        await asyncio.wait_for(creator_locked.wait(), 5)
+        operation_task = asyncio.create_task(invoke(database, service.document_command, queued.id,
+            RevisionCommand(expected_revision=queued.revision), str(uuid4()), "process", actor_id=requester_id))
+        await asyncio.wait_for(pair_requested.wait(), 5)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(requester_guarded.wait(), .1)
+        update.set()
+        await asyncio.wait_for(update_task, 5)
+        with pytest.raises(HTTPException) as error:
+            await asyncio.wait_for(operation_task, 5)
+        assert error.value.status_code == 401
+    finally:
+        update.set()
+        await asyncio.gather(update_task, return_exceptions=True)
+        if operation_task is not None and not operation_task.done():
+            operation_task.cancel()
+        if operation_task is not None:
+            await asyncio.gather(operation_task, return_exceptions=True)
+
+    current = await invoke(database, service.read, "document", queued.id)
+    assert current.status == "queued" and current.dispatched_at is None
+
+
 async def test_wrong_order_return_preview_and_acceptance_bindings_reject(database, checkout_dependencies, monkeypatch):
     first_id, _, first_sale = await prepared(database)
     second_id, _ = await seed(database)

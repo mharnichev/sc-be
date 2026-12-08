@@ -2,14 +2,13 @@
 
 from datetime import UTC, datetime
 import logging
-from types import SimpleNamespace
 
 from sqlalchemy import exists, select
 
 from app.core import error_reporting
 from app.models.order import OrderStatus
 from app.models.shop_sales import ShopOperationAudit
-from app.services import shop_mono_checkbox as direct, shop_payments as payments, shop_sales as sales
+from app.services import sales_access, shop_mono_checkbox as direct, shop_payments as payments, shop_sales as sales
 from app.services.order_documents import digest
 
 
@@ -36,10 +35,11 @@ async def dispatch_started(session, request):
 
 async def refresh(session, actor, order):
     """Poll a pinned invoice using GET only. Callers own retries and failure reporting."""
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
+    actor = await sales.current_actor(session, actor_snapshot, "read", order)
     if not await is_owner_archived(session, order) or order.payments:
         return
-    order_id, actor_id = order.id, actor.id
-    actor = await sales.current_actor(session, actor, "read", order)
+    order_id = order.id
     binding = order.shop_payment_intent
     if not binding or not binding.invoice_id:
         return
@@ -55,7 +55,7 @@ async def refresh(session, actor, order):
         return
 
     order = await sales.load_order(session, order_id, lock=True)
-    actor = await sales.current_actor(session, SimpleNamespace(id=actor_id), "read", order)
+    actor = await sales.current_actor(session, actor_snapshot, "read", order)
     binding = order.shop_payment_intent
     if not binding or binding.id != binding_id:
         sales.fail("invoice_binding_conflict", "Reload the original archived invoice")

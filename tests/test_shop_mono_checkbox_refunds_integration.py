@@ -2,7 +2,6 @@
 import asyncio
 import json
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -12,6 +11,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.core.config import settings
+from app.models.admin_user import AdminUser
 from app.models.inventory import InventoryMovement, InventoryMovementType
 from app.models.order import OrderPayment, OrderStatus
 from app.models.product import Product
@@ -41,8 +41,8 @@ async def test_timeout_reconciles_exact_bank_and_linked_receipt_once(
         dict(id=sale_id, status="done", type="sale", fiscalizationSource="checkbox")
     ])
     assert await poll.poll_once(database) == {"checked": 1, "blocked": 0}
-    actor = SimpleNamespace(id=1)
     async with database() as session:
+        actor = await session.get(AdminUser, 1)
         order = await sales.load_order(session, order_id)
         revision = order.revision
     selection = {} if kind == "full" else {0: 1}
@@ -81,10 +81,12 @@ async def test_timeout_reconciles_exact_bank_and_linked_receipt_once(
 
     async def dispatch(key):
         async with database() as session:
+            actor = await session.get(AdminUser, 1)
             return await refunds.start(session, actor, order_id, payload, key)
 
     async def reconcile():
         async with database() as session:
+            actor = await session.get(AdminUser, 1)
             return await refunds.reconcile(session, actor, order_id)
 
     key = str(uuid4())
@@ -93,6 +95,7 @@ async def test_timeout_reconciles_exact_bank_and_linked_receipt_once(
     assert unavailable.value.detail["code"] == "direct_refunds_unavailable" and not calls
     monkeypatch.setattr(settings, "shop_mono_checkbox_refunds_enabled", True)
     async with database() as session:
+        actor = await session.get(AdminUser, 1)
         ready = await refunds.read(session, actor, order_id)
     assert ready.can_start and ready.refundable_items[0].basket_index == 0
     assert ready.refundable_items[0].quantity == 2
@@ -151,6 +154,7 @@ async def test_timeout_reconciles_exact_bank_and_linked_receipt_once(
     ]
     assert closed.report.entries[1].original_receipt_id == sale_id
     async with database() as session:
+        actor = await session.get(AdminUser, 1)
         projection = await sales.read(session, actor, order_id)
         assert projection.external_fiscal_report == closed.report
         if kind == "partial":

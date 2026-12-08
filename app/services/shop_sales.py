@@ -144,6 +144,16 @@ async def current_actor(session, actor, operation, order):
     return current
 
 
+async def lock_admin_actors_in_order(session, *actor_ids):
+    ids = sorted({actor_id for actor_id in actor_ids if actor_id is not None})
+    if not ids:
+        return
+    (await session.scalars(
+        select(AdminUser).where(AdminUser.id.in_(ids)).order_by(AdminUser.id)
+        .with_for_update(read=True).execution_options(populate_existing=True)
+    )).all()
+
+
 async def load_order(session, order_id, *, lock=False):
     if lock:
         await session.execute(select(OrderItem).where(OrderItem.order_id == order_id)
@@ -461,9 +471,10 @@ async def read(session, actor, order_id):
 
 
 async def command(session, actor, order_id, payload, raw_key, operation):
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
     try:
         order = await load_order(session, order_id)
-        actor = await current_actor(session, actor, operation, order)
+        actor = await current_actor(session, actor_snapshot, operation, order)
         from app.services.shop_np_returns import active_case as np_active, test_context as np_test_context
         if np_test_context(order):
             await require_test_database(session,"np_return_test_unsafe")
@@ -502,7 +513,7 @@ async def command(session, actor, order_id, payload, raw_key, operation):
                 await require_test_database(session, "provider_test_unsafe")
             await session.rollback()  # no business row lock is held during provider verification
             proof = await payment_adapter.verify(payload.reference, **expected)
-            actor = await current_actor(session, SimpleNamespace(id=actor_id), operation,
+            actor = await current_actor(session, actor_snapshot, operation,
                 await load_order(session, order_id))
         order = await load_order(session, order_id, lock=True)
         from app.services.shop_payment_resolutions import active as resolution_active

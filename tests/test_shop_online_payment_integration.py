@@ -21,6 +21,7 @@ from app.core.config import settings
 from app.core.database import get_db_session
 from app.dependencies.auth import get_optional_current_customer
 from app.models.admin_user import AdminUser
+from app.models.customer import Customer
 from app.models.order import Order, OrderPayment, OrderStatus
 from app.models.product import Product
 from app.models.shop_online_payment import ShopOnlinePaymentRequest
@@ -28,6 +29,7 @@ from app.models.shop_mono_checkbox import ShopMonoCheckboxReceipt
 from app.schemas.shop_online_payment import OnlinePaymentRecovery
 from app.services import shop_online_payment as service, shop_payments as payments, shop_sales as sales, mono_checkbox_poll as poll
 from app.services.monobank_provider import MonobankGateway
+from app.services.browser_access_tokens import CustomerPrincipal
 from app.services.order import OrderService
 from app.api.v1.routes.shop_online_payment import public_router
 from tests.test_shop_fiscal_integration import template_database, database, checkout_dependencies  # noqa: F401
@@ -98,6 +100,18 @@ async def prepared(database):
         return identifier,product,order.guest_payment_token
 
 
+async def non_owner_customer_principal(database):
+    async with database() as session:
+        customer = Customer(phone="+380500008888", name="Synthetic non-owner",
+            phone_verified_at=datetime.now(UTC), is_active=True)
+        session.add(customer)
+        await session.flush()
+        principal = CustomerPrincipal(id=customer.id, session_version=customer.session_version,
+            is_active=customer.is_active, is_verified=customer.is_verified)
+        await session.commit()
+        return principal
+
+
 async def start(database, identifier, token, key=None):
     async with database() as session:
         return await service.start(session, identifier, None, token, key or str(uuid4()))
@@ -160,7 +174,8 @@ async def test_owner_routes_scope_revocation_and_no_provider_reads(database, che
         result=await client.get(f'/orders/{identifier}/online-payment',headers={'X-Order-Payment-Token':token})
         assert result.status_code==200 and result.headers['cache-control']=='no-store'
         assert result.json()['status']=='not_started' and online['calls']==[]
-        app.dependency_overrides[get_optional_current_customer]=lambda:SimpleNamespace(id=999)
+        customer = await non_owner_customer_principal(database)
+        app.dependency_overrides[get_optional_current_customer]=lambda:customer
         assert (await client.get(f'/orders/{identifier}/online-payment',headers={'X-Order-Payment-Token':token})).status_code==404
         app.dependency_overrides[get_optional_current_customer]=lambda:None
         async with database() as session:

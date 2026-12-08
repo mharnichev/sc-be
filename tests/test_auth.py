@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ from app.core.security import decode_token
 from app.dependencies.auth import _resolve_admin, get_current_master
 from app.models.admin_user import AdminUser
 from app.services.auth import ADMIN_ACCESS_SCOPE, ADMIN_REFRESH_SCOPE, AuthService
-from app.services.sales_access import current_admin_actor
+from app.services.sales_access import current_admin_actor, load_active_poller_operator
 from app.utils.customer_sessions import customer_token_allowed, issue_customer_token
 
 
@@ -51,7 +52,7 @@ class RefreshingAdminSession:
         return self.user
 
 
-def current_user(*, is_superuser: bool = False, can_post_inventory: bool = False, can_record_sales: bool = False, can_manage_shipments: bool = False, can_fiscalize_sales: bool = False, can_fiscalize_returns: bool = False, can_manage_fiscal_settings: bool = False) -> SimpleNamespace:
+def current_user(*, is_superuser: bool = False, can_post_inventory: bool = False, can_accept_qr_payments: bool = False, can_record_sales: bool = False, can_manage_shipments: bool = False, can_fiscalize_sales: bool = False, can_fiscalize_returns: bool = False, can_manage_fiscal_settings: bool = False) -> SimpleNamespace:
     now = datetime.now(UTC)
     return SimpleNamespace(
         id=42,
@@ -60,6 +61,7 @@ def current_user(*, is_superuser: bool = False, can_post_inventory: bool = False
         is_active=True,
         is_superuser=is_superuser,
         can_post_inventory=can_post_inventory,
+        can_accept_qr_payments=can_accept_qr_payments,
         can_record_sales=can_record_sales,
         can_manage_shipments=can_manage_shipments,
         can_fiscalize_sales=can_fiscalize_sales,
@@ -119,6 +121,30 @@ async def test_live_admin_guard_compares_snapshot_before_refreshing_orm_row() ->
 
     with pytest.raises(HTTPException) as exc_info:
         await current_admin_actor(RefreshingAdminSession(actor), actor)
+
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.anyio
+async def test_poller_operator_snapshot_uses_current_active_permissions() -> None:
+    actor = current_user(can_record_sales=True, can_accept_qr_payments=True)
+
+    snapshot = await load_active_poller_operator(FakeSession(actor), actor.id)
+
+    assert snapshot.id == actor.id
+    assert snapshot.session_version == actor.session_version
+    assert snapshot.is_active and snapshot.can_record_sales and snapshot.can_accept_qr_payments
+    with pytest.raises(FrozenInstanceError):
+        snapshot.can_record_sales = False  # type: ignore[misc]
+
+
+@pytest.mark.anyio
+async def test_poller_operator_snapshot_rejects_inactive_operator() -> None:
+    actor = current_user(can_record_sales=True, can_accept_qr_payments=True)
+    actor.is_active = False
+
+    with pytest.raises(HTTPException) as exc_info:
+        await load_active_poller_operator(FakeSession(actor), actor.id)
 
     assert exc_info.value.status_code == 401
 

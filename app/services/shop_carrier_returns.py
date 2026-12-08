@@ -1,7 +1,6 @@
 """Explicit local Shop carrier returns. Never calls Nova Poshta or moves money."""
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -377,8 +376,9 @@ async def read(session, actor, order_id, case_id=None):
 
 
 async def create(session, actor, order_id, payload, key):
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
     try:
-        actor = await actor_for(session, actor, "create")
+        actor = await actor_for(session, actor_snapshot, "create")
         actor_id = actor.id
         scope = f"carrier-create:{order_id}"
         previous = await shop_fiscal.cached(session, actor, key, scope, payload, CarrierCaseView)
@@ -457,7 +457,7 @@ async def create(session, actor, order_id, payload, key):
         except Exception:
             return acknowledgment
         try:
-            await reconcile_projection(session, actor_id, order_id, case_id, sessions)
+            await reconcile_projection(session, actor_snapshot, order_id, case_id, sessions)
             await session.commit()
         except Exception:
             await session.rollback()  # accepted ACK remains durable; current authorized staff can reconcile
@@ -470,12 +470,12 @@ async def create(session, actor, order_id, payload, key):
         raise
 
 
-async def reconcile_projection(session, actor_id, order_id, case_id, sessions):
+async def reconcile_projection(session, actor_snapshot, order_id, case_id, sessions):
     case = await load_case(session, order_id, case_id)
     provider_uuid = case.provider_uuid
     await session.rollback()
     truth = await adapter.lookup(sessions, provider_uuid=provider_uuid)
-    actor = await actor_for(session, SimpleNamespace(id=actor_id), "reconcile")
+    actor = await actor_for(session, actor_snapshot, "reconcile")
     await shop_sales.require_test_database(session, "shop_carrier_return_test_unsafe")
     order = await shop_sales.load_order(session, order_id, lock=True)
     rows = await lock_shipments(session, order)
@@ -496,8 +496,9 @@ async def reconcile_projection(session, actor_id, order_id, case_id, sessions):
 
 
 async def command(session, actor, order_id, case_id, payload, key, operation):
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
     try:
-        actor = await actor_for(session, actor, operation)
+        actor = await actor_for(session, actor_snapshot, operation)
         actor_id, scope = actor.id, f"carrier:{case_id}:{operation}"
         # The accepted intent is scoped to the globally unique case. Validate
         # the enclosing route order before replaying its cached response.
@@ -519,7 +520,7 @@ async def command(session, actor, order_id, case_id, payload, key, operation):
                 observation = await adapter.observe(sessions, case_id=case_id, provider_uuid=provider_uuid)
             except Exception:
                 observation_failed = True
-            actor = await actor_for(session, SimpleNamespace(id=actor_id), operation)
+            actor = await actor_for(session, actor_snapshot, operation)
         order = await shop_sales.load_order(session, order_id, lock=True)
         rows = await lock_shipments(session, order)
         await shop_fiscal.register(session, lock=True)
@@ -535,7 +536,7 @@ async def command(session, actor, order_id, case_id, payload, key, operation):
             if case.status != "unknown":
                 fail("carrier_return_unknown", "Only the original unknown dispatch can be reconciled")
             await session.commit()  # release business locks before independent lookup
-            actor, order, case, reverse = await reconcile_projection(session, actor_id, order_id, case_id, sessions)
+            actor, order, case, reverse = await reconcile_projection(session, actor_snapshot, order_id, case_id, sessions)
             intent = await shop_fiscal.intent(session, actor, key, scope, payload)
         elif operation == "refresh":
             if case.status not in {"returning", "returned"}:

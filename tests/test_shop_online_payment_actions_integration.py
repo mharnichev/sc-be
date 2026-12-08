@@ -23,7 +23,7 @@ from app.models.product import Product
 from app.models.shop_online_payment import ShopOnlinePaymentRequest
 from app.schemas.shop_online_payment import OnlinePaymentMethodCommand
 from app.services import shop_online_payment as service, mono_checkbox_poll as poll
-from tests.test_shop_online_payment_integration import online, prepared, start  # noqa: F401
+from tests.test_shop_online_payment_integration import online, non_owner_customer_principal, prepared, start  # noqa: F401
 from tests.test_shop_fiscal_integration import template_database, database, checkout_dependencies  # noqa: F401
 from tests.test_shop_sales_integration import seed, attach
 
@@ -190,7 +190,7 @@ async def test_change_http_owner_guards_and_private_errors(database, checkout_de
             if access == 'expired_order': order.guest_tracking_expires_at = datetime.now(UTC)-timedelta(seconds=1)
             else: order.guest_tracking_revoked_at = datetime.now(UTC)
             await session.commit()
-    if access == 'wrong_customer': customer = SimpleNamespace(id=999)
+    if access == 'wrong_customer': customer = await non_owner_customer_principal(database)
     if access == 'invalid_auth': headers['Authorization'] = 'Bearer invalid'
     app = app_for(database, customer)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
