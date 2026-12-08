@@ -91,6 +91,9 @@ async def handover(checkout_id:str,payload:RevisionCommand,key:str=Header(alias=
 @router.get("/my-sales", response_model=PaginatedResponse[SaleSummary])
 async def my_sales(
     scope: MySalesScope = "all",
+    date_from: date | None = None,
+    date_to: date | None = None,
+    order_status: OrderStatus | None = None,
     sort: MySalesSort = "newest",
     q: str = Query(default="", max_length=120, pattern=r"^[^\x00]*$"),
     page: int = Query(default=1, ge=1),
@@ -98,7 +101,8 @@ async def my_sales(
     actor=Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    return await pos.my_sales(session, actor, scope=scope, sort=sort, q=q, page=page, page_size=page_size)
+    return await pos.my_sales(session, actor, scope=scope, sort=sort, q=q, page=page, page_size=page_size,
+                              date_from=date_from, date_to=date_to, order_status=order_status)
 
 
 @router.get('/sales',response_model=PaginatedResponse[SaleSummary])
