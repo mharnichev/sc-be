@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 import json
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event, select, text
@@ -17,6 +16,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.util.concurrency import await_only
 
 from app.api.v1.routes.bookings import admin_delete_master
+from app.models.admin_user import AdminUser
 from app.models.booking import Booking, Master, MasterAvailabilityWindow
 from app.services.booking import BookingServiceLayer, KYIV_TZ
 from tests.test_segments_integration import anyio_backend, database  # noqa: F401
@@ -28,6 +28,15 @@ async def seed(database):
         day += timedelta(days=1)
     start = datetime(day.year, day.month, day.day, 10, tzinfo=KYIV_TZ)
     async with database() as session:
+        admin = AdminUser(
+            email="master-cascade-admin@example.test",
+            hashed_password="unused",
+            is_active=True,
+            session_version=0,
+            is_superuser=True,
+        )
+        session.add(admin)
+        await session.flush()
         master = Master(full_name="Synthetic cascade master", is_active=True)
         session.add(master)
         await session.flush()
@@ -36,7 +45,7 @@ async def seed(database):
         await session.commit()
         assert await session.scalar(select(Booking.id).limit(1)) is None
         assert master.photo_upload_id is master.avatar_upload_id is master.passport_photo_upload_id is None
-        return master.id, window.id
+        return master.id, window.id, admin.id, admin.session_version
 
 
 class MasterCascadeRace:
@@ -137,7 +146,7 @@ class MasterCascadeRace:
 @pytest.mark.anyio
 @pytest.mark.parametrize("first", ["admin", "window"], ids=["cascade-first", "availability-first"])
 async def test_master_cascade_and_availability_delete_finish_without_inverse_lock_deadlock(database, first, record_property):
-    master_id, window_id = await seed(database)
+    master_id, window_id, admin_id, admin_session_version = await seed(database)
     race = MasterCascadeRace(database)
     engine = database.kw["bind"].sync_engine
     event.listen(engine, "before_cursor_execute", race.before_sql)
@@ -148,7 +157,11 @@ async def test_master_cascade_and_availability_delete_finish_without_inverse_loc
             window = await race.prepare(session, role, master_id, window_id)
             try:
                 if role == "admin":
-                    await admin_delete_master(master_id, current_user=SimpleNamespace(is_superuser=True), session=session)
+                    current_user = await session.get(AdminUser, admin_id)
+                    assert current_user is not None
+                    assert current_user.is_active and current_user.is_superuser
+                    assert current_user.session_version == admin_session_version
+                    await admin_delete_master(master_id, current_user=current_user, session=session)
                 else:
                     await BookingServiceLayer().delete_availability_window(session, window, allow_booked=False)
                 return dict(role=role, status=204)
