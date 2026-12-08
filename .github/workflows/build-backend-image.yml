@@ -115,7 +115,7 @@ jobs:
               raise SystemExit("Catalog release checks must run without skips")
           PYTEST_REPORT
 
-      - name: Verify master registration, roles and booking on PostgreSQL
+      - name: Verify master registration, roles, booking and dashboard on PostgreSQL
         env:
           APP_ENV: test
           DEBUG: 'false'
@@ -140,14 +140,39 @@ jobs:
             tests/test_public_service_master_visibility.py tests/test_booking.py tests/test_booking_read_api.py \
             tests/test_booking_price_approval.py tests/test_booking_calendar_overlap_integration.py \
             tests/test_booking_service_update_async_integration.py tests/test_catalog_access_integration.py \
-            tests/test_mobile_inventory.py --junitxml="$report"
+            tests/test_mobile_inventory.py tests/test_admin_dashboard_statistics.py --junitxml="$report"
           python - "$report" <<'PYTEST_REPORT'
           import sys
           from xml.etree import ElementTree
 
           cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
           if not cases or any(case.find("skipped") is not None for case in cases):
-              raise SystemExit("Master registration and booking checks must run without skips")
+              raise SystemExit("Master registration, booking and dashboard checks must run without skips")
+          PYTEST_REPORT
+
+      - name: Verify master rewards on PostgreSQL
+        env:
+          APP_ENV: test
+          DEBUG: 'false'
+          SECRET_KEY: synthetic-master-rewards-ci-only-key
+          DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports[5432] }}/master_registration_ci_test
+          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports[5432] }}/master_registration_ci_test
+          BACKGROUND_WORKERS_ENABLED: 'false'
+          EMAIL_NOTIFICATIONS_ENABLED: 'false'
+          SENTRY_DSN: ''
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/master-rewards.xml"
+          python -m pytest -p anyio.pytest_plugin -q \
+            tests/test_master_rewards.py tests/test_master_rewards_privacy.py --junitxml="$report"
+          python - "$report" <<'PYTEST_REPORT'
+          import sys
+          from xml.etree import ElementTree
+
+          cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
+          if not cases or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("Master rewards checks must run without skips")
           PYTEST_REPORT
 
       - name: Verify master rewards on PostgreSQL

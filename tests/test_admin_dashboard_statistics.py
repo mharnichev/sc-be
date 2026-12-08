@@ -5,9 +5,14 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 
 from app.api.v1.routes import statistics as statistics_routes
+from app.core.database import OperationalSession, get_db_session
+from app.core.security import create_access_token
+from app.models.admin_user import AdminUser
+from app.models.booking import BarberService, Booking, BookingSource, BookingStatus, Master
 from app.services.admin_dashboard_statistics import (
     MAX_DASHBOARD_RANGE_DAYS,
     AdminDashboardStatisticsService,
@@ -26,6 +31,7 @@ from app.services.booking import KYIV_TZ
 from app.services.master_reviews import ReviewOperationalCounts
 from app.models.booking_funnel import BookingFunnelEventType
 from app.services.booking_funnel import BookingFunnelThresholdConfig, build_funnel_aggregate
+from tests.test_shop_fiscal_integration import anyio_backend, database, template_database
 
 
 class FakeResult:
@@ -330,6 +336,7 @@ async def test_empty_dashboard_is_typed_and_no_show_is_unavailable(monkeypatch) 
     monkeypatch.setattr(service, "_retention", retention)
     monkeypatch.setattr(service, "_master_financials", financials)
     monkeypatch.setattr(service, "_service_breakdown", services)
+    monkeypatch.setattr(service, "_created_bookings", services)
     monkeypatch.setattr(service.review_service, "approved_rating_aggregates", ratings)
     monkeypatch.setattr(service.review_service, "dashboard_operational_counts", review_counts)
     monkeypatch.setattr(service.booking_funnel_service, "aggregate", funnel)
@@ -496,6 +503,77 @@ async def test_dashboard_route_is_superuser_only_and_forwards_master_filter(monk
         "compare_to_previous": False,
         "master_id": 7,
     }
+
+
+@pytest.mark.anyio
+async def test_created_bookings_dashboard_http(database) -> None:
+    async with database() as session:
+        first = Master(full_name="Fixture first", admin_user_id=None)
+        second = Master(full_name="Fixture second", admin_user_id=None)
+        staff = AdminUser(email="dashboard-staff@example.test", hashed_password="unused")
+        session.add_all([first, second, staff])
+        await session.flush()
+        service = BarberService(master_id=first.id, name="Fixture cut", duration_minutes=20, price=100)
+        other_service = BarberService(master_id=second.id, name="Other cut", duration_minutes=20, price=100)
+        session.add_all([service, other_service])
+        await session.flush()
+
+        def booking(index, created_at, status, source, assigned=service):
+            start_at = at(3, 0) + timedelta(hours=index)
+            return Booking(
+                master_id=assigned.master_id, service_id=assigned.id, created_at=created_at,
+                start_at=start_at, end_at=start_at + timedelta(minutes=20), status=status, source=source,
+                customer_name="Private name", customer_phone="+380000000000",
+            )
+
+        statuses = list(BookingStatus)
+        sources = list(BookingSource)
+        own = [
+            booking(i, at(1, 0) + timedelta(minutes=i // 2), statuses[i % len(statuses)], sources[i % len(sources)])
+            for i in range(12)
+        ]
+        other = booking(12, at(1, 23, 59), BookingStatus.confirmed, BookingSource.telegram, other_service)
+        excluded = booking(13, at(2, 0), BookingStatus.confirmed, BookingSource.web)
+        excluded.start_at, excluded.end_at = at(1, 12), at(1, 12, 20)
+        archived = booking(14, at(1, 15), BookingStatus.cancelled, BookingSource.backoffice)
+        archived.archived_at = at(2, 0)
+        session.add_all([*own, other, excluded, archived])
+        await session.commit()
+
+    async def get_test_session():
+        async with database(sync_session_class=OperationalSession) as session:
+            yield session
+
+    app = FastAPI()
+    app.include_router(statistics_routes.backoffice_router, prefix="/api/v1/backoffice")
+    app.dependency_overrides[get_db_session] = get_test_session
+    endpoint = "/api/v1/backoffice/statistics/admin/dashboard"
+    admin_headers = {"Authorization": "Bearer " + create_access_token("1")}
+    staff_headers = {"Authorization": "Bearer " + create_access_token(str(staff.id))}
+    params = {"date_from": "2026-07-01", "date_to": "2026-07-01", "compare_to_previous": "false"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get(endpoint, params=params, headers=staff_headers)).status_code == 403
+        response = await client.get(endpoint, params=params, headers=admin_headers)
+        assert response.status_code == 200
+        assert response.json()["created_bookings_total"] == 13
+        assert [item["id"] for item in response.json()["created_bookings"]] == [other.id, *[row.id for row in reversed(own)]]
+
+        response = await client.get(endpoint, params={**params, "master_id": first.id}, headers=admin_headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert data["created_bookings_total"] == 12
+        rows = data["created_bookings"]
+        assert [item["id"] for item in rows] == [row.id for row in reversed(own)]
+        assert set(item["status"] for item in rows) == {status.value for status in statuses}
+        assert set(item["source"] for item in rows) == {source.value for source in sources}
+        assert set(rows[0]) == {"id", "created_at", "start_at", "source", "status"}
+        assert datetime.fromisoformat(rows[-1]["created_at"]) == at(1, 0)
+        assert datetime.fromisoformat(rows[-1]["start_at"]) == at(3, 0)
+
+        response = await client.get(endpoint, params={**params, "date_from": "2026-07-04", "date_to": "2026-07-04"}, headers=admin_headers)
+        assert response.status_code == 200
+        assert response.json()["created_bookings_total"] == 0
+        assert response.json()["created_bookings"] == []
 
 
 def test_openapi_documents_dashboard_contract_and_money_as_revenue() -> None:

@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.models.booking import BookingSource, BookingStatus
 from app.schemas.booking_funnel import BookingFunnelAggregate
 
 
@@ -359,6 +360,14 @@ class DashboardActionSignal(BaseModel):
     recommended_backoffice_route: str
 
 
+class DashboardCreatedBooking(BaseModel):
+    id: int
+    created_at: datetime
+    start_at: datetime
+    source: BookingSource
+    status: BookingStatus
+
+
 class AdminDashboardStatisticsResponse(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
@@ -484,6 +493,8 @@ class AdminDashboardStatisticsResponse(BaseModel):
     retention: DashboardRetention
     masters: list[DashboardMasterBreakdownItem]
     services: list[DashboardServiceBreakdownItem]
+    created_bookings_total: int
+    created_bookings: list[DashboardCreatedBooking]
     booking_funnel: BookingFunnelAggregate
     telegram_bookings: DashboardTelegramBookings
     actionable_signals: list[DashboardActionSignal]
