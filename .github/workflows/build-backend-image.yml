@@ -115,7 +115,7 @@ jobs:
               raise SystemExit("Catalog release checks must run without skips")
           PYTEST_REPORT
 
-      - name: Verify master registration, roles and booking on PostgreSQL
+      - name: Verify master registration, roles, booking and dashboard on PostgreSQL
         env:
           APP_ENV: test
           DEBUG: 'false'
@@ -140,14 +140,14 @@ jobs:
             tests/test_public_service_master_visibility.py tests/test_booking.py tests/test_booking_read_api.py \
             tests/test_booking_price_approval.py tests/test_booking_calendar_overlap_integration.py \
             tests/test_booking_service_update_async_integration.py tests/test_catalog_access_integration.py \
-            tests/test_mobile_inventory.py --junitxml="$report"
+            tests/test_mobile_inventory.py tests/test_admin_dashboard_statistics.py --junitxml="$report"
           python - "$report" <<'PYTEST_REPORT'
           import sys
           from xml.etree import ElementTree
 
           cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
           if not cases or any(case.find("skipped") is not None for case in cases):
-              raise SystemExit("Master registration and booking checks must run without skips")
+              raise SystemExit("Master registration, booking and dashboard checks must run without skips")
           PYTEST_REPORT
 
       - name: Verify master rewards on PostgreSQL
