@@ -1,15 +1,13 @@
 """Close a pinned Shop invoice before making any inventory changes."""
 
 from datetime import UTC, datetime
-from types import SimpleNamespace
-
 from fastapi import HTTPException
 from sqlalchemy import func, select
 
 from app.core.config import settings
 from app.models.order import OrderStatus
 from app.models.shop_sales import ShopOperationAudit
-from app.services import shop_payments, shop_sales as sales
+from app.services import sales_access, shop_payments, shop_sales as sales
 from app.services.monobank_provider import MonobankError, MonobankGateway
 from app.services.order import OrderService
 from app.services.order_documents import digest, minor
@@ -17,11 +15,12 @@ from app.services.shop_payment_resolutions import creation_candidate
 
 
 async def cancel(session, actor, order_id, payload, *, bank_only=False):
-    actor_id = actor.id
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
+    actor_id = actor_snapshot.id
     try:
         while True:
             order = await sales.load_order(session, order_id, lock=True)
-            operator = await sales.current_actor(session, SimpleNamespace(id=actor_id), "complete", order)
+            operator = await sales.current_actor(session, actor_snapshot, "complete", order)
             if not operator.is_superuser and not operator.can_manage_fiscal_settings:
                 raise HTTPException(403, "Bank cancellation requires fiscal settings permission")
             if not settings.shop_order_operations_enabled:
@@ -105,6 +104,7 @@ async def cancel(session, actor, order_id, payload, *, bank_only=False):
             except MonobankError:
                 code = "invoice_removal_unconfirmed" if previously_dispatched else "invoice_removal_preflight_failed"
                 sales.fail(code, "Bank status could not be verified")
+            operator = await sales.current_actor(session, actor_snapshot, "complete", order)
             if (
                 inspection["invoice_id"] != invoice_id
                 or inspection["reference"] != identity["reference"]
@@ -134,6 +134,7 @@ async def cancel(session, actor, order_id, payload, *, bank_only=False):
 
             async def mark_dispatch():
                 nonlocal dispatched
+                await sales.current_actor(session, actor_snapshot, "complete", order)
                 session.add(ShopOperationAudit(
                     order_id=order_id, operator_id=actor_id, operation="online_unpaid_dispatched",
                     request_key=dispatch_key, facts=identity, created_at=datetime.now(UTC),
@@ -151,6 +152,7 @@ async def cancel(session, actor, order_id, payload, *, bank_only=False):
                     sales.fail("invoice_removal_preflight_failed", "Bank preflight failed. No removal was sent")
                 sales.fail("invoice_removal_unconfirmed", "Bank did not confirm deactivation. Reconcile before retrying")
 
+            operator = await sales.current_actor(session, actor_snapshot, "complete", order)
             if proof.get("removal_http_status") != 200 or not proof.get("removed_at"):
                 sales.fail("invoice_removal_unconfirmed", "Bank did not confirm deactivation. Reconcile before retrying")
             session.add(ShopOperationAudit(

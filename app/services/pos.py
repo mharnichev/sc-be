@@ -1,6 +1,5 @@
 """POS orchestration over the existing Mono and order ledgers."""
 from datetime import UTC,date,datetime,time,timedelta
-from types import SimpleNamespace
 from uuid import UUID,uuid4
 from zoneinfo import ZoneInfo
 from fastapi import HTTPException
@@ -41,13 +40,13 @@ def identifier(value):
     except (ValueError,TypeError,AttributeError):fail('invalid_identifier',422)
 
 async def seller(session,actor):
-    current=await session.scalar(select(AdminUser).where(AdminUser.id==actor.id).with_for_update(read=True).execution_options(populate_existing=True))
-    if not current or not current.is_active or not (current.is_superuser or current.can_record_sales and current.can_accept_qr_payments):fail('sale_permission_denied',403)
+    current=await sales_access.current_admin_actor(session,actor)
+    if not (current.is_superuser or current.can_record_sales and current.can_accept_qr_payments):fail('sale_permission_denied',403)
     return current
 
 async def manager(session,actor):
-    current=await session.scalar(select(AdminUser).where(AdminUser.id==actor.id).with_for_update(read=True).execution_options(populate_existing=True))
-    if not current or not current.is_active or not current.is_superuser:fail('sale_permission_denied',403)
+    current=await sales_access.current_admin_actor(session,actor)
+    if not current.is_superuser:fail('sale_permission_denied',403)
     return current
 
 async def capabilities(session,actor):
@@ -353,18 +352,19 @@ async def active(session,actor,*,page=1,page_size=20):
     roots=(await session.scalars(stmt.order_by(POSCheckoutIntent.created_at.desc(),POSCheckoutIntent.id).limit(page_size).offset((page-1)*page_size))).all()
     return dict(items=[await state(session,actor,r.id) for r in roots],total=total,page=page,page_size=page_size)
 
-async def ensure_started(session,actor_id,checkout_id,key):
-    root=await root_for(session,actor_id,checkout_id)
+async def ensure_started(session,actor,checkout_id,key):
+    root=await root_for(session,actor.id,checkout_id)
     order=await local_sales.load(session,root.order_id)
     if not order.__dict__.get('master_mono_create_request'):
-        await master_mono.start(session,SimpleNamespace(id=actor_id),order.id,MasterMonoCommand(expected_revision=order.revision),key)
-    return await state(session,SimpleNamespace(id=actor_id),checkout_id)
+        await master_mono.start(session,actor,order.id,MasterMonoCommand(expected_revision=order.revision),key)
+    return await state(session,actor,checkout_id)
 
 async def create(session,actor,payload,key):
     actor_id=actor.id
     created=False
     try:
         actor=await seller(session,actor)
+        actor_snapshot=sales_access.snapshot_admin_actor(actor)
         scope=operation_key(key,f'pos-quick-create:{actor_id}')
         body_hash=digest(payload.model_dump(mode='json'))
         alias=await claim_intent(session,scope,body_hash)
@@ -396,7 +396,7 @@ async def create(session,actor,payload,key):
     except HTTPException as error:
         await session.rollback()
         if not isinstance(payload, CartCheckout) and isinstance(error.detail,dict) and error.detail.get('code')=='price_changed':
-            actor = await seller(session, SimpleNamespace(id=actor_id))
+            actor = await seller(session, actor_snapshot)
             fail('price_changed', current_offer=await product_offer(session, payload.product_id, actor))
         if isinstance(error.detail,str) and error.detail.startswith('Insufficient stock'):fail('out_of_stock')
         raise
@@ -404,41 +404,42 @@ async def create(session,actor,payload,key):
         await session.rollback();fail('idempotency_conflict')
     except Exception:
         await session.rollback();raise
-    result=await ensure_started(session,actor_id,checkout_id,key)
+    result=await ensure_started(session,actor_snapshot,checkout_id,key)
     result["_created"]=created
     return result
 
 async def resume(session,actor,checkout_id,payload,key):
-    actor=await seller(session,actor);actor_id=actor.id;root=await root_for(session,actor_id,checkout_id)
+    actor=await seller(session,actor);actor=sales_access.snapshot_admin_actor(actor);actor_id=actor.id;root=await root_for(session,actor_id,checkout_id)
     order_id=root.order_id
-    await master_mono.start(session,SimpleNamespace(id=actor_id),order_id,MasterMonoCommand(expected_revision=payload.expected_revision),key)
-    return await state(session,SimpleNamespace(id=actor_id),checkout_id)
+    await master_mono.start(session,actor,order_id,MasterMonoCommand(expected_revision=payload.expected_revision),key)
+    return await state(session,actor,checkout_id)
 
 async def verify_invoice(session, actor, checkout_id, payload, key):
     actor = await seller(session, actor)
+    actor = sales_access.snapshot_admin_actor(actor)
     actor_id = actor.id
     root = await root_for(session, actor_id, checkout_id)
     await master_mono.verify_candidate(
-        session, SimpleNamespace(id=actor_id), root.order_id,
+        session, actor, root.order_id,
         MasterMonoCommand(expected_revision=payload.expected_revision), key,
     )
-    return await state(session, SimpleNamespace(id=actor_id), checkout_id)
+    return await state(session, actor, checkout_id)
 
 
 async def refresh(session,actor,checkout_id,payload,key):
-    actor=await seller(session,actor);actor_id=actor.id;root=await root_for(session,actor_id,checkout_id)
-    await master_mono.refresh(session,SimpleNamespace(id=actor_id),root.order_id,MasterMonoCommand(expected_revision=payload.expected_revision),key)
-    return await state(session,SimpleNamespace(id=actor_id),checkout_id)
+    actor=await seller(session,actor);actor=sales_access.snapshot_admin_actor(actor);actor_id=actor.id;root=await root_for(session,actor_id,checkout_id)
+    await master_mono.refresh(session,actor,root.order_id,MasterMonoCommand(expected_revision=payload.expected_revision),key)
+    return await state(session,actor,checkout_id)
 
 async def handover(session,actor,checkout_id,payload,key):
-    actor=await seller(session,actor);actor_id=actor.id;root=await root_for(session,actor_id,checkout_id)
-    await local_sales.command(session,SimpleNamespace(id=actor_id),root.order_id,
+    actor=await seller(session,actor);actor=sales_access.snapshot_admin_actor(actor);actor_id=actor.id;root=await root_for(session,actor_id,checkout_id)
+    await local_sales.command(session,actor,root.order_id,
         OrderHandoverCreate(expected_revision=payload.expected_revision,evidence='pos_customer_handover'),key,handover=True)
-    return await state(session,SimpleNamespace(id=actor_id),checkout_id)
+    return await state(session,actor,checkout_id)
 
 async def adopt(session,actor,payload,key):
     try:
-        actor=await seller(session,actor);actor_id=actor.id
+        actor=await seller(session,actor);actor=sales_access.snapshot_admin_actor(actor);actor_id=actor.id
         alias=await claim_intent(session,operation_key(key,f'pos-quick-adopt:{actor_id}'),digest(payload.model_dump(mode='json')))
         _,order=await master_mono.actor_order(session,actor,payload.order_id,lock=True)
         request=order.__dict__.get('master_mono_create_request')
@@ -453,7 +454,7 @@ async def adopt(session,actor,payload,key):
         if alias.order_id is not None and alias.order_id!=order.id:fail('idempotency_conflict')
         alias.order_id=order.id;alias.response_json={'pos_checkout_id':existing.id};checkout_id=existing.id
         await session.commit()
-        return await state(session,SimpleNamespace(id=actor_id),checkout_id)
+        return await state(session,actor,checkout_id)
     except IntegrityError:
         await session.rollback();fail('idempotency_conflict')
     except Exception:

@@ -6,12 +6,12 @@ from contextlib import suppress
 from pathlib import Path
 from datetime import UTC,datetime,timedelta
 from decimal import Decimal
-from types import SimpleNamespace
 from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI,HTTPException
 from sqlalchemy import select,text,func
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.routes import shop_operations_watch as routes
 from app.core.config import settings
 from app.core.database import get_db_session
@@ -25,8 +25,12 @@ from app.models.shop_payment_resolutions import ShopPaymentResolutionCase,ShopPa
 from app.models.sms_queue import SmsQueueJob
 from app.schemas.shop_operations_watch import ShopOperationsWatch
 from app.services.shop_operations_watch import snapshot
+from app.services import sales_access
 from tests.test_inventory_integration import anyio_backend,database,checkout_dependencies
 pytestmark=pytest.mark.anyio
+
+async def admin_snapshot(session):
+    return sales_access.snapshot_admin_actor(await session.get(AdminUser,1))
 
 async def seed(database,*,test_profile=False,manual_test=False,shipment_test=False):
     old=datetime.now(UTC)-timedelta(hours=2)
@@ -50,7 +54,7 @@ async def test_readonly_snapshot_privacy_and_durable_test_authority(database,tes
     oid=await seed(database,test_profile=test_profile,manual_test=manual_test)
     async with database() as s:
         await s.execute(text('SET TRANSACTION READ ONLY'))
-        result=ShopOperationsWatch.model_validate(await snapshot(s,SimpleNamespace(id=1),process_state={'role':'owner','state':'running','last_error_code':'PRIVATE TOKEN','profile':'PRIVATE PROFILE'})).model_dump(mode='json')
+        result=ShopOperationsWatch.model_validate(await snapshot(s,await admin_snapshot(s),process_state={'role':'owner','state':'running','last_error_code':'PRIVATE TOKEN','profile':'PRIVATE PROFILE'})).model_dump(mode='json')
         assert result['automatic_actions'] is False and result['counts']['pending_order']==1 and result['counts']['sms_uncertain']==1
         assert next(x for x in result['issues'] if x['order_id']==oid)['authority']==authority
         assert result['background_process']['last_error_code'] is None
@@ -64,8 +68,8 @@ async def test_watch_requires_current_oversight_permissions(database,rights):
         actor=AdminUser(id=2,email='watch@example.test',hashed_password='unused',is_active=True,is_superuser=False)
         for k,v in rights.items():setattr(actor,k,v)
         s.add(actor);await s.commit()
-        with pytest.raises(HTTPException) as e:await snapshot(s,SimpleNamespace(id=actor.id,is_superuser=True))
-        assert e.value.status_code==403
+        with pytest.raises(HTTPException) as e:await snapshot(s,sales_access.snapshot_admin_actor(actor))
+        assert e.value.status_code==(401 if not actor.is_active else 403)
 
 async def test_readonly_endpoint_is_bounded_and_post_is_absent(database):
     await seed(database)
@@ -74,19 +78,44 @@ async def test_readonly_endpoint_is_bounded_and_post_is_absent(database):
         async with database() as s:
             await s.execute(text('SET TRANSACTION READ ONLY'));yield s
     app.dependency_overrides[get_db_session]=db
-    app.dependency_overrides[get_current_admin_user]=lambda:SimpleNamespace(id=1)
+    async with database() as s:admin=await s.get(AdminUser,1)
+    app.dependency_overrides[get_current_admin_user]=lambda:admin
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://local') as client:
         result=await client.get('/shop-operations-watch',params={'limit':1})
         assert result.status_code==200 and result.json()['truncated'] is True and len(result.json()['issues'])==1
         assert (await client.get('/shop-operations-watch',params={'limit':101})).status_code==422
         assert (await client.post('/shop-operations-watch')).status_code==405
 
+async def test_readonly_snapshot_rechecks_revoked_actor_after_projection(database,monkeypatch):
+    await seed(database)
+    async with database() as session:
+        await session.execute(text('SET TRANSACTION READ ONLY'))
+        actor=await admin_snapshot(session)
+        original_execute=AsyncSession.execute
+        revoked=False
+
+        async def revoke_after_projection(self,statement,*args,**kwargs):
+            nonlocal revoked
+            result=await original_execute(self,statement,*args,**kwargs)
+            if not revoked and 'WITH issues AS' in str(statement):
+                revoked=True
+                async with database() as mutable:
+                    admin=await mutable.get(AdminUser,1)
+                    admin.is_active=False
+                    await mutable.commit()
+            return result
+
+        monkeypatch.setattr(AsyncSession,'execute',revoke_after_projection)
+        with pytest.raises(HTTPException) as error:
+            await snapshot(session,actor)
+        assert revoked and error.value.status_code==401
+
 
 async def test_master_with_oversight_flags_cannot_inspect_others(database):
     async with database() as s:
         actor=AdminUser(id=2,email='master-watch@example.test',hashed_password='unused',is_active=True,is_superuser=False,can_record_sales=True,can_manage_fiscal_settings=True)
         s.add(actor);await s.flush();s.add(Master(admin_user_id=actor.id,full_name='Synthetic master'));await s.commit()
-        with pytest.raises(HTTPException) as e:await snapshot(s,SimpleNamespace(id=actor.id))
+        with pytest.raises(HTTPException) as e:await snapshot(s,sales_access.snapshot_admin_actor(actor))
         assert e.value.status_code==403
 
 
@@ -100,7 +129,7 @@ def future_watch_clock(monkeypatch):
 async def reasons(database):
     async with database() as session:
         await session.execute(text('SET TRANSACTION READ ONLY'))
-        return (await snapshot(session,SimpleNamespace(id=1)))['counts']
+        return (await snapshot(session,await admin_snapshot(session)))['counts']
 
 async def test_rejected_sale_does_not_hide_unreceipted_payment(database,monkeypatch,checkout_dependencies):
     from tests import test_shop_checkbox_integration as cb
@@ -142,7 +171,7 @@ async def test_mock_shipment_keeps_non_simulated_order_in_test_context(database)
     oid=await seed(database,shipment_test=True)
     async with database() as s:
         await s.execute(text('SET TRANSACTION READ ONLY'))
-        result=await snapshot(s,SimpleNamespace(id=1))
+        result=await snapshot(s,await admin_snapshot(s))
         assert all(row['authority']=='test' for row in result['issues'] if row['order_id']==oid)
 
 
@@ -159,7 +188,7 @@ def test_scheduler_projection_allowlist_covers_registered_lifespan_labels():
 async def test_watch_exposes_checkout_reminder_scheduler_without_private_state(database):
     async with database() as session:
         await session.execute(text('SET TRANSACTION READ ONLY'))
-        result=ShopOperationsWatch.model_validate(await snapshot(session,SimpleNamespace(id=1),
+        result=ShopOperationsWatch.model_validate(await snapshot(session,await admin_snapshot(session),
             process_state={'role':'owner','state':'running','scheduler_names':[
                 'checkout-reminder-scheduler','PRIVATE TOKEN',{'secret':'PRIVATE'},
                 'checkout-reminder-scheduler']})).model_dump(mode='json')
@@ -190,7 +219,8 @@ async def test_watch_serializes_real_worker_names_even_after_failure_without_pri
             async with database() as s:
                 await s.execute(text('SET TRANSACTION READ ONLY'));yield s
         app.dependency_overrides[get_db_session]=db
-        app.dependency_overrides[get_current_admin_user]=lambda:SimpleNamespace(id=1)
+        async with database() as session:admin=await session.get(AdminUser,1)
+        app.dependency_overrides[get_current_admin_user]=lambda:admin
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://local') as client:
             response=await client.get('/shop-operations-watch')
         assert response.status_code==200,response.text
@@ -210,7 +240,7 @@ async def test_watch_serializes_real_worker_names_even_after_failure_without_pri
 async def test_watch_scheduler_names_fail_closed_for_malformed_state(database,names):
     async with database() as session:
         await session.execute(text('SET TRANSACTION READ ONLY'))
-        result=ShopOperationsWatch.model_validate(await snapshot(session,SimpleNamespace(id=1),
+        result=ShopOperationsWatch.model_validate(await snapshot(session,await admin_snapshot(session),
             process_state={'role':'owner','state':'failed','scheduler_names':names})).model_dump(mode='json')
         assert result['background_process']['scheduler_names']==[]
         assert 'PRIVATE' not in json.dumps(result)

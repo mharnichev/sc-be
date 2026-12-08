@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -71,8 +71,9 @@ async def http(prepared):
     app.include_router(products.backoffice_router,prefix='/api/v1/backoffice/products')
     async def get_session():
         async with sessions() as session:yield session
-    async def actor(session=Depends(get_db_session)):
-        return await session.get(AdminUser,state['actor'])
+    async def actor(request: Request, session=Depends(get_db_session)):
+        actor_id = request.headers.get('X-Test-Admin-Id', state['actor'])
+        return await session.get(AdminUser, int(actor_id))
     app.dependency_overrides[get_db_session]=get_session
     app.dependency_overrides[get_current_admin_user]=actor
     async with AsyncClient(transport=ASGITransport(app),base_url='http://synthetic.test') as client:
@@ -332,6 +333,83 @@ async def test_concurrent_different_receipts_and_old_correction_keep_latest_cost
     async with sessions() as session:
         p=await session.get(Product,pid)
         assert (p.purchase_unit_cost,p.purchase_cost_receipt_id,p.stock_quantity)==(Decimal('50'),later['id'],7)
+
+
+async def test_inventory_permission_updates_lock_actor_and_target_in_id_order(http):
+    client,_,_,_,sessions=http
+    async with sessions() as session:
+        session.add_all([
+            AdminUser(id=4,email='receipt-admin-a@example.test',hashed_password='unused',is_active=True,
+                      is_superuser=True,can_post_inventory=False,session_version=0),
+            AdminUser(id=5,email='receipt-admin-b@example.test',hashed_password='unused',is_active=True,
+                      is_superuser=True,can_post_inventory=False,session_version=0),
+        ])
+        await session.commit()
+
+    async def update(actor_id,target_id,can_post_inventory):
+        return await client.patch(
+            f'{PREFIX}/users/{target_id}/permissions',
+            headers={'X-Test-Admin-Id':str(actor_id)},
+            json={'can_post_inventory':can_post_inventory},
+        )
+
+    self_updates=await asyncio.wait_for(asyncio.gather(
+        update(4,4,True),update(4,4,False),
+    ),timeout=5)
+    assert all(response.status_code in {200,401} for response in self_updates)
+    assert any(response.status_code==200 for response in self_updates)
+
+    async with sessions() as session:
+        version_before={
+            user.id:user.session_version
+            for user in (await session.scalars(select(AdminUser).where(AdminUser.id.in_([4,5])))).all()
+        }
+    crossed_updates=await asyncio.wait_for(asyncio.gather(
+        update(4,5,True),update(5,4,True),
+    ),timeout=5)
+    assert all(response.status_code in {200,401} for response in crossed_updates)
+    assert any(response.status_code==200 for response in crossed_updates)
+    async with sessions() as session:
+        version_after={
+            user.id:user.session_version
+            for user in (await session.scalars(select(AdminUser).where(AdminUser.id.in_([4,5])))).all()
+        }
+    for response in crossed_updates:
+        if response.status_code==200:
+            target_id=response.json()['user_id']
+            assert version_after[target_id]==version_before[target_id]+1
+
+
+async def test_live_admin_shared_guard_allows_parallel_readers_and_blocks_version_revoke(http):
+    from fastapi import HTTPException
+    from app.dependencies.auth import load_live_admin_record
+
+    _,_,_,_,sessions=http
+    async with sessions() as first, sessions() as second:
+        first_actor=await first.get(AdminUser,1)
+        stale_version=first_actor.session_version or 0
+        await load_live_admin_record(first,first_actor)
+        second_actor=await second.get(AdminUser,1)
+        await asyncio.wait_for(load_live_admin_record(second,second_actor),timeout=2)
+
+        async def revoke():
+            async with sessions() as session:
+                await session.execute(
+                    text('UPDATE admin_users SET session_version=session_version+1 WHERE id=1')
+                )
+                await session.commit()
+
+        writer=asyncio.create_task(revoke())
+        await asyncio.sleep(.1)
+        assert not writer.done()
+        await first.commit()
+        await second.commit()
+        await asyncio.wait_for(writer,timeout=2)
+    async with sessions() as session:
+        stale_principal=AdminUser(id=1,session_version=stale_version,is_active=True,is_superuser=True)
+        with pytest.raises(HTTPException) as error:
+            await load_live_admin_record(session,stale_principal)
+    assert error.value.status_code==401
 
 
 async def test_db_guards_protect_original_header_lines_allocations_and_history(http):

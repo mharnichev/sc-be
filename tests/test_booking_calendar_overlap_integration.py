@@ -1,6 +1,5 @@
 """Calendar overlap and redirect contracts over HTTP and PostgreSQL."""
-from datetime import datetime, timedelta
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -14,6 +13,8 @@ from app.dependencies.auth import get_current_admin_user
 from app.models.admin_user import AdminUser
 from app.models.booking import (Master, BarberService, Booking, BookingStatus,
                                 MasterTimeBlock, MasterAvailabilityWindow)
+from app.services.account_sessions import ADMIN_COOKIE
+from app.services.browser_access_tokens import issue_admin_access_token
 from tests.test_inventory_integration import anyio_backend, database
 
 pytestmark = pytest.mark.anyio
@@ -49,7 +50,10 @@ async def test_all_calendar_endpoints_return_overlapping_intervals_and_resolve_a
         await session.commit()
         alias_id=alias.id
     app=FastAPI();app.include_router(routes.backoffice_router)
-    app.dependency_overrides[get_current_admin_user]=lambda:SimpleNamespace(is_superuser=True)
+    app.dependency_overrides[get_current_admin_user]=lambda:AdminUser(
+        id=1,email='inventory-test-admin@example.test',hashed_password='unused',is_active=True,
+        is_superuser=True,session_version=0,
+    )
     async def get_session():
         async with database() as session:yield session
     app.dependency_overrides[get_db_session]=get_session
@@ -65,6 +69,71 @@ async def test_all_calendar_endpoints_return_overlapping_intervals_and_resolve_a
         response=await client.get('/calendar/bookings',params=dict(params,status='confirmed'))
         assert response.status_code==200,response.text
         assert len(response.json())==1 and response.json()[0]['status']=='confirmed'
+
+
+@pytest.mark.parametrize(('account_change','expected_status'), [('demote',403),('disable',401)])
+async def test_stale_superuser_access_cannot_read_or_change_bookings(database,account_change,expected_status):
+    now=datetime.now(UTC).replace(microsecond=0)
+    async with database() as session:
+        admin=await session.get(AdminUser,1)
+        token=issue_admin_access_token(
+            admin,master_id=None,session_generation='a'*32,
+            expires_at=now+timedelta(minutes=5),
+            idle_expires_at=now+timedelta(days=30),
+            absolute_expires_at=now+timedelta(days=30),
+        )
+        master=Master(full_name='Sensitive booking master')
+        session.add(master)
+        await session.flush()
+        service=BarberService(master_id=master.id,name='Sensitive booking service',duration_minutes=30,price=100)
+        session.add(service)
+        await session.flush()
+        booking=Booking(
+            master_id=master.id,service_id=service.id,customer_name='Private booking customer',
+            customer_phone='+380500000001',customer_email='private@example.test',
+            start_at=now+timedelta(days=3),end_at=now+timedelta(days=3,minutes=30),
+            status=BookingStatus.confirmed,total_amount=100,
+        )
+        session.add(booking)
+        await session.flush()
+        booking_id=booking.id
+        if account_change=='demote':
+            admin.is_superuser=False
+        else:
+            admin.is_active=False
+        await session.commit()
+
+    app=FastAPI();app.include_router(routes.backoffice_router)
+    async def get_session():
+        async with database() as session:yield session
+    app.dependency_overrides[get_db_session]=get_session
+    origin='http://localhost:3000'
+    headers={
+        'Cookie':f'{ADMIN_COOKIE}={token}',
+        'X-Expected-Principal':'admin:1',
+        'Origin':origin,
+    }
+    async with AsyncClient(transport=ASGITransport(app),base_url=origin) as client:
+        checks=[
+            ('GET','/bookings',None),
+            ('GET',f'/bookings/{booking_id}',None),
+            ('GET','/calendar/bookings',{'date_from':now.isoformat(),'date_to':(now+timedelta(days=7)).isoformat()}),
+            ('PATCH',f'/bookings/{booking_id}/status',{'status':'cancelled'}),
+            ('PATCH',f'/bookings/{booking_id}',{}),
+            ('DELETE',f'/bookings/{booking_id}',None),
+        ]
+        for method,path,body in checks:
+            request_options={'headers':headers}
+            if body is not None:
+                request_options['json']=body
+            response=await client.request(method,path,**request_options)
+            assert response.status_code==expected_status,(method,path,response.status_code,response.text)
+            assert 'Private booking customer' not in response.text
+            assert 'private@example.test' not in response.text
+    async with database() as session:
+        unchanged=await session.get(Booking,booking_id)
+        assert unchanged.status==BookingStatus.confirmed
+        assert unchanged.archived_at is None
 
 
 @pytest.mark.parametrize("source_active", [True, False])

@@ -10,9 +10,10 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db_session
 from app.dependencies.auth import (
-    customer_bearer_scheme, get_current_admin_user, get_current_customer, get_current_customer_browser_user,
+    customer_bearer_scheme, get_current_admin_user, get_current_customer,
     get_current_customer_for_bootstrap,
     get_customer_browser_session, get_customer_browser_session_for_logout, get_superuser,
+    load_customer_record,
 )
 from app.dependencies.common import PaginationDep, parse_optional_bool_query
 from app.models.customer import Customer
@@ -36,6 +37,7 @@ from app.schemas.auth import (
     PublicCustomerProfileUpdate,
     CustomerResponse,
     CustomerSessionResponse,
+    CustomerBrowserSessionResponse,
     CustomerSummaryResponse,
     CustomerUpdate,
 )
@@ -49,6 +51,7 @@ from app.services.account_sessions import (
     end_browser_session,
     no_store,
     renew_browser_session,
+    reissue_customer_access_after_auth_change,
     require_browser_origin,
     start_browser_session,
 )
@@ -56,6 +59,7 @@ from app.services.shop_ingress_limits import admit_shop_ingress, admit_shop_subj
 from app.services.catalog_assembly import build_shop_product_response, review_stats as _review_stats
 from app.services.catalog_visibility import CatalogVisibility
 from app.services.shop_promotion import ShopPriceResult, shop_promotion_service
+from app.services.browser_access_tokens import CustomerPrincipal
 
 public_router = APIRouter()
 backoffice_router = APIRouter()
@@ -104,18 +108,23 @@ async def verify_customer_otp(
     )
 
 
-@public_router.post("/auth/verify-session", response_model=CustomerSessionResponse,
+@public_router.post("/auth/verify-session", response_model=CustomerBrowserSessionResponse,
                     dependencies=[Depends(require_browser_origin), Depends(admit_otp_verify)])
 async def verify_customer_session(
     payload: CustomerOtpVerifyRequest, request: Request, response: Response,
     session: AsyncSession = Depends(get_db_session),
-) -> CustomerSessionResponse:
+) -> CustomerBrowserSessionResponse:
     result = await service.verify_otp(session, payload.phone, payload.otp_code, commit=False)
-    await start_browser_session(session, request, response, cookie=CUSTOMER_COOKIE, user=result.customer)
-    return CustomerSessionResponse(
+    renewal = await start_browser_session(session, request, response, cookie=CUSTOMER_COOKIE, user=result.customer)
+    return CustomerBrowserSessionResponse(
         customer=CustomerResponse.model_validate(result.customer),
         is_new_customer=result.is_new_customer,
         attempts_left_today=result.attempts_left_today,
+        server_time=renewal.server_time,
+        session_generation=renewal.session_generation,
+        access_expires_at=renewal.access_expires_at,
+        idle_expires_at=renewal.idle_expires_at,
+        absolute_expires_at=renewal.absolute_expires_at,
     )
 
 
@@ -136,39 +145,44 @@ async def renew_customer_browser_session(
     payload: BrowserSessionRenewRequest,
     request: Request,
     response: Response,
-    current_customer: Customer = Depends(get_current_customer_browser_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BrowserSessionRenewResponse:
-    no_store(response)
     renewal = await renew_browser_session(
         session,
         request,
+        response,
         CUSTOMER_COOKIE,
-        current_customer,
         recent_user_activity=payload.recent_user_activity,
     )
     return BrowserSessionRenewResponse(
-        expires_at=renewal.expires_at,
+        server_time=renewal.server_time,
+        session_generation=renewal.session_generation,
+        access_expires_at=renewal.access_expires_at,
+        idle_expires_at=renewal.idle_expires_at,
         absolute_expires_at=renewal.absolute_expires_at,
-        renew_after=renewal.renew_after,
     )
 
 
 @public_router.get("/me", response_model=CustomerResponse)
 async def customer_me(
+    request: Request,
     response: Response,
     current_customer: Customer = Depends(get_current_customer_for_bootstrap),
 ) -> CustomerResponse:
     no_store(response)
+    session_generation = getattr(request.state, "customer_session_generation", None)
+    if session_generation is not None:
+        response.headers["X-Session-Generation"] = session_generation
     return CustomerResponse.model_validate(current_customer)
 
 
 @public_router.patch("/me", response_model=CustomerResponse)
 async def update_customer_me(
     payload: PublicCustomerProfileUpdate,
-    current_customer: Customer = Depends(get_current_customer),
+    current_customer: Customer | CustomerPrincipal = Depends(get_current_customer),
     session: AsyncSession = Depends(get_db_session),
 ) -> CustomerResponse:
+    current_customer = await load_customer_record(session, current_customer)
     await admit_shop_subject('profile', f'customer:{current_customer.id}')
     data = payload.model_dump(exclude_unset=True)
     if "phone" in data and (data["phone"] is None or service.normalize_phone(data["phone"]) != current_customer.phone):
@@ -180,7 +194,12 @@ async def update_customer_me(
 
 @public_router.post("/me/phone-change/request-otp", response_model=CustomerOtpRequestResponse, status_code=202,
                     dependencies=[Depends(admit_otp_send)])
-async def request_phone_change(payload: CustomerOtpRequest, current_customer: Customer = Depends(get_current_customer), session: AsyncSession = Depends(get_db_session)) -> CustomerOtpRequestResponse:
+async def request_phone_change(
+    payload: CustomerOtpRequest,
+    current_customer: Customer | CustomerPrincipal = Depends(get_current_customer),
+    session: AsyncSession = Depends(get_db_session),
+) -> CustomerOtpRequestResponse:
+    current_customer = await load_customer_record(session, current_customer)
     result = await service.request_phone_change(session, current_customer, payload.phone)
     return CustomerOtpRequestResponse(message="OTP code sent", expires_in_seconds=result.expires_in_seconds, retry_after_seconds=result.retry_after_seconds, sends_left_today=result.sends_left_today, debug_otp_code=result.debug_otp_code)
 
@@ -188,15 +207,19 @@ async def request_phone_change(payload: CustomerOtpRequest, current_customer: Cu
 @public_router.post("/me/phone-change/confirm", response_model=CustomerResponse, dependencies=[Depends(admit_otp_verify)])
 async def confirm_phone_change(
     payload: CustomerPhoneChangeConfirm,
-    current_customer: Customer = Depends(get_current_customer),
+    request: Request,
+    response: Response,
+    current_customer: Customer | CustomerPrincipal = Depends(get_current_customer),
     credentials: HTTPAuthorizationCredentials | None = Depends(customer_bearer_scheme),
     browser: AccountSession | None = Depends(get_customer_browser_session),
     session: AsyncSession = Depends(get_db_session),
 ) -> CustomerResponse:
+    current_customer = await load_customer_record(session, current_customer)
     customer = await service.confirm_phone_change(
         session, current_customer, payload.phone, payload.otp_code,
         credentials.credentials if credentials else None, browser_session=browser,
     )
+    reissue_customer_access_after_auth_change(request, response, customer, browser)
     return CustomerResponse.model_validate(customer)
 
 

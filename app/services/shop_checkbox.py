@@ -47,13 +47,19 @@ def permission(kind):
 
 
 async def actor_for(session, actor, field=None):
-    actor = await session.scalar(select(AdminUser).where(AdminUser.id == actor.id)
-        .with_for_update(read=True).execution_options(populate_existing=True))
-    if actor:
-        await sales_access.deny_master(session, actor)
+    actor = await sales_access.current_admin_actor(session, actor)
+    await sales_access.deny_master(session, actor)
     if not shop_fiscal.permitted(actor, field):
         raise HTTPException(403, "Current Checkbox permission required")
     return actor
+
+
+async def creator_for_operation(session, creator_id, kind):
+    creator = await session.scalar(select(AdminUser).where(AdminUser.id == creator_id)
+        .with_for_update(read=True).execution_options(populate_existing=True))
+    if creator is None:
+        raise HTTPException(403, "Original operator no longer has Checkbox permission")
+    return await actor_for(session, creator, permission(kind))
 
 
 async def safe(session, provider):
@@ -729,14 +735,17 @@ async def provider_effect(provider, op, *, dispatch, candidate=None):
 
 
 async def operation_command(session, actor, identifier, payload, key, operation, *, document_id=None):
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
     try:
         op = await load_operation(session, identifier)
         if document_id is not None:
             doc = await load_document(session, document_id)
             if doc.operation_id != op.id:
                 raise HTTPException(404, "Checkbox document operation not found")
-        actor = await actor_for(session, actor, permission(op.kind))
-        actor_id = actor.id
+        if operation == "process" and op.status == "queued" and op.dispatched_at is None:
+            await shop_sales.lock_admin_actors_in_order(session, actor_snapshot.id, op.operator_id)
+        actor = await actor_for(session, actor_snapshot, permission(op.kind))
+        actor_id = actor_snapshot.id
         row = await register(session, register_id=op.register_id)
         scope = f"operation:{op.id}:{operation}"
         previous = await cached(session, actor, row, scope, key, payload, dto.OperationView)
@@ -745,7 +754,7 @@ async def operation_command(session, actor, identifier, payload, key, operation,
         provider = gateway(row.profile)
         await guard(session, provider, recovery=op.status in {"unknown", "pending", "accepted"})
         if operation == "process" and op.status == "queued" and op.dispatched_at is None:
-            await actor_for(session, SimpleNamespace(id=op.operator_id), permission(op.kind))
+            await creator_for_operation(session, op.operator_id, op.kind)
         if op.order_id:
             await shop_sales.load_order(session, op.order_id, lock=True)
         row = await register(session, provider, lock=True)
@@ -819,7 +828,7 @@ async def operation_command(session, actor, identifier, payload, key, operation,
                 fail(error.code, "Provider lookup could not verify the original operation")
             raise
         try:
-            actor = await actor_for(session, SimpleNamespace(id=actor_id), permission(op_kind))
+            actor = await actor_for(session, actor_snapshot, permission(op_kind))
             if order_id:
                 await shop_sales.load_order(session, order_id, lock=True)
             row = await register(session, provider, lock=True)

@@ -1,6 +1,5 @@
 """Backoffice owner closure preserves evidence and releases only owned stock on PostgreSQL."""
 import asyncio
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -36,11 +35,13 @@ from tests.test_shop_payment_resume_integration import create_order
 from tests.test_shop_sales_integration import attach, execute, seed
 
 pytestmark = pytest.mark.anyio
-ADMIN = SimpleNamespace(id=1, is_active=True, is_superuser=True)
+ADMIN_ID = 1
 
 
-async def command(database, identifier, revision=None, *, key=None, actor=ADMIN, comment=None):
+async def command(database, identifier, revision=None, *, key=None, actor=None, comment=None):
     async with database() as session:
+        if actor is None:
+            actor = await session.get(AdminUser, ADMIN_ID)
         if revision is None:
             return await order_archive.read(session, actor, identifier)
         return await order_archive.cancel(session, actor, identifier,
@@ -72,6 +73,7 @@ async def test_owner_api_archive_search_direct_links_revision_and_replay(databas
         session.add(master)
         await session.flush()
         session.add(Master(full_name="Synthetic archive master", admin_user_id=master.id))
+        admin = await session.get(AdminUser, ADMIN_ID)
         await session.commit()
 
     app = FastAPI()
@@ -89,7 +91,7 @@ async def test_owner_api_archive_search_direct_links_revision_and_replay(databas
         assert (await client.post(url, headers=headers, json={"expected_revision": 1})).status_code == 403
         app.dependency_overrides[get_current_admin_user] = lambda: master
         assert (await client.post(url, headers=headers, json={"expected_revision": 1})).status_code == 403
-        app.dependency_overrides[get_current_admin_user] = lambda: ADMIN
+        app.dependency_overrides[get_current_admin_user] = lambda: admin
         initial = (await client.get(url)).json()
         assert initial["can_cancel"] and initial["active_reservation_quantity"] == 1
         conflict = await client.post(url, headers=headers, json={"expected_revision": initial["revision"] + 1})
@@ -228,7 +230,7 @@ async def test_archive_does_not_modify_the_active_shipment(database, checkout_de
         shipment = await session.get(Shipment, shipment_id)
         assert shipment.active and shipment.status == "requires_review" and shipment.tracking_number == number
         with pytest.raises(HTTPException) as closed:
-            await customer_tracking.attach_existing(session, ADMIN, identifier,
+            await customer_tracking.attach_existing(session, await session.get(AdminUser, ADMIN_ID), identifier,
                 RealShipmentAttach(expected_revision=result.revision, tracking_number="00000000000001"))
         assert closed.value.status_code == 409
     assert online["calls"] == []
@@ -269,7 +271,7 @@ async def test_archive_rejects_stale_procurement_command(database, checkout_depe
     async with database() as session:
         item = await session.scalar(select(OrderItem).where(OrderItem.order_id == identifier))
         with pytest.raises(HTTPException, match="409"):
-            await InventoryService().mark_ordered(session, [item.id], ADMIN.id)
+            await InventoryService().mark_ordered(session, [item.id], ADMIN_ID)
     assert online["calls"] == []
 
 

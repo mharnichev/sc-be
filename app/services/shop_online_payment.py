@@ -17,14 +17,16 @@ from sqlalchemy import func, select
 from app.core.config import settings
 from app.core.security import JWTError, decode_token
 from app.models.admin_user import AdminUser
+from app.models.customer import Customer
 from app.models.order import Order, OrderIntent, OrderStatus
 from app.models.shop_payments import ShopPaymentIntent
 from app.models.shop_online_payment import ShopOnlinePaymentRequest as Request
 from app.models.shop_sales import ShopOperationAudit
 from app.schemas.shop_online_payment import OnlinePaymentActions, OnlinePaymentOrder, OnlinePaymentState
-from app.services import shop_payments as payments, shop_sales as sales, shop_mono_checkbox as direct
+from app.services import sales_access, shop_payments as payments, shop_sales as sales, shop_mono_checkbox as direct
 from app.services import order_archive_payments
 from app.services.order_documents import claim_intent, digest, minor, operation_key
+from app.utils.customer_sessions import session_version
 from app.services.monobank_provider import MonobankGateway, MonobankError, invoice_payload, payment_page_url, shop_iframe_page_url, shop_invoice_icon
 
 
@@ -71,7 +73,10 @@ async def operator(session, order):
     identifier = settings.shop_online_payment_operator_id
     if not identifier:
         sales.fail("shop_online_operator_unavailable", "Configure an active Shop payment operator", 503)
-    return await sales.current_actor(session, SimpleNamespace(id=identifier), "read", order)
+    actor = await session.scalar(select(AdminUser).where(AdminUser.id == identifier))
+    if actor is None or not actor.is_active:
+        sales.fail("shop_online_operator_unavailable", "Configure an active Shop payment operator", 503)
+    return await sales.current_actor(session, actor, "read", order)
 
 
 async def capabilities(session):
@@ -89,6 +94,23 @@ async def capabilities(session):
 async def authorize(session, order_id, customer, token, *, lock=False):
     order = await sales.load_order(session, order_id, lock=lock)
     return await authorized_order(session, order, customer, token)
+
+
+async def live_customer(session, customer, *, lock=True):
+    if customer is None:
+        return None
+    expected_version = session_version(customer)
+    statement = select(Customer).where(
+        Customer.id == customer.id,
+        Customer.is_active.is_(True),
+        Customer.session_version == expected_version,
+    ).execution_options(populate_existing=True)
+    if lock:
+        statement = statement.with_for_update()
+    customer = await session.scalar(statement)
+    if customer is None:
+        raise HTTPException(401, "Invalid or expired customer authentication")
+    return customer
 
 
 async def authorized_order(session, order, customer, token):
@@ -382,6 +404,7 @@ async def customer_cancel(session, order_id, customer, token, payload, raw_key):
     from app.services import shop_online_cancellation
 
     try:
+        customer = await live_customer(session, customer)
         order = await authorize(session, order_id, customer, token, lock=True)
         attempt = order.shop_online_payment_request
         if payload.expected_attempt_id != (attempt.id if attempt else None):
@@ -397,12 +420,14 @@ async def customer_cancel(session, order_id, customer, token, payload, raw_key):
 
 
 async def read(session, order_id, customer=None, token=None):
+    customer = await live_customer(session, customer)
     return await view(session, await authorize(session, order_id, customer, token))
 
 
 async def change_method(session, order_id, customer, token, payload, raw_key):
     """Change the existing, never-dispatched order in one idempotent transaction."""
     try:
+        customer = await live_customer(session, customer)
         order = await authorize(session, order_id, customer, token, lock=True)
         key = operation_key(raw_key, f"shop-online-method:{order.id}")
         request_hash = digest(payload.model_dump(mode="json"))
@@ -461,7 +486,8 @@ async def start(session, order_id, customer, token, raw_key, *, presentation="re
         raise HTTPException(422, "Invalid payment presentation")
     # The auth dependency shares this session. Rollback expires ORM instances,
     # while dispatch and fallback authorization need only the authenticated ID.
-    customer = SimpleNamespace(id=customer.id) if customer is not None else None
+    customer = await live_customer(session, customer)
+    customer = SimpleNamespace(id=customer.id, session_version=session_version(customer)) if customer is not None else None
     try:
         order = await authorize(session, order_id, customer, token, lock=True)
         actor, provider = await guard(session, order)
@@ -546,6 +572,7 @@ async def start(session, order_id, customer, token, raw_key, *, presentation="re
 
             async def before_dispatch():
                 nonlocal dispatch_possible
+                await live_customer(session, customer)
                 current = await authorize(session, order_id, customer, token, lock=True)
                 current_actor, _ = await guard(session, current, create=True)
                 payments.validate_order(current, dispatch_revision)
@@ -632,12 +659,13 @@ async def recovery_allowed(session, order):
 
 
 async def recover(session, actor, order_id, payload, raw_key):
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
     try:
         order = await sales.load_order(session, order_id)
-        actor = await sales.current_actor(session, actor, "read", order)
+        actor = await sales.current_actor(session, actor_snapshot, "read", order)
         if not actor.is_superuser and not actor.can_manage_fiscal_settings:
             raise HTTPException(403, "Manager recovery permission required")
-        actor_id = actor.id
+        actor_id = actor_snapshot.id
         _, provider = await guard(session, order)
         request = order.__dict__.get("shop_online_payment_request")
         if not request or not await recovery_allowed(session, order):
@@ -661,7 +689,7 @@ async def recover(session, actor, order_id, payload, raw_key):
                 or created > datetime.now(UTC)+timedelta(seconds=30)):
             sales.fail("shop_online_recovery_mismatch", "Invoice must match the exact durable checkout")
         order = await sales.load_order(session, order_id, lock=True)
-        actor = await sales.current_actor(session, SimpleNamespace(id=actor_id), "read", order)
+        actor = await sales.current_actor(session, actor_snapshot, "read", order)
         if not actor.is_superuser and not actor.can_manage_fiscal_settings:
             raise HTTPException(403, "Manager recovery permission required")
         await guard(session, order)

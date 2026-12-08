@@ -152,16 +152,17 @@ def watch_parameters(limit, stale_minutes):
     }
 
 
-async def require_oversight(session, actor):
-    current=await session.scalar(select(AdminUser).where(AdminUser.id==actor.id).execution_options(populate_existing=True))
-    if not current or not current.is_active or not (current.is_superuser or current.can_record_sales and current.can_manage_fiscal_settings):
+async def require_oversight(session, actor, *, lock=True):
+    current=await sales_access.current_admin_actor(session,actor,lock=lock)
+    if not (current.is_superuser or current.can_record_sales and current.can_manage_fiscal_settings):
         raise HTTPException(403,'Shop operational and fiscal oversight permissions required')
-    await sales_access.deny_master(session,current)
+    await sales_access.deny_master(session,actor,lock=lock)
 
 
 async def snapshot(session,actor,*,limit=50,stale_minutes=60,process_state=None):
     params = watch_parameters(limit, stale_minutes)
-    await require_oversight(session, actor)
+    actor_snapshot=sales_access.snapshot_admin_actor(actor)
+    await require_oversight(session,actor_snapshot,lock=False)
     counts=dict((await session.execute(text(ISSUES+'SELECT reason,count(*) FROM issues GROUP BY reason'),params)).all())
     rows=(await session.execute(text(ISSUES+'SELECT * FROM issues ORDER BY since,reason,entity_id LIMIT :limit'),params)).mappings().all()
     # Never forward arbitrary state/exception objects or provider data.
@@ -175,9 +176,11 @@ async def snapshot(session,actor,*,limit=50,stale_minutes=60,process_state=None)
                 'state':state.get('state') if state.get('state') in states else 'unknown',
                 'last_error_code':state.get('last_error_code') if state.get('last_error_code') in errors else None,
                 'scheduler_names':safe_names}
-    return {'observed_at':params['now'],'stale_minutes':stale_minutes,'counts':counts,'total':sum(counts.values()),
+    result={'observed_at':params['now'],'stale_minutes':stale_minutes,'counts':counts,'total':sum(counts.values()),
             'truncated':sum(counts.values())>limit,'issues':[dict(row) for row in rows],
             'background_process':safe_state,'automatic_actions':False}
+    await require_oversight(session,actor_snapshot,lock=False)
+    return result
 
 
 async def record_alert_intents(session, actor, *, limit=50, stale_minutes=60):

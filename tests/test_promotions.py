@@ -9,6 +9,7 @@ from fastapi import BackgroundTasks, HTTPException, Response
 
 from app.api.v1.routes import bookings as booking_routes
 from app.api.v1.routes import promotions as promotion_routes
+from app.models.admin_user import AdminUser
 from app.models.booking import BarberService, Booking, BookingStatus
 from app.models.promotion import Promotion, PromotionDiscountType, PromotionEligibilityType
 from app.schemas.booking import AdminBookingCreate, PublicBookingCreate
@@ -35,9 +36,10 @@ class FakeExecuteResult:
 
 
 class FakeSession:
-    def __init__(self, execute_values=None, get_value=None):
+    def __init__(self, execute_values=None, get_value=None, admin_user=None):
         self.execute_values = list(execute_values or [])
         self.get_value = get_value
+        self.admin_user = admin_user
         self.added = None
         self.committed = False
         self.refreshed = None
@@ -46,6 +48,20 @@ class FakeSession:
         if self.execute_values:
             return FakeExecuteResult(self.execute_values.pop(0))
         return FakeExecuteResult(None)
+
+    async def scalar(self, statement):
+        descriptions = getattr(statement, "column_descriptions", [])
+        entity = descriptions[0].get("entity") if descriptions else None
+        if entity is not AdminUser or self.admin_user is None:
+            return None
+        params = statement.compile().params
+        if (
+            not self.admin_user.is_active
+            or self.admin_user.id != params.get("id_1")
+            or self.admin_user.session_version != params.get("session_version_1")
+        ):
+            return None
+        return self.admin_user
 
     async def get(self, _model, _entity_id):
         return self.get_value
@@ -385,7 +401,7 @@ async def test_admin_create_promotion_initializes_scope_before_session_add(
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine, tables=[
-        Master.__table__, BaseService.__table__, Promotion.__table__,
+        AdminUser.__table__, Master.__table__, BaseService.__table__, Promotion.__table__,
         promotion_masters, promotion_base_services,
     ])
     scope_selects: list[str] = []
@@ -405,6 +421,9 @@ async def test_admin_create_promotion_initializes_scope_before_session_add(
         async def execute(self, statement):
             return self.sync_session.execute(statement)
 
+        async def scalar(self, statement):
+            return self.sync_session.scalar(statement)
+
         def add(self, entity):
             self.sync_session.add(entity)
 
@@ -416,6 +435,8 @@ async def test_admin_create_promotion_initializes_scope_before_session_add(
     try:
         with Session(engine, expire_on_commit=False) as sync_session:
             sync_session.add_all([
+                AdminUser(id=99, email="admin@example.test", hashed_password="unused",
+                          is_active=True, session_version=0, is_superuser=True),
                 Master(id=1, full_name="Master"),
                 BaseService(id=1, name="Cut", duration_minutes=30, price=100),
             ])
@@ -431,7 +452,7 @@ async def test_admin_create_promotion_initializes_scope_before_session_add(
                     applies_to_all_services=not base_service_ids,
                     base_service_ids=base_service_ids,
                 ),
-                current_user=SimpleNamespace(is_superuser=True),
+                current_user=sync_session.get(AdminUser, 99),
                 session=AsyncSessionAdapter(sync_session),
             )
             assert result.master_ids == master_ids
@@ -443,6 +464,7 @@ async def test_admin_create_promotion_initializes_scope_before_session_add(
 
 @pytest.mark.anyio
 async def test_master_user_cannot_manage_promotions() -> None:
+    current_user = SimpleNamespace(id=10, session_version=0, is_active=True, is_superuser=False)
     with pytest.raises(HTTPException) as exc_info:
         await promotion_routes.create_promotion(
             payload=PromotionCreate(
@@ -451,8 +473,8 @@ async def test_master_user_cannot_manage_promotions() -> None:
                 name_en="VIP",
                 discount_percent=15,
             ),
-            current_user=SimpleNamespace(is_superuser=False),
-            session=FakeSession(),
+            current_user=current_user,
+            session=FakeSession(admin_user=current_user),
         )
 
     assert exc_info.value.status_code == 403
@@ -478,10 +500,11 @@ async def test_admin_booking_route_passes_promotion_code(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(booking_routes, "service", FakeBookingService())
 
+    current_user = SimpleNamespace(id=99, session_version=0, is_active=True, is_superuser=True)
     response = await booking_routes.admin_create_booking(
         payload=payload,
-        current_user=SimpleNamespace(id=99, is_superuser=True),
-        session=FakeSession(execute_values=[booking]),
+        current_user=current_user,
+        session=FakeSession(execute_values=[booking], admin_user=current_user),
     )
 
     assert captured["promotion_code"] == "COMEBACK15"

@@ -1,8 +1,10 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
+import jwt
+from uuid import uuid4
 
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 
@@ -22,10 +24,21 @@ from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.customer import Customer
 from app.models.customer_otp_code import CustomerOtpCode
-from app.services.account_sessions import ADMIN_COOKIE, CUSTOMER_COOKIE
+from app.services.account_sessions import (
+    ADMIN_COOKIE, ADMIN_REFRESH_COOKIE, CUSTOMER_COOKIE, CUSTOMER_REFRESH_COOKIE,
+)
+from app.services.auth import AuthService
+from app.services.browser_access_tokens import CustomerPrincipal
 from app.services.customer_auth import CustomerAuthService
+from app.services.shop_online_payment import live_customer
+from app.api.v1.routes.shop_online_payment import public_router as shop_payment_router
+from app.models.order import Order
+from app.services.browser_access_tokens import issue_customer_access_token
 from app.utils.customer_sessions import token_hash
 from tests.test_segments_integration import anyio_backend, database  # noqa: F401
+from tests.test_shop_fiscal_integration import checkout_dependencies  # noqa: F401
+from tests.test_shop_online_payment_integration import online  # noqa: F401
+from tests.test_shop_sales_integration import seed as seed_shop_order
 
 
 ORIGIN = "https://soulcuts.test"
@@ -53,6 +66,31 @@ BROWSER_RENEW_CASES = [
         "customer",
     ),
 ]
+
+
+def refresh_cookie_name(cookie: str) -> str:
+    return ADMIN_REFRESH_COOKIE if cookie == ADMIN_COOKIE else CUSTOMER_REFRESH_COOKIE
+
+
+def access_token_with_expiry(token: str, *, seconds_from_now: int) -> str:
+    claims = jwt.decode(
+        token,
+        settings.secret_key,
+        algorithms=["HS256"],
+        issuer="soulcuts-api",
+        audience="soulcuts-browser",
+        options={"verify_exp": False},
+    )
+    now = int(datetime.now(UTC).timestamp())
+    claims["iat"] = now - 60
+    claims["exp"] = now + seconds_from_now
+    return jwt.encode(claims, settings.secret_key, algorithm="HS256")
+
+
+def expire_access_cookie(client: AsyncClient, cookie: str) -> None:
+    token = client.cookies.get(cookie)
+    assert token
+    client.cookies.set(cookie, access_token_with_expiry(token, seconds_from_now=-1), domain="soulcuts.test", path="/")
 
 
 @pytest.fixture
@@ -116,21 +154,28 @@ async def account_app(database, monkeypatch):
     ("/public/customers/auth/verify-session", {"phone": PHONE, "otp_code": CODE},
      "/public/customers/me", "POST", "/public/customers/auth/logout", CUSTOMER_COOKIE),
 ])
-async def test_browser_session_lifecycle(account_app, login_path, body, me_path, logout_method, logout_path, cookie):
+async def test_browser_session_lifecycle(account_app, database, login_path, body, me_path, logout_method, logout_path, cookie):
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
         assert (await client.post(login_path, json=body)).status_code == 403
         response = await client.post(login_path, json=body, headers={"Origin": ORIGIN})
-        assert response.status_code == (204 if cookie == ADMIN_COOKIE else 200)
+        assert response.status_code == 200
         assert "no-store" in response.headers["cache-control"]
         if response.content:
             assert "access_token" not in response.json()
+        access_ttl = datetime.fromisoformat(response.json()["access_expires_at"]) - datetime.fromisoformat(response.json()["server_time"])
+        assert timedelta(0) < access_ttl <= timedelta(minutes=5 if cookie == ADMIN_COOKIE else 15)
+        generation = response.json()["session_generation"]
+        assert len(generation) == 32 and all(char in "0123456789abcdef" for char in generation)
         header = response.headers["set-cookie"].lower()
         assert all(attribute in header for attribute in ("httponly", "secure", "samesite=lax", "path=/"))
         assert "domain=" not in header
         snapshot = client.cookies.get(cookie)
         assert snapshot
+        assert client.cookies.get(refresh_cookie_name(cookie))
+        assert "access_expires_at" in response.json()
         profile = await client.get(me_path)
         assert profile.status_code == 200
+        assert profile.headers["x-session-generation"] == generation
         principal_kind = "admin" if cookie == ADMIN_COOKIE else "customer"
         expected = {"X-Expected-Principal": f"{principal_kind}:{profile.json()['id']}"}
         protected_path = "/test/protected-admin" if cookie == ADMIN_COOKIE else "/test/protected-customer"
@@ -142,6 +187,17 @@ async def test_browser_session_lifecycle(account_app, login_path, body, me_path,
             and "set-cookie" not in unbound.headers
         )
         assert (await client.get(me_path, headers=expected)).status_code == 200
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as bearer_client:
+            async with database() as session:
+                if cookie == ADMIN_COOKIE:
+                    subject = await session.scalar(select(AdminUser).where(AdminUser.email == USERNAME))
+                    bearer = AuthService().issue_access_token(subject)
+                else:
+                    subject = await session.scalar(select(Customer).where(Customer.id == profile.json()["id"]))
+                    bearer = CustomerAuthService().issue_access_token(subject)
+            bearer_profile = await bearer_client.get(me_path, headers={"Authorization": f"Bearer {bearer}"})
+            assert bearer_profile.status_code == 200
+            assert "x-session-generation" not in bearer_profile.headers
         if cookie == CUSTOMER_COOKIE:
             phone_payload = {"phone": NEW_PHONE, "otp_code": CODE}
             denied = await client.post("/public/customers/me/phone-change/confirm", json=phone_payload,
@@ -150,6 +206,7 @@ async def test_browser_session_lifecycle(account_app, login_path, body, me_path,
             phone_change = await client.post("/public/customers/me/phone-change/confirm",
                                              json=phone_payload, headers={"Origin": ORIGIN, **expected})
             assert phone_change.status_code == 200
+            snapshot = client.cookies.get(cookie)
             assert (await client.get(me_path, headers=expected)).json()["phone"] == NEW_PHONE
         forbidden = await client.request(
             logout_method, logout_path,
@@ -168,18 +225,303 @@ async def test_browser_session_lifecycle(account_app, login_path, body, me_path,
         no_cookie_logout = await client.request(logout_method, logout_path, headers={
             "Origin": ORIGIN, **expected,
         })
-        assert no_cookie_logout.status_code == 409
-        assert no_cookie_logout.json()["detail"] == "principal_context_changed"
+        assert no_cookie_logout.status_code == 204
         assert "set-cookie" not in no_cookie_logout.headers
         no_op_logout = await client.request(logout_method, logout_path, headers={"Origin": ORIGIN})
         assert no_op_logout.status_code == 204 and "set-cookie" not in no_op_logout.headers
         client.cookies.set(cookie, snapshot, domain="soulcuts.test", path="/")
+        access_remains_valid_until_expiry = await client.get(me_path)
+        assert access_remains_valid_until_expiry.status_code == 200
+        expire_access_cookie(client, cookie)
+        expired_snapshot = client.cookies.get(cookie)
         denied = await client.get(me_path)
         assert denied.status_code == 401
         assert denied.headers["cache-control"] == "no-store"
         assert "set-cookie" not in denied.headers
-        assert client.cookies.get(cookie) == snapshot
+        assert client.cookies.get(cookie) == expired_snapshot
         assert int(denied.headers["content-length"]) == len(denied.content)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("cookie", "login_path", "login_body", "me_path"),
+    [
+        (ADMIN_COOKIE, "/backoffice/auth/session", {"username": USERNAME, "password": PASSWORD}, "/backoffice/auth/me"),
+        (CUSTOMER_COOKIE, "/public/customers/auth/verify-session", {"phone": PHONE, "otp_code": CODE}, "/public/customers/me"),
+    ],
+)
+async def test_profile_bootstrap_requires_valid_browser_access_for_generation(
+    account_app, cookie, login_path, login_body, me_path,
+):
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as login_client:
+        login = await login_client.post(login_path, json=login_body, headers={"Origin": ORIGIN})
+        assert login.status_code == 200
+        refresh_token = login_client.cookies.get(refresh_cookie_name(cookie))
+        assert refresh_token
+
+        for access_token in (None, "invalid-access-cookie"):
+            async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
+                client.cookies.set(refresh_cookie_name(cookie), refresh_token, domain="soulcuts.test", path="/")
+                if access_token is not None:
+                    client.cookies.set(cookie, access_token, domain="soulcuts.test", path="/")
+                response = await client.get(me_path)
+                assert response.status_code == 401
+                assert response.json()["detail"]["code"] == "access_token_expired"
+                assert "x-session-generation" not in response.headers
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("cookie", "login_path", "login_body", "principal_kind", "protected_path"),
+    [
+        (ADMIN_COOKIE, "/backoffice/auth/session", {"username": USERNAME, "password": PASSWORD}, "admin", "/test/protected-admin"),
+        (CUSTOMER_COOKIE, "/public/customers/auth/verify-session", {"phone": PHONE, "otp_code": CODE}, "customer", "/test/protected-customer"),
+    ],
+)
+async def test_browser_access_authentication_does_not_query_database(
+    account_app, cookie, login_path, login_body, principal_kind, protected_path,
+):
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
+        login = await client.post(login_path, json=login_body, headers={"Origin": ORIGIN})
+        assert login.status_code == 200
+        principal_id = login.json().get("customer", {}).get("id") if principal_kind == "customer" else None
+        if principal_id is None:
+            profile = await client.get("/backoffice/auth/me")
+            principal_id = profile.json()["id"]
+        queries = []
+
+        class NoQuerySession:
+            async def scalar(self, statement):  # noqa: ANN001
+                queries.append(statement)
+                raise AssertionError("browser access authentication must not issue SQL")
+
+            async def get(self, model, key):  # noqa: ANN001
+                queries.append((model, key))
+                raise AssertionError("browser access authentication must not issue SQL")
+
+            async def execute(self, statement):  # noqa: ANN001
+                queries.append(statement)
+                raise AssertionError("browser access authentication must not issue SQL")
+
+        async def no_query_dependency():
+            yield NoQuerySession()
+
+        previous = account_app.dependency_overrides[get_db_session]
+        account_app.dependency_overrides[get_db_session] = no_query_dependency
+        try:
+            response = await client.get(
+                protected_path,
+                headers={"X-Expected-Principal": f"{principal_kind}:{principal_id}"},
+            )
+        finally:
+            account_app.dependency_overrides[get_db_session] = previous
+        assert response.status_code == 200
+        assert not queries
+
+
+@pytest.mark.anyio
+async def test_phone_change_needs_refresh_family_and_reissues_access_after_expiry(
+    account_app, database, monkeypatch,
+):
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
+        login = await client.post(
+            "/public/customers/auth/verify-session",
+            json={"phone": PHONE, "otp_code": CODE},
+            headers={"Origin": ORIGIN},
+        )
+        assert login.status_code == 200
+        customer_id = login.json()["customer"]["id"]
+        expected = {"Origin": ORIGIN, "X-Expected-Principal": f"customer:{customer_id}"}
+        refresh_token = client.cookies.get(CUSTOMER_REFRESH_COOKIE)
+        assert refresh_token
+
+        original_confirm = customers.service.confirm_phone_change
+
+        async def commit_then_wait(*args, **kwargs):
+            result = await original_confirm(*args, **kwargs)
+            await asyncio.sleep(2)
+            return result
+
+        monkeypatch.setattr(customers.service, "confirm_phone_change", commit_then_wait)
+        client.cookies.set(
+            CUSTOMER_COOKIE,
+            access_token_with_expiry(client.cookies.get(CUSTOMER_COOKIE), seconds_from_now=1),
+            domain="soulcuts.test",
+            path="/",
+        )
+        response = await client.post(
+            "/public/customers/me/phone-change/confirm",
+            json={"phone": NEW_PHONE, "otp_code": CODE},
+            headers=expected,
+        )
+        assert response.status_code == 200
+        assert response.json()["phone"] == NEW_PHONE
+        assert "set-cookie" in response.headers
+        profile = await client.get("/public/customers/me", headers=expected)
+        assert profile.status_code == 200 and profile.json()["phone"] == NEW_PHONE
+        assert client.cookies.get(CUSTOMER_REFRESH_COOKIE) == refresh_token
+
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
+        login = await client.post(
+            "/public/customers/auth/verify-session",
+            json={"phone": OTHER_PHONE, "otp_code": CODE},
+            headers={"Origin": ORIGIN},
+        )
+        assert login.status_code == 200
+        customer_id = login.json()["customer"]["id"]
+        client.cookies.delete(CUSTOMER_REFRESH_COOKIE, domain="soulcuts.test", path="/")
+        response = await client.post(
+            "/public/customers/me/phone-change/confirm",
+            json={"phone": PHONE, "otp_code": CODE},
+            headers={"Origin": ORIGIN, "X-Expected-Principal": f"customer:{customer_id}"},
+        )
+        assert response.status_code == 401
+        async with database() as session:
+            customer = await session.get(Customer, customer_id)
+            assert customer.phone == OTHER_PHONE
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("cookie", "login_path", "login_body", "me_path", "renew_path", "principal_kind"),
+    BROWSER_RENEW_CASES,
+)
+async def test_browser_refresh_replays_are_idempotent_only_for_same_request(
+    account_app, database, cookie, login_path, login_body, me_path, renew_path, principal_kind,
+):
+    async with (
+        AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as tab_a,
+        AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as tab_b,
+        AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as tab_c,
+    ):
+        login = await tab_a.post(login_path, json=login_body, headers={"Origin": ORIGIN})
+        assert login.status_code == 200
+        generation = login.json()["session_generation"]
+        access_a = tab_a.cookies.get(cookie)
+        old_refresh = tab_a.cookies.get(refresh_cookie_name(cookie))
+        assert access_a and old_refresh
+        profile = await tab_a.get(me_path)
+        principal_id = profile.json()["id"]
+        for tab in (tab_b, tab_c):
+            tab.cookies.set(cookie, access_a, domain="soulcuts.test", path="/")
+            tab.cookies.set(refresh_cookie_name(cookie), old_refresh, domain="soulcuts.test", path="/")
+            expire_access_cookie(tab, cookie)
+        expire_access_cookie(tab_a, cookie)
+        headers = {"Origin": ORIGIN, "X-Expected-Principal": f"{principal_kind}:{principal_id}"}
+        request_id = "refresh-test-idempotency-0001"
+
+        first = await tab_a.post(
+            renew_path,
+            json={"recent_user_activity": False},
+            headers={**headers, "X-Refresh-Id": request_id},
+        )
+        assert first.status_code == 200 and "set-cookie" in first.headers
+        assert first.json()["session_generation"] == generation
+        current_refresh = tab_a.cookies.get(refresh_cookie_name(cookie))
+        assert current_refresh and current_refresh != old_refresh
+
+        async with database() as session:
+            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(current_refresh)))
+            assert row is not None
+            rotated_at = row.rotated_at
+            assert row.previous_token_hash == token_hash(old_refresh)
+
+        retry = await tab_b.post(
+            renew_path,
+            json={"recent_user_activity": False},
+            headers={**headers, "X-Refresh-Id": request_id},
+        )
+        assert retry.status_code == 200 and "set-cookie" in retry.headers
+        assert retry.json()["session_generation"] == generation
+        assert tab_b.cookies.get(refresh_cookie_name(cookie)) == current_refresh
+        async with database() as session:
+            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(current_refresh)))
+            assert row is not None and row.rotated_at == rotated_at
+
+        replay = await tab_c.post(
+            renew_path,
+            json={"recent_user_activity": False},
+            headers={**headers, "X-Refresh-Id": "refresh-test-replay-other-0001"},
+        )
+        assert replay.status_code == 401
+        assert replay.json()["detail"]["code"] == "refresh_reuse_detected"
+        assert "set-cookie" not in replay.headers
+        async with database() as session:
+            assert await session.scalar(select(AccountSession.token_hash).where(
+                AccountSession.token_hash == token_hash(current_refresh)
+            )) is None
+
+
+@pytest.mark.anyio
+async def test_logout_clears_expired_access_when_its_refresh_family_was_deleted(account_app, database):
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
+        login = await client.post(
+            "/public/customers/auth/verify-session",
+            json={"phone": PHONE, "otp_code": CODE},
+            headers={"Origin": ORIGIN},
+        )
+        assert login.status_code == 200
+        customer_id = login.json()["customer"]["id"]
+        refresh_token = client.cookies.get(CUSTOMER_REFRESH_COOKIE)
+        assert refresh_token
+        expire_access_cookie(client, CUSTOMER_COOKIE)
+        async with database() as session:
+            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(refresh_token)))
+            assert row is not None
+            await session.delete(row)
+            await session.commit()
+
+        logout = await client.post(
+            "/public/customers/auth/logout",
+            headers={"Origin": ORIGIN, "X-Expected-Principal": f"customer:{customer_id}"},
+        )
+        assert logout.status_code == 204
+        assert "set-cookie" in logout.headers
+        assert client.cookies.get(CUSTOMER_COOKIE) is None
+        assert client.cookies.get(CUSTOMER_REFRESH_COOKIE) is None
+
+
+@pytest.mark.anyio
+async def test_logout_rejects_mixed_access_and_refresh_principals(account_app, database):
+    async with (
+        AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client_a,
+        AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client_b,
+    ):
+        login_a = await client_a.post(
+            "/public/customers/auth/verify-session",
+            json={"phone": PHONE, "otp_code": CODE},
+            headers={"Origin": ORIGIN},
+        )
+        login_b = await client_b.post(
+            "/public/customers/auth/verify-session",
+            json={"phone": OTHER_PHONE, "otp_code": CODE},
+            headers={"Origin": ORIGIN},
+        )
+        assert login_a.status_code == login_b.status_code == 200
+        customer_a = login_a.json()["customer"]["id"]
+        refresh_a = client_a.cookies.get(CUSTOMER_REFRESH_COOKIE)
+        refresh_b = client_b.cookies.get(CUSTOMER_REFRESH_COOKIE)
+        async with database() as session:
+            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(refresh_a)))
+            assert row is not None
+            await session.delete(row)
+            await session.commit()
+        client_a.cookies.set(
+            CUSTOMER_REFRESH_COOKIE,
+            refresh_b,
+            domain="soulcuts.test",
+            path="/",
+        )
+        access_a = client_a.cookies.get(CUSTOMER_COOKIE)
+        mismatch = await client_a.post(
+            "/public/customers/auth/logout",
+            headers={"Origin": ORIGIN, "X-Expected-Principal": f"customer:{customer_a}"},
+        )
+        assert mismatch.status_code == 409
+        assert mismatch.json()["detail"] == "principal_context_changed"
+        assert "set-cookie" not in mismatch.headers
+        assert client_a.cookies.get(CUSTOMER_COOKIE) == access_a
+        assert client_a.cookies.get(CUSTOMER_REFRESH_COOKIE) == refresh_b
 
 
 @pytest.mark.anyio
@@ -201,9 +543,10 @@ async def test_browser_session_renewal_uses_activity_signal_and_keeps_cookie(
 
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
         login = await client.post(login_path, json=login_body, headers={"Origin": ORIGIN})
-        assert login.status_code == (204 if cookie == ADMIN_COOKIE else 200)
-        assert f"max-age={absolute_ttl_days * 86400}" in login.headers["set-cookie"].lower()
+        assert login.status_code == 200
         token = client.cookies.get(cookie)
+        refresh_token = client.cookies.get(refresh_cookie_name(cookie))
+        assert token and refresh_token
         profile = await client.get(me_path)
         assert profile.status_code == 200
         headers = {
@@ -212,37 +555,50 @@ async def test_browser_session_renewal_uses_activity_signal_and_keeps_cookie(
         }
 
         async with database() as session:
-            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(token)))
+            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(refresh_token)))
             assert row is not None
             row.expires_at = datetime.now(UTC) + timedelta(days=idle_ttl_days, minutes=-90)
             original_expiry = row.expires_at
             original_absolute_expiry = row.absolute_expires_at
             await session.commit()
 
-        before_metadata = datetime.now(UTC)
         metadata_check = await client.post(renew_path, json={"recent_user_activity": False}, headers=headers)
         assert metadata_check.status_code == 200
         assert "set-cookie" not in metadata_check.headers
         assert metadata_check.headers["cache-control"] == "no-store, private"
         metadata = metadata_check.json()
-        assert datetime.fromisoformat(metadata["expires_at"]) == original_expiry
+        assert datetime.fromisoformat(metadata["idle_expires_at"]) == datetime.fromisoformat(login.json()["idle_expires_at"])
         assert datetime.fromisoformat(metadata["absolute_expires_at"]) == original_absolute_expiry
-        assert datetime.fromisoformat(metadata["renew_after"]) >= before_metadata - timedelta(seconds=1)
+        assert datetime.fromisoformat(metadata["access_expires_at"]) > datetime.now(UTC)
 
-        renewed = await client.post(renew_path, json={"recent_user_activity": True}, headers=headers)
+        expire_access_cookie(client, cookie)
+        renewed = await client.post(
+            renew_path,
+            json={"recent_user_activity": False},
+            headers={**headers, "X-Refresh-Id": "refresh-test-request-0001"},
+        )
         assert renewed.status_code == 200
-        assert "set-cookie" not in renewed.headers
+        assert "set-cookie" in renewed.headers
         body = renewed.json()
-        renewed_expiry = datetime.fromisoformat(body["expires_at"])
-        assert renewed_expiry > original_expiry
+        assert datetime.fromisoformat(body["idle_expires_at"]) == original_expiry
         assert datetime.fromisoformat(body["absolute_expires_at"]) == original_absolute_expiry
-        renewed_at = datetime.now(UTC)
-        assert renewed_at < datetime.fromisoformat(body["renew_after"]) <= renewed_at + timedelta(hours=1, seconds=5)
+        assert datetime.fromisoformat(body["access_expires_at"]) > datetime.now(UTC)
+
+        expire_access_cookie(client, cookie)
+        renewed_activity = await client.post(
+            renew_path,
+            json={"recent_user_activity": True},
+            headers={**headers, "X-Refresh-Id": "refresh-test-request-0002"},
+        )
+        assert renewed_activity.status_code == 200 and "set-cookie" in renewed_activity.headers
+        renewed_expiry = datetime.fromisoformat(renewed_activity.json()["idle_expires_at"])
+        assert renewed_expiry > original_expiry
 
         throttled = await client.post(renew_path, json={"recent_user_activity": True}, headers=headers)
         assert throttled.status_code == 200
-        assert datetime.fromisoformat(throttled.json()["expires_at"]) == renewed_expiry
-        assert client.cookies.get(cookie) == token
+        assert "set-cookie" not in throttled.headers
+        assert datetime.fromisoformat(throttled.json()["idle_expires_at"]) == renewed_expiry
+        assert client.cookies.get(cookie) != token
 
         invalid_signal = await client.post(renew_path, json={"recent_user_activity": "true"}, headers=headers)
         assert invalid_signal.status_code == 422
@@ -267,16 +623,19 @@ async def test_browser_session_renewal_is_safe_across_tabs(
         AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as tab_b,
     ):
         login = await tab_a.post(login_path, json=login_body, headers={"Origin": ORIGIN})
-        assert login.status_code == (204 if cookie == ADMIN_COOKIE else 200)
+        assert login.status_code == 200
         token = tab_a.cookies.get(cookie)
         tab_b.cookies.set(cookie, token, domain="soulcuts.test", path="/")
+        refresh_token = tab_a.cookies.get(refresh_cookie_name(cookie))
+        tab_b.cookies.set(refresh_cookie_name(cookie), refresh_token, domain="soulcuts.test", path="/")
         profile = await tab_a.get(me_path)
         expected = f"{principal_kind}:{profile.json()['id']}"
         headers = {"Origin": ORIGIN, "X-Expected-Principal": expected}
         async with database() as session:
-            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(token)))
+            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(refresh_token)))
             assert row is not None
             row.expires_at = datetime.now(UTC) + timedelta(days=idle_ttl_days, minutes=-90)
+            original_expiry = row.expires_at
             await session.commit()
 
         renewals = await asyncio.wait_for(asyncio.gather(
@@ -285,12 +644,12 @@ async def test_browser_session_renewal_is_safe_across_tabs(
         ), timeout=10)
         assert [response.status_code for response in renewals] == [200, 200]
         assert all("set-cookie" not in response.headers for response in renewals)
-        assert renewals[0].json()["expires_at"] == renewals[1].json()["expires_at"]
-        assert renewals[0].json()["renew_after"] == renewals[1].json()["renew_after"]
+        assert renewals[0].json()["access_expires_at"] == renewals[1].json()["access_expires_at"]
+        assert renewals[0].json()["idle_expires_at"] == renewals[1].json()["idle_expires_at"]
         async with database() as session:
-            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(token)))
+            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(refresh_token)))
             assert row is not None
-            assert row.expires_at == datetime.fromisoformat(renewals[0].json()["expires_at"])
+            assert row.expires_at == original_expiry
 
 
 @pytest.mark.anyio
@@ -309,27 +668,32 @@ async def test_browser_session_renewal_stops_at_absolute_cap(
 
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
         login = await client.post(login_path, json=login_body, headers={"Origin": ORIGIN})
-        assert login.status_code == (204 if cookie == ADMIN_COOKIE else 200)
+        assert login.status_code == 200
         token = client.cookies.get(cookie)
+        refresh_token = client.cookies.get(refresh_cookie_name(cookie))
         profile = await client.get(me_path)
         headers = {
             "Origin": ORIGIN,
             "X-Expected-Principal": f"{principal_kind}:{profile.json()['id']}",
         }
         async with database() as session:
-            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(token)))
+            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(refresh_token)))
             assert row is not None
             row.absolute_expires_at = datetime.now(UTC) + timedelta(hours=2)
             row.expires_at = row.absolute_expires_at - timedelta(minutes=30)
             absolute_expiry = row.absolute_expires_at
             await session.commit()
 
-        renewal = await client.post(renew_path, json={"recent_user_activity": True}, headers=headers)
+        expire_access_cookie(client, cookie)
+        renewal = await client.post(
+            renew_path,
+            json={"recent_user_activity": True},
+            headers={**headers, "X-Refresh-Id": "refresh-test-cap-00001"},
+        )
         assert renewal.status_code == 200
-        assert "set-cookie" not in renewal.headers
-        assert datetime.fromisoformat(renewal.json()["expires_at"]) == absolute_expiry
+        assert "set-cookie" in renewal.headers
+        assert datetime.fromisoformat(renewal.json()["idle_expires_at"]) == absolute_expiry
         assert datetime.fromisoformat(renewal.json()["absolute_expires_at"]) == absolute_expiry
-        assert renewal.json()["renew_after"] is None
 
 
 @pytest.mark.anyio
@@ -342,7 +706,7 @@ async def test_browser_session_renewal_requires_origin_and_bound_principal(
 ):
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
         login = await client.post(login_path, json=login_body, headers={"Origin": ORIGIN})
-        assert login.status_code == (204 if cookie == ADMIN_COOKIE else 200)
+        assert login.status_code == 200
         profile = await client.get(me_path)
         principal_id = profile.json()["id"]
 
@@ -359,8 +723,9 @@ async def test_browser_session_renewal_requires_origin_and_bound_principal(
             json={"recent_user_activity": True},
             headers={"Origin": ORIGIN},
         )
-        assert missing_principal.status_code == 409
-        assert "no-store" in missing_principal.headers["cache-control"]
+        assert missing_principal.status_code == 200
+        assert "set-cookie" not in missing_principal.headers
+        assert missing_principal.json()["session_generation"] == login.json()["session_generation"]
 
         changed_principal = await client.post(
             renew_path,
@@ -369,6 +734,73 @@ async def test_browser_session_renewal_requires_origin_and_bound_principal(
         )
         assert changed_principal.status_code == 409
         assert "no-store" in changed_principal.headers["cache-control"]
+
+        expire_access_cookie(client, cookie)
+        cold_bootstrap = await client.post(
+            renew_path,
+            json={"recent_user_activity": False},
+            headers={"Origin": ORIGIN, "X-Refresh-Id": "refresh-cold-bootstrap-0001"},
+        )
+        assert cold_bootstrap.status_code == 200 and "set-cookie" in cold_bootstrap.headers
+        assert cold_bootstrap.json()["session_generation"] == login.json()["session_generation"]
+
+
+@pytest.mark.anyio
+async def test_invalid_or_wrong_scope_customer_cookie_does_not_downgrade_to_guest_or_bearer(
+    account_app, database,
+):
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as customer_client:
+        login = await customer_client.post(
+            "/public/customers/auth/verify-session",
+            json={"phone": PHONE, "otp_code": CODE},
+            headers={"Origin": ORIGIN},
+        )
+        assert login.status_code == 200
+        customer_id = login.json()["customer"]["id"]
+        expected = {"X-Expected-Principal": f"customer:{customer_id}"}
+        async with database() as session:
+            customer = await session.get(Customer, customer_id)
+            bearer = CustomerAuthService().issue_access_token(customer)
+
+        customer_client.cookies.set(CUSTOMER_COOKIE, "invalid-access-cookie", domain="soulcuts.test", path="/")
+        invalid_access = await customer_client.get(
+            "/test/optional-customer", headers={"Authorization": f"Bearer {bearer}", **expected},
+        )
+        assert invalid_access.status_code == 401
+        assert invalid_access.json()["detail"]["code"] == "access_token_expired"
+        assert "set-cookie" not in invalid_access.headers
+
+        renewed = await customer_client.post(
+            "/public/customers/auth/session/renew",
+            json={"recent_user_activity": False},
+            headers={"Origin": ORIGIN, **expected, "X-Refresh-Id": "refresh-invalid-access-0001"},
+        )
+        assert renewed.status_code == 200 and "set-cookie" in renewed.headers
+
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as admin_client:
+            admin_login = await admin_client.post(
+                "/backoffice/auth/session",
+                json={"username": USERNAME, "password": PASSWORD},
+                headers={"Origin": ORIGIN},
+            )
+            assert admin_login.status_code == 200
+            customer_client.cookies.set(
+                CUSTOMER_COOKIE, admin_client.cookies.get(ADMIN_COOKIE), domain="soulcuts.test", path="/",
+            )
+
+        wrong_scope = await customer_client.get(
+            "/test/optional-customer", headers={"Authorization": f"Bearer {bearer}", **expected},
+        )
+        assert wrong_scope.status_code == 401
+        assert wrong_scope.json()["detail"]["code"] == "access_token_expired"
+        assert "set-cookie" not in wrong_scope.headers
+        rejected_renewal = await customer_client.post(
+            "/public/customers/auth/session/renew",
+            json={"recent_user_activity": False},
+            headers={"Origin": ORIGIN, **expected, "X-Refresh-Id": "refresh-wrong-scope-0001"},
+        )
+        assert rejected_renewal.status_code == 409
+        assert "set-cookie" not in rejected_renewal.headers
 
 
 @pytest.mark.anyio
@@ -382,12 +814,13 @@ async def test_browser_session_renewal_rejects_expired_or_revoked_state(
 ):
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
         login = await client.post(login_path, json=login_body, headers={"Origin": ORIGIN})
-        assert login.status_code == (204 if cookie == ADMIN_COOKIE else 200)
+        assert login.status_code == 200
         token = client.cookies.get(cookie)
+        refresh_token = client.cookies.get(refresh_cookie_name(cookie))
         profile = await client.get(me_path)
         principal_id = profile.json()["id"]
         async with database() as session:
-            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(token)))
+            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(refresh_token)))
             assert row is not None
             if invalid_state == "idle_expired":
                 row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -403,12 +836,14 @@ async def test_browser_session_renewal_rejects_expired_or_revoked_state(
                 user.session_version += 1
             await session.commit()
 
+        expire_access_cookie(client, cookie)
         renewal = await client.post(
             renew_path,
             json={"recent_user_activity": True},
             headers={
                 "Origin": ORIGIN,
                 "X-Expected-Principal": f"{principal_kind}:{principal_id}",
+                "X-Refresh-Id": "refresh-test-invalid-00001",
             },
         )
         assert renewal.status_code == 401
@@ -430,10 +865,12 @@ async def test_customer_session_logout_racing_renew_does_not_restore_session(acc
         )
         assert login.status_code == 200
         token = tab_a.cookies.get(CUSTOMER_COOKIE)
+        refresh_token = tab_a.cookies.get(CUSTOMER_REFRESH_COOKIE)
         customer_id = login.json()["customer"]["id"]
         tab_b.cookies.set(CUSTOMER_COOKIE, token, domain="soulcuts.test", path="/")
+        tab_b.cookies.set(CUSTOMER_REFRESH_COOKIE, refresh_token, domain="soulcuts.test", path="/")
         async with database() as session:
-            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(token)))
+            row = await session.scalar(select(AccountSession).where(AccountSession.token_hash == token_hash(refresh_token)))
             assert row is not None
             row.expires_at = datetime.now(UTC) + timedelta(days=2, minutes=-90)
             await session.commit()
@@ -448,18 +885,20 @@ async def test_customer_session_logout_racing_renew_does_not_restore_session(acc
             ),
         ), timeout=10)
         assert logout.status_code == 204
-        assert renewal.status_code in {200, 401}
+        assert renewal.status_code == 200
         assert "set-cookie" in logout.headers
         assert "set-cookie" not in renewal.headers
         async with database() as session:
             assert await session.scalar(
-                select(AccountSession.token_hash).where(AccountSession.token_hash == token_hash(token))
+                select(AccountSession.token_hash).where(AccountSession.token_hash == token_hash(refresh_token))
             ) is None
+        expire_access_cookie(tab_b, CUSTOMER_COOKIE)
         denied = await tab_b.get(
             "/public/customers/me",
             headers={"X-Expected-Principal": f"customer:{customer_id}"},
         )
         assert denied.status_code == 401
+        assert denied.json()["detail"]["code"] == "access_token_expired"
 
 
 @pytest.mark.anyio
@@ -477,14 +916,16 @@ async def test_browser_session_renewal_rechecks_expiry_and_principal_after_lock(
         monkeypatch.setattr(settings, "customer_browser_session_idle_ttl_days", 2)
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
         login = await client.post(login_path, json=login_body, headers={"Origin": ORIGIN})
-        assert login.status_code == (204 if cookie == ADMIN_COOKIE else 200)
+        assert login.status_code == 200
         token = client.cookies.get(cookie)
+        refresh_token = client.cookies.get(refresh_cookie_name(cookie))
         profile = await client.get(me_path)
         principal_id = profile.json()["id"]
         expected = {"Origin": ORIGIN, "X-Expected-Principal": f"{principal_kind}:{principal_id}"}
         principal_model = AdminUser if cookie == ADMIN_COOKIE else Customer
         table_name = "admin_users" if cookie == ADMIN_COOKIE else "customers"
 
+        expire_access_cookie(client, cookie)
         async with database() as locker:
             await locker.begin()
             locked_principal = await locker.scalar(
@@ -494,7 +935,7 @@ async def test_browser_session_renewal_rechecks_expiry_and_principal_after_lock(
             renewal_task = asyncio.create_task(client.post(
                 renew_path,
                 json={"recent_user_activity": True},
-                headers=expected,
+                headers={**expected, "X-Refresh-Id": "refresh-test-lock-00001"},
             ))
             try:
                 deadline = asyncio.get_running_loop().time() + 5
@@ -514,7 +955,7 @@ async def test_browser_session_renewal_rechecks_expiry_and_principal_after_lock(
                 if change == "expire_session":
                     async with database() as session:
                         row = await session.scalar(select(AccountSession).where(
-                            AccountSession.token_hash == token_hash(token)
+                            AccountSession.token_hash == token_hash(refresh_token)
                         ))
                         assert row is not None
                         row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -535,7 +976,7 @@ async def test_browser_session_renewal_rechecks_expiry_and_principal_after_lock(
         assert "set-cookie" not in renewal.headers
         async with database() as session:
             row = await session.scalar(
-                select(AccountSession).where(AccountSession.token_hash == token_hash(token))
+                select(AccountSession).where(AccountSession.token_hash == token_hash(refresh_token))
             )
             assert row is not None
             if change == "expire_session":
@@ -614,44 +1055,50 @@ async def test_customer_binding_rejects_stale_tab_without_clearing_cookie(accoun
             "/public/customers/auth/logout",
             headers={"Origin": ORIGIN, "X-Expected-Principal": f"customer:{customer_b}"},
         )
-        assert logout_without_cookie.status_code == 409
+        assert logout_without_cookie.status_code == 204
         assert "set-cookie" not in logout_without_cookie.headers
         no_op_logout = await client_b.post(
             "/public/customers/auth/logout", headers={"Origin": ORIGIN},
         )
         assert no_op_logout.status_code == 204 and "set-cookie" not in no_op_logout.headers
         client_b.cookies.set(CUSTOMER_COOKIE, cookie_b, domain="soulcuts.test", path="/")
+        expire_access_cookie(client_b, CUSTOMER_COOKIE)
         invalid_cookie_logout = await client_b.post(
             "/public/customers/auth/logout",
             headers={"Origin": ORIGIN, "X-Expected-Principal": f"customer:{customer_b}"},
         )
-        assert invalid_cookie_logout.status_code == 409
-        assert "set-cookie" not in invalid_cookie_logout.headers
+        assert invalid_cookie_logout.status_code == 204
+        assert "set-cookie" in invalid_cookie_logout.headers
+        client_b.cookies.set(CUSTOMER_COOKIE, cookie_b, domain="soulcuts.test", path="/")
+        expire_access_cookie(client_b, CUSTOMER_COOKIE)
+        expired_customer_cookie = client_b.cookies.get(CUSTOMER_COOKIE)
         async with database() as session:
             customer = await session.get(Customer, customer_b)
             bearer_token = CustomerAuthService().issue_access_token(customer)
         invalid_optional = await client_b.get(
             "/test/optional-customer",
-            headers={"Authorization": f"Bearer {bearer_token}"},
+            headers={"Authorization": f"Bearer {bearer_token}",
+                     "X-Expected-Principal": f"customer:{customer_b}"},
         )
-        assert invalid_optional.status_code == 200
-        assert invalid_optional.json() == {"id": None}
+        assert invalid_optional.status_code == 401
+        assert invalid_optional.json()["detail"] == "Could not validate credentials"
         assert "set-cookie" not in invalid_optional.headers
         invalid_expected = await client_b.get(
             "/test/optional-customer", headers={"X-Expected-Principal": f"customer:{customer_b}"},
         )
-        assert invalid_expected.status_code == 409
-        assert invalid_expected.json()["detail"] == "principal_context_changed"
+        assert invalid_expected.status_code == 401
+        assert invalid_expected.json()["detail"] == "Could not validate credentials"
         assert "set-cookie" not in invalid_expected.headers
         invalid_protected = await client_b.get(
-            "/test/protected-customer", headers={"Authorization": f"Bearer {bearer_token}"},
+            "/test/protected-customer", headers={"Authorization": f"Bearer {bearer_token}",
+                                                  "X-Expected-Principal": f"customer:{customer_b}"},
         )
         assert invalid_protected.status_code == 401
         assert "set-cookie" not in invalid_protected.headers
         invalid_csrf = await client_b.post("/test/optional-customer-post")
         assert invalid_csrf.status_code == 403
         assert "set-cookie" not in invalid_csrf.headers
-        assert client_b.cookies.get(CUSTOMER_COOKIE) == cookie_b
+        assert client_b.cookies.get(CUSTOMER_COOKIE) == expired_customer_cookie
 
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as bearer_client:
             bearer_response = await bearer_client.get(
@@ -688,30 +1135,142 @@ async def test_revoked_customer_cookie_is_guest_only_on_optional_routes(account_
             await session.commit()
             bearer_token = CustomerAuthService().issue_access_token(customer)
 
-        revoked_guest = await client.get(
-            "/test/optional-customer", headers={"Authorization": f"Bearer {bearer_token}"},
+        active_until_access_expiry = await client.get(
+            "/test/optional-customer",
+            headers={"Authorization": f"Bearer {bearer_token}",
+                     "X-Expected-Principal": f"customer:{customer_id}"},
         )
-        assert revoked_guest.status_code == 200
-        assert revoked_guest.json() == {"id": None}
-        assert "set-cookie" not in revoked_guest.headers
+        assert active_until_access_expiry.status_code == 200
+        assert active_until_access_expiry.json() == {"id": customer_id}
+        assert "set-cookie" not in active_until_access_expiry.headers
         assert client.cookies.get(CUSTOMER_COOKIE) is not None
+        expire_access_cookie(client, CUSTOMER_COOKIE)
 
-        revoked_expected = await client.get(
+        access_expired = await client.get(
             "/test/optional-customer", headers={"X-Expected-Principal": f"customer:{customer_id}"},
         )
-        assert revoked_expected.status_code == 409
-        assert revoked_expected.json()["detail"] == "principal_context_changed"
-        assert "set-cookie" not in revoked_expected.headers
+        assert access_expired.status_code == 401
+        assert access_expired.json()["detail"]["code"] == "access_token_expired"
+        assert "set-cookie" not in access_expired.headers
 
         revoked_protected = await client.get(
-            "/test/protected-customer", headers={"Authorization": f"Bearer {bearer_token}"},
+            "/test/protected-customer",
+            headers={"Authorization": f"Bearer {bearer_token}",
+                     "X-Expected-Principal": f"customer:{customer_id}"},
         )
         assert revoked_protected.status_code == 401
+        assert revoked_protected.json()["detail"]["code"] == "access_token_expired"
         assert "set-cookie" not in revoked_protected.headers
 
         revoked_csrf = await client.post("/test/optional-customer-post")
         assert revoked_csrf.status_code == 403
         assert "set-cookie" not in revoked_csrf.headers
+
+
+@pytest.mark.anyio
+async def test_payment_customer_guard_rejects_stale_session_version(database):
+    async with database() as session:
+        customer = Customer(name="Synthetic payment owner", phone=OTHER_PHONE, is_active=True)
+        session.add(customer)
+        await session.commit()
+        principal = CustomerPrincipal(
+            id=customer.id,
+            session_version=customer.session_version,
+            is_active=True,
+            is_verified=False,
+        )
+
+    async with database() as session:
+        assert (await live_customer(session, principal)).id == principal.id
+        await session.rollback()
+
+    async with database() as session:
+        customer = await session.get(Customer, principal.id)
+        customer.session_version += 1
+        await session.commit()
+
+    async with database() as session:
+        with pytest.raises(HTTPException) as exc_info:
+            await live_customer(session, principal)
+        assert exc_info.value.status_code == 401
+
+
+@pytest.mark.anyio
+async def test_authenticated_online_payment_http_checks_live_customer_and_replays_safely(
+    database, checkout_dependencies, online, monkeypatch,
+):
+    monkeypatch.setattr(settings, "cors_origins", [ORIGIN])
+    now = datetime.now(UTC)
+    async with database() as session:
+        await session.execute(text("""
+            CREATE FUNCTION shop_online_cancel_eligible(oid integer) RETURNS boolean
+            LANGUAGE sql STABLE AS $$ SELECT false $$
+        """))
+        session.add_all([
+            AdminUser(id=1, email="payment-operator@example.test", hashed_password="unused",
+                      is_active=True, is_superuser=True),
+            Customer(name="Synthetic payment owner", phone=OTHER_PHONE, is_active=True,
+                     phone_verified_at=now),
+        ])
+        await session.commit()
+        customer = await session.scalar(select(Customer).where(Customer.phone == OTHER_PHONE))
+        customer_id = customer.id
+        bearer = CustomerAuthService().issue_access_token(customer)
+        browser_access = issue_customer_access_token(
+            customer,
+            session_generation="b" * 32,
+            expires_at=now + timedelta(minutes=10),
+            idle_expires_at=now + timedelta(days=30),
+            absolute_expires_at=now + timedelta(days=365),
+        )
+
+    async def create_owned_order() -> int:
+        order_id, _ = await seed_shop_order(database, method="onlineCard")
+        async with database() as session:
+            order = await session.get(Order, order_id)
+            order.customer_id = customer_id
+            await session.commit()
+        return order_id
+
+    bearer_order = await create_owned_order()
+    browser_order = await create_owned_order()
+    app = FastAPI()
+    app.include_router(shop_payment_router)
+
+    async def db():
+        async with database() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = db
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client:
+        bearer_headers = {"Authorization": f"Bearer {bearer}", "Idempotency-Key": str(uuid4())}
+        bearer_first = await client.post(f"/orders/{bearer_order}/online-payment", json={}, headers=bearer_headers)
+        bearer_replay = await client.post(f"/orders/{bearer_order}/online-payment", json={}, headers=bearer_headers)
+        assert bearer_first.status_code == 200 and bearer_replay.status_code == 200, bearer_first.text
+        assert bearer_replay.json() == bearer_first.json()
+        assert online["posts"] == 1
+
+        browser_headers = {
+            "Origin": ORIGIN,
+            "Cookie": f"{CUSTOMER_COOKIE}={browser_access}",
+            "X-Expected-Principal": f"customer:{customer_id}",
+            "Idempotency-Key": str(uuid4()),
+        }
+        browser_first = await client.post(f"/orders/{browser_order}/online-payment", json={}, headers=browser_headers)
+        browser_replay = await client.post(f"/orders/{browser_order}/online-payment", json={}, headers=browser_headers)
+        assert browser_first.status_code == 200 and browser_replay.status_code == 200
+        assert browser_replay.json() == browser_first.json()
+        assert online["posts"] == 2
+
+        async with database() as session:
+            customer = await session.get(Customer, customer_id)
+            customer.session_version += 1
+            await session.commit()
+        revoked_replay = await client.post(
+            f"/orders/{browser_order}/online-payment", json={}, headers=browser_headers,
+        )
+        assert revoked_replay.status_code == 401
+        assert online["posts"] == 2
 
 
 @pytest.mark.anyio
@@ -753,7 +1312,7 @@ async def test_admin_and_master_binding_reject_stale_tab_and_preserve_bearer(acc
             json={"username": "barber@example.com", "password": PASSWORD},
             headers={"Origin": ORIGIN},
         )
-        assert login_a.status_code == login_b.status_code == 204
+        assert login_a.status_code == login_b.status_code == 200
         admin_a = (await client_a.get("/backoffice/auth/me")).json()["id"]
         admin_b_id = (await client_b.get("/backoffice/auth/me")).json()["id"]
         assert admin_a != admin_b_id
@@ -791,7 +1350,7 @@ async def test_admin_and_master_binding_reject_stale_tab_and_preserve_bearer(acc
             "/backoffice/auth/session",
             headers={"Origin": ORIGIN, **expected_b},
         )
-        assert logout_without_cookie.status_code == 409
+        assert logout_without_cookie.status_code == 204
         assert "set-cookie" not in logout_without_cookie.headers
         no_op_logout = await client_b.delete(
             "/backoffice/auth/session", headers={"Origin": ORIGIN},
@@ -802,12 +1361,15 @@ async def test_admin_and_master_binding_reject_stale_tab_and_preserve_bearer(acc
             "/backoffice/auth/session",
             headers={"Origin": ORIGIN, **expected_b},
         )
-        assert invalid_cookie_logout.status_code == 409
-        assert "set-cookie" not in invalid_cookie_logout.headers
-        invalid_optional = await client_b.get("/test/optional-admin")
+        assert invalid_cookie_logout.status_code == 204
+        assert "set-cookie" in invalid_cookie_logout.headers
+        client_b.cookies.set(ADMIN_COOKIE, cookie_b, domain="soulcuts.test", path="/")
+        expire_access_cookie(client_b, ADMIN_COOKIE)
+        expired_admin_cookie = client_b.cookies.get(ADMIN_COOKIE)
+        invalid_optional = await client_b.get("/test/optional-admin", headers=expected_b)
         assert invalid_optional.status_code == 401
         assert "set-cookie" not in invalid_optional.headers
-        assert client_b.cookies.get(ADMIN_COOKIE) == cookie_b
+        assert client_b.cookies.get(ADMIN_COOKIE) == expired_admin_cookie
 
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as bearer_client:
             bearer_login = await bearer_client.post(
@@ -848,7 +1410,8 @@ async def test_admin_epoch_change_revokes_browser_and_api_sessions(account_app, 
             json={"username": USERNAME, "password": PASSWORD},
             headers={"Origin": ORIGIN},
         )
-        assert browser_login.status_code == 204
+        assert browser_login.status_code == 200
+        browser_principal_id = (await browser_client.get("/backoffice/auth/me")).json()["id"]
 
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as api_client:
         api_login = await api_client.post(
@@ -873,9 +1436,34 @@ async def test_admin_epoch_change_revokes_browser_and_api_sessions(account_app, 
             denied = await revoked_browser.get("/backoffice/auth/me")
             assert denied.status_code == 401
             assert "set-cookie" not in denied.headers
+            expire_access_cookie(revoked_browser, ADMIN_COOKIE)
+            browser_refresh = await revoked_browser.post(
+                "/backoffice/auth/session/renew",
+                json={"recent_user_activity": False},
+                headers={
+                    "Origin": ORIGIN,
+                    "X-Expected-Principal": f"admin:{browser_principal_id}",
+                    "X-Refresh-Id": "refresh-test-password-0001",
+                },
+            )
+            assert browser_refresh.status_code == 401
+            assert browser_refresh.json()["detail"]["code"] == "session_expired"
+            assert "set-cookie" not in browser_refresh.headers
 
         bearer = {"Authorization": f"Bearer {access_token}"}
         assert (await api_client.get("/backoffice/auth/me", headers=bearer)).status_code == 401
         assert (await api_client.post(
             "/backoffice/auth/refresh", json={"refresh_token": refresh_token},
         )).status_code == 401
+
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as new_browser_client:
+            new_browser = await new_browser_client.post(
+                "/backoffice/auth/session",
+                json={
+                    "username": USERNAME,
+                    "password": "replacement-password" if change == "password" else PASSWORD,
+                },
+                headers={"Origin": ORIGIN},
+            )
+            assert new_browser.status_code == 200
+            assert (await new_browser_client.get("/backoffice/auth/me")).status_code == 200

@@ -41,13 +41,19 @@ def permitted(actor, permission=None):
 
 
 async def actor_for(session, actor, permission=None):
-    current = await session.scalar(select(AdminUser).where(AdminUser.id == actor.id)
-        .with_for_update(read=True).execution_options(populate_existing=True))
-    if current:
-        await sales_access.deny_master(session, current)
+    current = await sales_access.current_admin_actor(session, actor)
+    await sales_access.deny_master(session, actor)
     if not permitted(current, permission):
         raise HTTPException(403, "Shop fiscal permission required")
     return current
+
+
+async def creator_for_document(session, creator_id, permission):
+    creator = await session.scalar(select(AdminUser).where(AdminUser.id == creator_id)
+        .with_for_update(read=True).execution_options(populate_existing=True))
+    if creator is None:
+        raise HTTPException(403, "Original operator no longer has fiscal permission")
+    return await actor_for(session, creator, permission)
 
 
 async def enabled(session):
@@ -736,13 +742,15 @@ async def return_command(session, actor, return_id, payload, key, operation):
 
 
 async def document_command(session, actor, document_id, payload, key, operation):
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
     try:
         document = await session.get(ShopFiscalDocument, document_id)
         if not document:
             raise HTTPException(404, "Document not found")
         permission = "can_fiscalize_sales" if document.kind == "sale" else "can_fiscalize_returns"
-        actor = await actor_for(session, actor, permission)
-        actor_id = actor.id
+        if operation == "process" and document.dispatched_at is None:
+            await shop_sales.lock_admin_actors_in_order(session, actor_snapshot.id, document.actor_id)
+        actor = await actor_for(session, actor_snapshot, permission)
         scope = f"document:{document_id}:{operation}"
         previous = await cached(session, actor, key, scope, payload, DocumentView)
         if previous:
@@ -752,7 +760,7 @@ async def document_command(session, actor, document_id, payload, key, operation)
         # Accepted external truth remains recoverable after either is revoked.
         if operation == "process" and document.dispatched_at is None:
             await guard(session)
-            await actor_for(session, type("Actor", (), {"id": document.actor_id})(), permission)
+            await creator_for_document(session, document.actor_id, permission)
         elif operation == "cancel":
             await guard(session)
         order = await shop_sales.load_order(session, document.order_id, lock=True)
@@ -777,6 +785,7 @@ async def document_command(session, actor, document_id, payload, key, operation)
         dispatch = operation == "process" and document.status == "queued" and document.dispatched_at is None
         if dispatch:
             await guard(session)
+            await creator_for_document(session, document.actor_id, permission)
             open_shift(row)
             if row.shift_revision != document.shift_revision:
                 fail("shift_revision_conflict", "Receipt approval belongs to another shift")
@@ -808,7 +817,7 @@ async def document_command(session, actor, document_id, payload, key, operation)
                 timed_out = True
         truth = None if timed_out else await adapter.lookup(sessions, provider_uuid=document_uuid)
         await session.rollback()
-        actor = await actor_for(session, type("Actor", (), {"id": actor_id})(), permission)
+        actor = await actor_for(session, actor_snapshot, permission)
         order = await shop_sales.load_order(session, order_id, lock=True)
         await register(session, lock=True)
         document = await session.scalar(select(ShopFiscalDocument).where(ShopFiscalDocument.id == document_id)

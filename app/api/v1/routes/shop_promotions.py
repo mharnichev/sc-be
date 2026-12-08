@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user, get_optional_current_customer
+from app.dependencies.auth import get_current_admin_user, get_optional_current_customer, load_customer_record, require_live_superuser
 from app.dependencies.common import PaginationDep, parse_optional_bool_query
 from app.models.admin_user import AdminUser
 from app.models.brand import Brand
@@ -40,6 +40,7 @@ from app.schemas.shop_promotion import (
     normalize_shop_promotion_code,
 )
 from app.services.customer_auth import CustomerAuthService
+from app.services.browser_access_tokens import CustomerPrincipal
 from app.services.catalog_visibility import CatalogVisibility
 from app.services.shop_promotion import ShopPriceResult, ShopPromotionService, shop_promotion_service
 
@@ -54,9 +55,8 @@ response_options = (
 )
 
 
-def ensure_superuser(current_user: AdminUser) -> None:
-    if not current_user.is_superuser:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admins can manage shop promotions")
+async def ensure_superuser(current_user: AdminUser, session: AsyncSession) -> None:
+    await require_live_superuser(session, current_user)
 
 
 async def get_for_response(session: AsyncSession, promotion_id: int) -> ShopPromotion:
@@ -121,7 +121,7 @@ async def list_shop_promotions(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[ShopPromotionResponse]:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     if promotion_status is not None and period is not None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Use either status or period, not both")
     selected_status = promotion_status or period
@@ -179,7 +179,7 @@ async def create_shop_promotion(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> ShopPromotionResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     await ensure_unique_code(session, payload.code)
     promotion = ShopPromotion()
     await apply_payload(session, promotion, payload)
@@ -198,7 +198,7 @@ async def preview_shop_promotion(
     session: AsyncSession = Depends(get_db_session),
 ) -> ShopPromotionPreviewResponse:
     """Calculate a proposed product discount at the current Europe/Kyiv time without saving it."""
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     proposed = ShopPromotion(id=0)
     await apply_payload(session, proposed, payload)
     now = datetime.now(SHOP_PROMOTION_TIMEZONE)
@@ -293,7 +293,7 @@ async def list_shop_promotion_products(
     session: AsyncSession = Depends(get_db_session),
 ) -> ShopPromotionProductsResponse:
     """Return every catalog product matched by a saved promotion scope."""
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     promotion = await get_for_response(session, promotion_id)
     visibility = await CatalogVisibility.load(session)
     products = list((await session.execute(select(Product).order_by(Product.id.asc()))).scalars().all())
@@ -329,7 +329,7 @@ async def get_shop_promotion(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> ShopPromotionResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     return ShopPromotionResponse.model_validate(await get_for_response(session, promotion_id))
 
 
@@ -340,7 +340,7 @@ async def update_shop_promotion(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> ShopPromotionResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     promotion = await get_for_response(session, promotion_id)
     current = ShopPromotionResponse.model_validate(promotion).model_dump(
         exclude={"id", "created_at", "updated_at"}
@@ -359,7 +359,7 @@ async def delete_shop_promotion(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     promotion = await get_for_response(session, promotion_id)
     promotion.is_active = False
     await session.commit()
@@ -368,9 +368,10 @@ async def delete_shop_promotion(
 @public_router.post("/quote", response_model=ShopPromotionQuoteResponse)
 async def quote_shop_promotion(
     payload: ShopPromotionQuoteRequest,
-    current_customer: Customer | None = Depends(get_optional_current_customer),
+    current_customer: Customer | CustomerPrincipal | None = Depends(get_optional_current_customer),
     session: AsyncSession = Depends(get_db_session),
 ) -> ShopPromotionQuoteResponse:
+    customer = await load_customer_record(session, current_customer) if current_customer is not None else None
     product_ids = [item.product_id for item in payload.items]
     if len(product_ids) != len(set(product_ids)):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Duplicate products are not allowed")
@@ -390,7 +391,7 @@ async def quote_shop_promotion(
             detail="One or more products are hidden from the shop",
         )
     products_by_id = {product.id: product for product in products}
-    phone = payload.customer_phone or (current_customer.phone if current_customer else None)
+    phone = payload.customer_phone or (customer.phone if customer else None)
     normalized_phone = customer_auth_service.normalize_phone(phone) if phone else None
     prices = await shop_promotion_service.price_products(
         session,
@@ -398,7 +399,7 @@ async def quote_shop_promotion(
         category_parents=visibility.category_parents(),
         promo_code=payload.promo_code,
         customer_phone=normalized_phone,
-        customer_id=current_customer.id if current_customer else None,
+        customer_id=customer.id if customer else None,
         validate_code_usage=bool(payload.promo_code),
     )
 

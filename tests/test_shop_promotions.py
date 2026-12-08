@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from app.models.category import Category
 from app.models.brand import Brand
+from app.models.admin_user import AdminUser
 from app.models.product import Product
 from app.models.shop_promotion import (
     ShopPromotion,
@@ -18,6 +19,21 @@ from app.models.shop_promotion import (
 )
 from app.schemas.shop_promotion import ShopPromotionCreate, ShopPromotionResponse
 from app.services.shop_promotion import ShopPromotionService
+
+
+def current_admin_for_statement(statement, current_user):
+    descriptions = getattr(statement, "column_descriptions", [])
+    entity = descriptions[0].get("entity") if descriptions else None
+    if entity is not AdminUser:
+        return None
+    params = statement.compile().params
+    if (
+        current_user.id != params.get("id_1")
+        or current_user.session_version != params.get("session_version_1")
+        or not current_user.is_active
+    ):
+        return None
+    return current_user
 
 
 def promotion(
@@ -69,12 +85,16 @@ async def test_create_shop_promotion_assigns_scope_before_session_add(monkeypatc
         product_ids=[64],
     )
     added_scope: dict[str, list[int]] = {}
+    current_user = SimpleNamespace(id=19, session_version=0, is_active=True, is_superuser=True)
 
     class ScalarResult:
         def scalar_one_or_none(self):
             return None
 
     class FakeSession:
+        async def scalar(self, statement):
+            return current_admin_for_statement(statement, current_user)
+
         async def execute(self, _statement):
             return ScalarResult()
 
@@ -105,7 +125,7 @@ async def test_create_shop_promotion_assigns_scope_before_session_add(monkeypatc
     monkeypatch.setattr(routes, "load_entities", fake_load_entities)
     monkeypatch.setattr(routes, "get_for_response", fake_get_for_response)
 
-    result = await routes.create_shop_promotion(payload, SimpleNamespace(is_superuser=True), FakeSession())
+    result = await routes.create_shop_promotion(payload, current_user, FakeSession())
 
     assert result.id == 1
     assert added_scope == {"product_ids": [64], "category_ids": [], "brand_ids": []}
@@ -120,6 +140,7 @@ async def test_list_shop_promotion_products_returns_scope_matches_and_visibility
     hidden = Product(id=65, name="Hidden product", slug="hidden-product", price=Decimal("80"), shop_price=Decimal("140"), is_active=False)
     unrelated = Product(id=66, name="Other product", slug="other-product", price=Decimal("60"), is_active=True)
     saved = promotion(promotion_id=9, products=[matching, hidden])
+    current_user = SimpleNamespace(id=19, session_version=0, is_active=True, is_superuser=True)
 
     class ScalarResult:
         def scalars(self):
@@ -142,6 +163,9 @@ async def test_list_shop_promotion_products_returns_scope_matches_and_visibility
             }
 
     class FakeSession:
+        async def scalar(self, statement):
+            return current_admin_for_statement(statement, current_user)
+
         async def execute(self, _statement):
             return ScalarResult()
 
@@ -154,7 +178,7 @@ async def test_list_shop_promotion_products_returns_scope_matches_and_visibility
     monkeypatch.setattr(routes, "get_for_response", fake_get_for_response)
     monkeypatch.setattr(routes.CatalogVisibility, "load", fake_visibility_load)
 
-    result = await routes.list_shop_promotion_products(9, SimpleNamespace(is_superuser=True), FakeSession())
+    result = await routes.list_shop_promotion_products(9, current_user, FakeSession())
 
     assert result.affected_products_count == 2
     assert [item.product_id for item in result.products] == [64, 65]

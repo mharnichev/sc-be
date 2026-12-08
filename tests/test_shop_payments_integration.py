@@ -304,7 +304,7 @@ async def test_current_auth_revoked_during_get_and_cached_replay_denied(database
         return await original.handle_async_request(request)
     flags["transport"]=httpx.MockTransport(handler)
     with pytest.raises(HTTPException) as error:await verify(database,order_id,state)
-    assert error.value.status_code==403
+    assert error.value.status_code==401
     await assert_empty(database,order_id)
 
 

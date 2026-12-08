@@ -212,7 +212,7 @@ async def test_pre_dispatch_revoked_grant_blocks_post_and_preserves_fence(databa
     monkeypatch.setattr(MonobankGateway,'readiness',readiness)
     body=payload(product)
     with pytest.raises(HTTPException) as denied:await call(database,pos.create,body,str(uuid4()))
-    assert denied.value.status_code==403 and mock_provider['post_calls']==0
+    assert denied.value.status_code==401 and mock_provider['post_calls']==0
     async with database() as s:
         assert await s.scalar(select(func.count()).select_from(MasterMonoCreateRequest))==1
         actor=await s.get(AdminUser,2);actor.can_accept_qr_payments=True;await s.commit()
@@ -573,11 +573,25 @@ async def test_production_wire_checkout_verifies_opaque_url_without_reposting(
         else:
             response = await client.post(path, json=body.model_dump(mode="json"), headers=create_headers)
         if mode == "role_revoked_after_post":
-            assert response.status_code == 403
+            assert response.status_code == 401
             async with database() as independent:
                 seller = await independent.get(AdminUser, actor_id)
                 seller.can_accept_qr_payments = True
                 await independent.commit()
+                await independent.refresh(seller, attribute_names=["session_version"])
+                from app.core.security import create_scoped_token
+                from app.utils.customer_sessions import session_version
+                refreshed_auth = {"Authorization": "Bearer " + create_scoped_token(
+                    subject=actor_id,
+                    scope="admin",
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                    session_version=session_version(seller),
+                )}
+            old_retry = await client.post(path, json=body.model_dump(mode="json"), headers={
+                **auth, "Idempotency-Key": str(uuid4()),
+            })
+            assert old_retry.status_code == 401
+            auth = refreshed_auth
         retry = await client.post(path, json=body.model_dump(mode="json"), headers={**auth, "Idempotency-Key": str(uuid4())})
         if mode.startswith(("timeout_", "crash_")) or mode == "role_revoked_after_post":
             assert retry.status_code == 200 and post_paths == ["/api/merchant/invoice/create"]

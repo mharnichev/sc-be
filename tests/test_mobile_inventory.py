@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -8,9 +6,12 @@ from sqlalchemy.exc import IntegrityError
 from app.api.v1.routes.inventory import backoffice_router
 from app.core.database import get_db_session
 from app.dependencies.auth import get_current_admin_user, get_inventory_poster
+from app.models.admin_user import AdminUser
+from app.models.booking import Master
 from app.models.product import Product
 from app.models.brand import Brand
 from app.schemas.inventory import InventoryProductCreateRequest, InventoryProductResponse
+from app.services.browser_access_tokens import AdminPrincipal
 from app.services.inventory import InventoryService, inventory_service, normalize_barcode
 
 
@@ -21,6 +22,67 @@ def card(**overrides):
     return Product(**data)
 
 
+def admin_principal(
+    identifier: int,
+    *,
+    is_superuser: bool = False,
+    can_post_inventory: bool = False,
+    can_accept_qr_payments: bool = False,
+    can_record_sales: bool = False,
+) -> AdminPrincipal:
+    return AdminPrincipal(
+        id=identifier,
+        session_version=0,
+        is_active=True,
+        is_superuser=is_superuser,
+        can_post_inventory=can_post_inventory,
+        can_accept_qr_payments=can_accept_qr_payments,
+        can_record_sales=can_record_sales,
+        can_manage_shipments=False,
+        can_fiscalize_returns=False,
+        can_fiscalize_sales=False,
+        can_manage_fiscal_settings=False,
+        master_id=None,
+    )
+
+
+def live_admin_record(principal: AdminPrincipal) -> AdminUser:
+    return AdminUser(
+        id=principal.id,
+        email=f"admin-{principal.id}@example.test",
+        hashed_password="synthetic-test-hash",
+        is_active=principal.is_active,
+        session_version=principal.session_version,
+        is_superuser=principal.is_superuser,
+        can_post_inventory=principal.can_post_inventory,
+        can_accept_qr_payments=principal.can_accept_qr_payments,
+        can_record_sales=principal.can_record_sales,
+        can_manage_shipments=principal.can_manage_shipments,
+        can_fiscalize_returns=principal.can_fiscalize_returns,
+        can_fiscalize_sales=principal.can_fiscalize_sales,
+        can_manage_fiscal_settings=principal.can_manage_fiscal_settings,
+    )
+
+
+class AuthorizationSession:
+    def __init__(self, admin_user: AdminUser, *, master_id: int | None = None):
+        self.admin_user = admin_user
+        self.master_id = master_id
+
+    async def scalar(self, statement):
+        entity = statement.column_descriptions[0].get("entity")
+        if entity is AdminUser:
+            return self.admin_user
+        if entity is Master:
+            return self.master_id
+        raise AssertionError(f"Unexpected authorization lookup: {entity}")
+
+    async def scalars(self, statement):
+        entity = statement.column_descriptions[0].get("entity")
+        assert entity is AdminUser
+        return Result([self.admin_user])
+
+
 class Result:
     def __init__(self, value):
         self.value = value
@@ -29,6 +91,9 @@ class Result:
         return self.value
 
     def scalar_one(self):
+        return self.value
+
+    def all(self):
         return self.value
 
 
@@ -159,29 +224,38 @@ async def test_create_card_zero_stock_and_idempotent_replay():
 
 
 @pytest.mark.anyio
-async def test_inventory_post_permission(monkeypatch):
-    async def non_master(*args):
-        return False
-    monkeypatch.setattr("app.services.sales_access.restricted_master", non_master)
+async def test_inventory_post_permission():
+    user = admin_principal(10)
+    session = AuthorizationSession(live_admin_record(user))
     with pytest.raises(HTTPException) as error:
-        await get_inventory_poster(SimpleNamespace(is_superuser=False, can_post_inventory=False))
+        await get_inventory_poster(user, session)
     assert error.value.status_code == 403
-    for user in [SimpleNamespace(is_superuser=True, can_post_inventory=False), SimpleNamespace(is_superuser=False, can_post_inventory=True)]:
-        assert await get_inventory_poster(user) is user
+    allowed = [
+        admin_principal(11, is_superuser=True),
+        admin_principal(12, can_post_inventory=True),
+    ]
+    for user in allowed:
+        live_session = AuthorizationSession(live_admin_record(user))
+        current_user = await get_inventory_poster(user, live_session)
+        assert current_user.id == user.id
 
 
 def test_http_master_can_scan_but_cannot_modify_catalog_or_post(monkeypatch):
     app = FastAPI()
     app.include_router(backoffice_router, prefix="/inventory")
-    user = SimpleNamespace(
-        id=11, is_superuser=False, can_post_inventory=False,
-        can_record_sales=True, can_accept_qr_payments=True,
-    )
-    app.dependency_overrides[get_current_admin_user] = lambda: user
-    class MasterSession:
-        async def scalar(self, statement):
-            return 1  # Current database link establishes the master role.
-    app.dependency_overrides[get_db_session] = lambda: MasterSession()
+    principal = {"value": admin_principal(11, can_record_sales=True, can_accept_qr_payments=True)}
+    session = AuthorizationSession(live_admin_record(principal["value"]), master_id=1)
+    app.dependency_overrides[get_current_admin_user] = lambda: principal["value"]
+    app.dependency_overrides[get_db_session] = lambda: session
+
+    def set_master_permissions(*, can_accept_qr_payments: bool):
+        principal["value"] = admin_principal(
+            11,
+            can_record_sales=True,
+            can_accept_qr_payments=can_accept_qr_payments,
+        )
+        session.admin_user = live_admin_record(principal["value"])
+
     product = card(barcode="000123")
 
     async def lookup(*args, **kwargs):
@@ -199,9 +273,9 @@ def test_http_master_can_scan_but_cannot_modify_catalog_or_post(monkeypatch):
     with TestClient(app) as client:
         lookup_url = "/inventory/products/barcode/000123"
         assert client.get(lookup_url).json()["barcode"] == "000123"
-        user.can_accept_qr_payments = False
+        set_master_permissions(can_accept_qr_payments=False)
         assert client.get(lookup_url).status_code == 403
-        user.can_accept_qr_payments = True
+        set_master_permissions(can_accept_qr_payments=True)
         assert client.put("/inventory/products/7/barcode", json={"barcode": "000123"}).status_code == 403
         assert client.post("/inventory/products", json={"name": "Pomade", "barcode": "000123"}, headers={"Idempotency-Key": "create-1"}).status_code == 403
         assert client.post("/inventory/receipts/7/post", headers={"Idempotency-Key": "post-1"}).status_code == 403
@@ -257,8 +331,10 @@ def test_http_requires_auth_and_poster_can_post(monkeypatch):
     app.dependency_overrides[get_db_session] = lambda: None
     with TestClient(app) as client:
         assert client.get('/inventory/stock').status_code == 401
-    user = SimpleNamespace(id=1, is_superuser=True, can_post_inventory=False)
+    user = admin_principal(1, is_superuser=True)
     app.dependency_overrides[get_current_admin_user] = lambda: user
+    authorization_session = AuthorizationSession(live_admin_record(user))
+    app.dependency_overrides[get_db_session] = lambda: authorization_session
     calls = []
     async def post(session, receipt_id, admin_user_id, key):
         from datetime import UTC, datetime

@@ -57,10 +57,7 @@ async def validated_cod_provenance(session, order, payment):
 
 
 async def require(session, actor, *, inventory=False, mutation=True):
-    actor = await session.scalar(select(AdminUser).where(AdminUser.id == actor.id)
-        .with_for_update(read=True).execution_options(populate_existing=True))
-    if not actor or not actor.is_active:
-        raise HTTPException(403, 'Active mock carrier operator required')
+    actor = await sales_access.current_admin_actor(session, actor)
     await sales_access.deny_master(session, actor)
     permission = 'can_post_inventory' if inventory else 'can_record_sales'
     secondary = getattr(actor, permission, False) if mutation else (actor.can_post_inventory or actor.can_record_sales)

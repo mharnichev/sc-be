@@ -226,7 +226,7 @@ async def test_safe_actual_database_before_mock_and_current_actor_after_io(datab
     transport=httpx.MockTransport(handler)
     monkeypatch.setattr(payments,'gateway',lambda:monobank_provider.MonobankGateway(transport=transport))
     with pytest.raises(HTTPException) as error:await inspect(database,case,inv)
-    assert error.value.status_code==403
+    assert error.value.status_code==401
     async with database() as s:assert await s.scalar(text('SELECT count(*) FROM shop_payment_resolution_observations'))==0
 
 async def test_stale_profile_and_revision_commands_have_no_effect(database,flags,monkeypatch):

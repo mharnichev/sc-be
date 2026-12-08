@@ -7,6 +7,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.v1.routes import statistics as statistics_routes
+from app.models.admin_user import AdminUser
 from app.services.statistics import StatisticsService, divide_money, money
 from app.schemas.statistics import StatisticsClientBreakdown, StatisticsServiceItem, StatisticsWorkloadDayItem
 
@@ -109,14 +110,30 @@ async def test_barber_cannot_view_another_barbers_statistics(monkeypatch) -> Non
             raise AssertionError("statistics should not be loaded after failed authorization")
 
     monkeypatch.setattr(statistics_routes, "statistics_service", FakeStatisticsService())
+    current_user = SimpleNamespace(id=10, session_version=0, is_active=True, is_superuser=False)
+
+    class CurrentAdminSession:
+        async def scalar(self, statement):
+            descriptions = getattr(statement, "column_descriptions", [])
+            entity = descriptions[0].get("entity") if descriptions else None
+            if entity is not AdminUser:
+                return None
+            params = statement.compile().params
+            if (
+                current_user.id != params.get("id_1")
+                or current_user.session_version != params.get("session_version_1")
+                or not current_user.is_active
+            ):
+                return None
+            return current_user
 
     with pytest.raises(HTTPException) as exc_info:
         await statistics_routes.get_barber_monthly_statistics(
             barber_id=2,
             year=2026,
             month=5,
-            current_user=SimpleNamespace(id=10, is_superuser=False),
-            session=SimpleNamespace(),
+            current_user=current_user,
+            session=CurrentAdminSession(),
         )
 
     assert exc_info.value.status_code == 403

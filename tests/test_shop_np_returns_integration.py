@@ -341,7 +341,7 @@ async def test_current_actor_revoked_during_readonly_carrier_io_cannot_append_pr
     monkeypatch.setattr(service,"gateway",lambda:np_return_provider.NPReturnGateway(transport=transport))
     with pytest.raises(HTTPException) as error:
         await cb.call(database,service.command,case.id,dto.NPCommand(expected_revision=case.revision,**assertion()),str(uuid4()),"refresh")
-    assert error.value.status_code==403
+    assert error.value.status_code==401
     async with database() as session:assert await session.scalar(select(func.count()).select_from(Observation))==1
 
 

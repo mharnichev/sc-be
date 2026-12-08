@@ -141,10 +141,7 @@ async def prepare(
 
 
 async def command(session, actor, order_id, payload, raw_key, *, handover=False):
-    actor = await session.scalar(select(AdminUser).where(AdminUser.id == actor.id)
-        .with_for_update(read=True).execution_options(populate_existing=True))
-    if not actor:
-        raise HTTPException(403, "Active sales operator required")
+    actor = await sales_access.current_admin_actor(session, actor)
     restricted = await sales_access.restricted_master(session, actor)
     require_permission(actor, inventory=handover and not restricted)
     if restricted and not handover:

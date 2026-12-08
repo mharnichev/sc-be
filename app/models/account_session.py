@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -19,6 +19,13 @@ class AccountSession(Base):
             name="principal",
         ),
         CheckConstraint("absolute_expires_at >= expires_at", name="absolute_after_idle"),
+        CheckConstraint(
+            "(kind IN ('admin_browser', 'customer_browser') AND "
+            "((family_id IS NULL AND refresh_ciphertext IS NULL) OR "
+            "(family_id IS NOT NULL AND refresh_ciphertext IS NOT NULL))) OR "
+            "(kind = 'admin_refresh' AND family_id IS NULL AND refresh_ciphertext IS NULL)",
+            name="refresh_family",
+        ),
     )
 
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -28,3 +35,8 @@ class AccountSession(Base):
     principal_version: Mapped[int] = mapped_column(nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
     absolute_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    family_id: Mapped[str | None] = mapped_column(String(32), unique=True, index=True)
+    previous_token_hash: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
+    refresh_request_id: Mapped[str | None] = mapped_column(String(64))
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    refresh_ciphertext: Mapped[str | None] = mapped_column(Text)

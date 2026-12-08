@@ -10,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db_session
 from app.dependencies.auth import (
     get_admin_browser_session,
-    get_current_admin_browser_user,
     get_current_admin_user_for_bootstrap,
 )
 from app.models.account_session import AccountSession
@@ -85,19 +84,30 @@ async def refresh(
     return BackofficeTokenResponse(access_token=tokens.access_token, refresh_token=tokens.refresh_token)
 
 
-@backoffice_router.post("/session", status_code=204, dependencies=[Depends(require_browser_origin)])
+@backoffice_router.post(
+    "/session",
+    response_model=BrowserSessionRenewResponse,
+    dependencies=[Depends(require_browser_origin)],
+)
 async def open_browser_session(
     payload: BackofficeBrowserLogin,
     request: Request,
     response: Response,
     session: AsyncSession = Depends(get_db_session),
-) -> None:
+) -> BrowserSessionRenewResponse:
     email = payload.username.strip()
     if not email or len(email) > 255 or "\x00" in email:
         raise login_failed()
     await admit_backoffice_account(request, email.lower())
     user = await auth_service.authenticate(session, email=email, password=payload.password)
-    await start_browser_session(session, request, response, cookie=ADMIN_COOKIE, user=user)
+    renewal = await start_browser_session(session, request, response, cookie=ADMIN_COOKIE, user=user)
+    return BrowserSessionRenewResponse(
+        server_time=renewal.server_time,
+        session_generation=renewal.session_generation,
+        access_expires_at=renewal.access_expires_at,
+        idle_expires_at=renewal.idle_expires_at,
+        absolute_expires_at=renewal.absolute_expires_at,
+    )
 
 
 @backoffice_router.delete("/session", status_code=204, dependencies=[Depends(require_browser_origin)])
@@ -119,31 +129,35 @@ async def renew_admin_browser_session(
     payload: BrowserSessionRenewRequest,
     request: Request,
     response: Response,
-    current_user: AdminUser = Depends(get_current_admin_browser_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BrowserSessionRenewResponse:
-    no_store(response)
     renewal = await renew_browser_session(
         session,
         request,
+        response,
         ADMIN_COOKIE,
-        current_user,
         recent_user_activity=payload.recent_user_activity,
     )
     return BrowserSessionRenewResponse(
-        expires_at=renewal.expires_at,
+        server_time=renewal.server_time,
+        session_generation=renewal.session_generation,
+        access_expires_at=renewal.access_expires_at,
+        idle_expires_at=renewal.idle_expires_at,
         absolute_expires_at=renewal.absolute_expires_at,
-        renew_after=renewal.renew_after,
     )
 
 
 @backoffice_router.get("/me", response_model=AdminUserResponse)
 async def me(
+    request: Request,
     response: Response,
     current_user: AdminUser = Depends(get_current_admin_user_for_bootstrap),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminUserResponse:
     no_store(response)
+    session_generation = getattr(request.state, "admin_session_generation", None)
+    if session_generation is not None:
+        response.headers["X-Session-Generation"] = session_generation
     result = AdminUserResponse.model_validate(current_user)
     result.can_fiscalize_returns = current_user.is_superuser or current_user.can_fiscalize_returns
     result.can_fiscalize_sales = current_user.is_superuser or current_user.can_fiscalize_sales

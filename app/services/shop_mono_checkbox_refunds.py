@@ -5,7 +5,6 @@ amount, extRef or original receipt identity. A separate exact receipt verifier
 is mandatory for finalization. The default gateway is unavailable.
 """
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
@@ -18,7 +17,7 @@ from app.models.order import OrderStatus
 from app.models.shop_mono_checkbox_refunds import ShopMonoCheckboxRefund
 from app.models.shop_sales import ShopOperationAudit
 from app.schemas.shop_mono_checkbox_refunds import DirectFiscalEntry, DirectFiscalReport, DirectRefundState, RefundableItem
-from app.services import shop_mono_checkbox as direct, shop_payment_resolutions as resolutions, shop_sales as sales
+from app.services import sales_access, shop_mono_checkbox as direct, shop_payment_resolutions as resolutions, shop_sales as sales
 from app.services.monobank_provider import MonobankError, invoice_payload
 from app.services.order import OrderService
 from app.services.order_documents import digest, minor, operation_key
@@ -303,12 +302,13 @@ def existing_result(order, refund, key, payload):
 
 
 async def start(session, actor, order_id, payload, raw_key):
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
     provider = await enabled_gateway(session)
-    actor_id = actor.id
+    actor_id = actor_snapshot.id
     key = operation_key(raw_key, f"direct-refund:{order_id}:{actor_id}")
     order = await sales.load_order(session, order_id)
     operation = "refund" if payload.carrier_receipt_id else "handover"
-    await sales.current_actor(session, actor, operation, order)
+    await sales.current_actor(session, actor_snapshot, operation, order)
     refund = await record(session, order_id)
     if refund:
         return existing_result(order, refund, key, payload)
@@ -323,7 +323,7 @@ async def start(session, actor, order_id, payload, raw_key):
         sales.fail("direct_refund_bank_unavailable", "Bank preflight failed", 503)
     try:
         order = await sales.load_order(session, order_id, lock=True)
-        await sales.current_actor(session, SimpleNamespace(id=actor_id), operation, order)
+        actor = await sales.current_actor(session, actor_snapshot, operation, order)
         refund = await record(session, order_id)
         if refund:
             result = existing_result(order, refund, key, payload)
@@ -354,16 +354,17 @@ async def start(session, actor, order_id, payload, raw_key):
         await provider.cancel(snapshot, ext_ref)
     except (httpx.HTTPError, ValueError):
         pass  # The claim already owns the only dispatch. Recovery reads status.
-    return await read(session, SimpleNamespace(id=actor_id), order_id)
+    return await read(session, actor_snapshot, order_id)
 
 
 async def reconcile(session, actor, order_id):
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
     provider = await enabled_gateway(session)
-    actor_id = actor.id
+    actor_id = actor_snapshot.id
     order = await sales.load_order(session, order_id)
     refund = await record(session, order_id)
     operation = "refund" if refund and refund.snapshot.get("carrier_receipt") else "handover"
-    await sales.current_actor(session, actor, operation, order)
+    await sales.current_actor(session, actor_snapshot, operation, order)
     if not refund:
         sales.fail("direct_refund_missing", "Start a direct refund before reconciliation", 404)
     if refund.finalized_at:
@@ -387,7 +388,7 @@ async def reconcile(session, actor, order_id):
 
     try:
         order = await sales.load_order(session, order_id, lock=True)
-        actor = await sales.current_actor(session, SimpleNamespace(id=actor_id), operation, order)
+        actor = await sales.current_actor(session, actor_snapshot, operation, order)
         refund = await record(session, order_id)
         await enabled_gateway(session)
         if refund.finalized_at or refund.last_checked_at and refund.last_checked_at >= observed_at:

@@ -170,6 +170,69 @@ async def queued_sale(database):
     return order_id, doc
 
 
+async def test_queued_dispatch_locks_requester_and_creator_in_id_order(database, flags, monkeypatch):
+    _, queued = await queued_sale(database)
+    async with database() as session:
+        requester = AdminUser(email="ordered-checkbox-requester@example.test", hashed_password="unused",
+            is_active=True, can_fiscalize_sales=True)
+        session.add(requester)
+        await session.commit()
+        requester_id = requester.id
+
+    creator_locked, update = asyncio.Event(), asyncio.Event()
+    async def revoke_requester_permission():
+        async with database() as session:
+            await session.scalar(select(AdminUser).where(AdminUser.id == 1).with_for_update())
+            creator_locked.set()
+            await update.wait()
+            requester = await session.scalar(select(AdminUser).where(AdminUser.id == requester_id).with_for_update())
+            requester.can_fiscalize_sales = False
+            await session.commit()
+
+    pair_requested, requester_guarded = asyncio.Event(), asyncio.Event()
+    lock_pair = shop_sales.lock_admin_actors_in_order
+    actor_guard = service.actor_for
+
+    async def observe_pair(session, *actor_ids):
+        if set(actor_ids) == {1, requester_id}:
+            pair_requested.set()
+        return await lock_pair(session, *actor_ids)
+
+    async def observe_requester_guard(session, actor, field=None):
+        if actor.id == requester_id:
+            requester_guarded.set()
+        return await actor_guard(session, actor, field)
+
+    monkeypatch.setattr(shop_sales, "lock_admin_actors_in_order", observe_pair)
+    monkeypatch.setattr(service, "actor_for", observe_requester_guard)
+    before_writes = len(flags.state["writes"])
+    update_task = asyncio.create_task(revoke_requester_permission())
+    operation_task = None
+    try:
+        await asyncio.wait_for(creator_locked.wait(), 5)
+        operation_task = asyncio.create_task(call(database, service.operation_command, queued.operation.id,
+            dto.RevisionCommand(expected_revision=queued.revision), str(uuid4()), "process", actor_id=requester_id))
+        await asyncio.wait_for(pair_requested.wait(), 5)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(requester_guarded.wait(), .1)
+        update.set()
+        await asyncio.wait_for(update_task, 5)
+        with pytest.raises(HTTPException) as error:
+            await asyncio.wait_for(operation_task, 5)
+        assert error.value.status_code == 401
+    finally:
+        update.set()
+        await asyncio.gather(update_task, return_exceptions=True)
+        if operation_task is not None and not operation_task.done():
+            operation_task.cancel()
+        if operation_task is not None:
+            await asyncio.gather(operation_task, return_exceptions=True)
+
+    assert len(flags.state["writes"]) == before_writes
+    current = await call(database, service.read, "operation", queued.operation.id)
+    assert current.status == "queued" and current.dispatched_at is None
+
+
 async def test_lost_receipt_response_recovery_flagoff_exact_cached_http_replay(database, flags, monkeypatch, tmp_path):
     from app.api.v1.routes.shop_checkbox import backoffice_router
     from app.core.database import get_db_session
@@ -675,7 +738,53 @@ async def test_permission_revoked_during_known_no_dispatch_still_saves_technical
     for fn,args in [(service.operation_command,(doc.operation.id,payload,key,"process")),
                     (service.register_command,(verify_payload(confirm=True),str(uuid4()),"verify"))]:
         with pytest.raises(HTTPException) as error:await call(database,fn,*args)
-        assert error.value.status_code==403
+        assert error.value.status_code==401
+
+
+async def test_revoked_checkbox_operation_creator_blocks_authorized_requester(database, flags):
+    _, doc = await queued_sale(database)
+    prior_writes = len(flags.state["writes"])
+    async with database() as session:
+        creator = await session.get(AdminUser, 1)
+        creator.is_superuser = False
+        creator.can_fiscalize_sales = False
+        requester = AdminUser(email="second-shop-operator@example.test", hashed_password="unused",
+            is_active=True, can_fiscalize_sales=True)
+        session.add(requester)
+        await session.commit()
+        requester_id = requester.id
+
+    with pytest.raises(HTTPException) as error:
+        await call(database, service.operation_command, doc.operation.id,
+            dto.RevisionCommand(expected_revision=doc.revision), str(uuid4()), "process", actor_id=requester_id)
+    assert error.value.status_code == 403
+    assert len(flags.state["writes"]) == prior_writes
+    async with database() as session:
+        operation = await service.load_operation(session, doc.operation.id)
+        assert operation.status == "queued" and operation.dispatched_at is None
+
+
+async def test_concurrent_checkbox_creator_checks_use_shared_locks(database, monkeypatch):
+    original = service.actor_for
+    both_checked = asyncio.Event()
+    checks = 0
+
+    async def wait_for_both(session, actor, field=None):
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            both_checked.set()
+        await asyncio.wait_for(both_checked.wait(), 5)
+        return await original(session, actor, field)
+
+    monkeypatch.setattr(service, "actor_for", wait_for_both)
+
+    async def check_creator():
+        async with database() as session:
+            creator = await service.creator_for_operation(session, 1, "sale")
+            assert creator.id == 1
+
+    await asyncio.wait_for(asyncio.gather(check_creator(), check_creator()), 10)
 
 
 async def test_selected_checkbox_flagoff_rejects_unbound_new_money(database,flags,monkeypatch):

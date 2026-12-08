@@ -1,7 +1,6 @@
 """Admin cancellation through migrated PostgreSQL and the fake Mono transport."""
 
 import asyncio
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -27,14 +26,14 @@ from tests.test_shop_online_payment_integration import online, prepared, start
 from tests.test_shop_payment_resume_integration import create_order
 
 pytestmark = pytest.mark.anyio
-ADMIN = SimpleNamespace(id=1)
 
 
 async def cancellation(database, order_id, revision=None, key=None):
     async with database() as session:
+        admin = await session.get(AdminUser, 1)
         if revision is None:
-            return await cancel.read(session, ADMIN, order_id)
-        return await cancel.cancel(session, ADMIN, order_id,
+            return await cancel.read(session, admin, order_id)
+        return await cancel.cancel(session, admin, order_id,
             OnlinePaymentCancellationCommand(expected_revision=revision), key or str(uuid4()))
 
 
@@ -217,7 +216,9 @@ async def test_admin_http_contract_rejects_missing_inventory_permission(
         response = await client.post(url, headers={"Idempotency-Key": str(uuid4())}, json={"expected_revision": 1})
         assert response.status_code == 403 and response.headers["cache-control"] == "no-store"
         assert await stock(database, product_id, order_id) == (4, 1, "pending", 0)
-        app.dependency_overrides[get_current_admin_user] = lambda: ADMIN
+        async with database() as session:
+            admin = await session.get(AdminUser, 1)
+        app.dependency_overrides[get_current_admin_user] = lambda: admin
         read = await client.get(url)
         assert read.status_code == 200 and read.json()["status"] == "available"
         done = await client.post(url, headers={"Idempotency-Key": str(uuid4())},

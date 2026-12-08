@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -14,11 +15,13 @@ from app.core.security import decode_token
 from app.dependencies.auth import _resolve_admin, get_current_master
 from app.models.admin_user import AdminUser
 from app.services.auth import ADMIN_ACCESS_SCOPE, ADMIN_REFRESH_SCOPE, AuthService
+from app.services.sales_access import current_admin_actor, load_active_poller_operator
 from app.utils.customer_sessions import customer_token_allowed, issue_customer_token
 
 
 async def call_auth_me(*, current_user, session):
-    return await auth_routes.me(response=Response(), current_user=current_user, session=session)
+    request = Request({"type": "http", "method": "GET", "headers": []})
+    return await auth_routes.me(request=request, response=Response(), current_user=current_user, session=session)
 
 
 class FakeSession:
@@ -32,19 +35,33 @@ class FakeSession:
             return self.user
         return None
 
+    async def scalar(self, statement):  # noqa: ANN001
+        return self.user
+
     async def execute(self, statement):  # noqa: ANN001
         self.statements.append(statement)
         return SimpleNamespace(scalar_one_or_none=lambda: self.master)
 
 
-def current_user(*, is_superuser: bool = False, can_post_inventory: bool = False, can_record_sales: bool = False, can_manage_shipments: bool = False, can_fiscalize_sales: bool = False, can_fiscalize_returns: bool = False, can_manage_fiscal_settings: bool = False) -> SimpleNamespace:
+class RefreshingAdminSession:
+    def __init__(self, user: SimpleNamespace) -> None:
+        self.user = user
+
+    async def scalar(self, statement):  # noqa: ANN001
+        self.user.session_version += 1
+        return self.user
+
+
+def current_user(*, is_superuser: bool = False, can_post_inventory: bool = False, can_accept_qr_payments: bool = False, can_record_sales: bool = False, can_manage_shipments: bool = False, can_fiscalize_sales: bool = False, can_fiscalize_returns: bool = False, can_manage_fiscal_settings: bool = False) -> SimpleNamespace:
     now = datetime.now(UTC)
     return SimpleNamespace(
         id=42,
+        session_version=0,
         email="admin@example.com",
         is_active=True,
         is_superuser=is_superuser,
         can_post_inventory=can_post_inventory,
+        can_accept_qr_payments=can_accept_qr_payments,
         can_record_sales=can_record_sales,
         can_manage_shipments=can_manage_shipments,
         can_fiscalize_sales=can_fiscalize_sales,
@@ -98,9 +115,44 @@ async def test_backoffice_rejects_jwt_without_admin_scope() -> None:
 
 
 @pytest.mark.anyio
+async def test_live_admin_guard_compares_snapshot_before_refreshing_orm_row() -> None:
+    actor = current_user()
+    actor.session_version = 0
+
+    with pytest.raises(HTTPException) as exc_info:
+        await current_admin_actor(RefreshingAdminSession(actor), actor)
+
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.anyio
+async def test_poller_operator_snapshot_uses_current_active_permissions() -> None:
+    actor = current_user(can_record_sales=True, can_accept_qr_payments=True)
+
+    snapshot = await load_active_poller_operator(FakeSession(actor), actor.id)
+
+    assert snapshot.id == actor.id
+    assert snapshot.session_version == actor.session_version
+    assert snapshot.is_active and snapshot.can_record_sales and snapshot.can_accept_qr_payments
+    with pytest.raises(FrozenInstanceError):
+        snapshot.can_record_sales = False  # type: ignore[misc]
+
+
+@pytest.mark.anyio
+async def test_poller_operator_snapshot_rejects_inactive_operator() -> None:
+    actor = current_user(can_record_sales=True, can_accept_qr_payments=True)
+    actor.is_active = False
+
+    with pytest.raises(HTTPException) as exc_info:
+        await load_active_poller_operator(FakeSession(actor), actor.id)
+
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.anyio
 async def test_get_current_master_allows_inactive_linked_master() -> None:
     master = SimpleNamespace(id=7, is_active=False)
-    session = FakeSession(None, master=master)
+    session = FakeSession(current_user(), master=master)
 
     resolved = await get_current_master(current_user=SimpleNamespace(id=42), session=session)
 
@@ -113,7 +165,7 @@ async def test_get_current_master_allows_inactive_linked_master() -> None:
 @pytest.mark.anyio
 async def test_get_current_master_rejects_unlinked_user() -> None:
     with pytest.raises(HTTPException) as exc_info:
-        await get_current_master(current_user=SimpleNamespace(id=42), session=FakeSession(None))
+        await get_current_master(current_user=current_user(), session=FakeSession(current_user()))
 
     assert exc_info.value.status_code == 403
 

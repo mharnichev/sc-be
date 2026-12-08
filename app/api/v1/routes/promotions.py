@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_current_admin_user, require_live_superuser
 from app.dependencies.common import PaginationDep, parse_optional_bool_query
 from app.models.admin_user import AdminUser
 from app.models.booking import BaseService, Master
@@ -25,9 +25,8 @@ promotion_response_options = (
 )
 
 
-def ensure_superuser(current_user: AdminUser) -> None:
-    if not current_user.is_superuser:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admins can manage promotions")
+async def ensure_superuser(current_user: AdminUser, session: AsyncSession) -> None:
+    await require_live_superuser(session, current_user)
 
 
 async def get_promotion_for_response(session: AsyncSession, promotion_id: int) -> Promotion:
@@ -106,7 +105,7 @@ async def list_promotions(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[PromotionResponse]:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     parsed_is_active = parse_optional_bool_query(is_active, "is_active")
     stmt = (
         select(Promotion)
@@ -139,7 +138,7 @@ async def create_promotion(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> PromotionResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     await service.ensure_unique_code(session, payload.code)
     data, scope_data = split_scope_data(payload.model_dump())
     promotion = Promotion()
@@ -156,7 +155,7 @@ async def get_promotion(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> PromotionResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     promotion = await get_promotion_for_response(session, promotion_id)
     return PromotionResponse.model_validate(promotion)
 
@@ -168,7 +167,7 @@ async def update_promotion(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> PromotionResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     promotion = await get_promotion_for_response(session, promotion_id)
     data = payload.model_dump(exclude_unset=True)
     if promotion.recipient_offer_only and data.get("recipient_offer_only") is False:
@@ -189,7 +188,7 @@ async def delete_promotion(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     promotion = await repo.get(session, promotion_id)
     if promotion is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Promotion not found")

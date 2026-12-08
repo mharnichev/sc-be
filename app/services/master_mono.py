@@ -4,7 +4,6 @@ import logging
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -38,8 +37,8 @@ async def lock_invoice_reconciliation(session, order_id):
 
 
 async def actor_order(session, actor, order_id, *, lock=False, manager=False, check_test=True):
-    actor = await session.scalar(select(AdminUser).where(AdminUser.id == actor.id).with_for_update(read=True).execution_options(populate_existing=True))
-    if not actor or not actor.is_active or not (actor.is_superuser or (actor.can_manage_fiscal_settings if manager else actor.can_record_sales and actor.can_accept_qr_payments)):
+    actor = await sales_access.current_admin_actor(session, actor)
+    if not (actor.is_superuser or (actor.can_manage_fiscal_settings if manager else actor.can_record_sales and actor.can_accept_qr_payments)):
         raise HTTPException(403, "Sales and QR payment permissions required")
     order = await local_sales.load(session, order_id, lock=lock)
     if manager:
@@ -489,11 +488,12 @@ async def verify_candidate(session, actor, order_id, payload, raw_key):
 
     actor_id = actor.id
     try:
-        await actor_order(session, actor, order_id)
+        actor, _ = await actor_order(session, actor, order_id)
+        actor_snapshot = sales_access.snapshot_admin_actor(actor)
         await session.rollback()
         # Acquire the same reconciliation lock used by manager recovery and audited closure.
         await lock_invoice_reconciliation(session, order_id)
-        order, request = await candidate_order(session, SimpleNamespace(id=actor_id), order_id)
+        order, request = await candidate_order(session, actor_snapshot, order_id)
         candidate = await session.get(MasterMonoCreateCandidate, request.id)
         if not candidate:
             fail("master_mono_candidate_required", "The original invoice response is unavailable")
@@ -523,7 +523,7 @@ async def verify_candidate(session, actor, order_id, payload, raw_key):
             fail("master_mono_candidate_unavailable", "Could not verify the original invoice", status=503)
 
         order, request = await candidate_order(
-            session, SimpleNamespace(id=actor_id), order_id, lock=True, check_test=False,
+            session, actor_snapshot, order_id, lock=True, check_test=False,
         )
         await require_candidate_eligibility(session, order)
         if request.id != request_id or order.revision != payload.expected_revision or order.__dict__.get("master_mono_binding"):
@@ -571,6 +571,7 @@ async def start(session, actor, order_id, payload, raw_key):
     from app.services.monobank_provider import invoice_payload, MonobankError
     try:
         actor, order = await actor_order(session, actor, order_id, lock=True)
+        actor_snapshot = sales_access.snapshot_admin_actor(actor)
         provider = guard(session, order.__dict__.get("master_mono_binding") or order.__dict__.get("master_mono_create_request"))
         if order.simulation:
             fail("legacy_simulation", "Historical simulated sales cannot be charged")
@@ -618,7 +619,7 @@ async def start(session, actor, order_id, payload, raw_key):
             async def before_dispatch():
                 nonlocal stage
                 stage = "before_dispatch"
-                _, current = await actor_order(session, SimpleNamespace(id=actor_id), order_id, lock=True)
+                _, current = await actor_order(session, actor_snapshot, order_id, lock=True)
                 current_request = current.__dict__.get("master_mono_create_request")
                 guard(session, current_request, create=True)
                 if (not current_request or current_request.id != request_id
@@ -645,10 +646,10 @@ async def start(session, actor, order_id, payload, raw_key):
                 if proof.get("payment_url_source") == MASTER_PAYMENT_URL_SOURCE:
                     stage = "capture_create_response"
                     if not await capture_candidate(session, order_id, request_id, proof):
-                        _, archived = await actor_order(session, SimpleNamespace(id=actor_id), order_id)
+                        _, archived = await actor_order(session, actor_snapshot, order_id)
                         return view(session, archived)
                     stage = "create_url_verification"
-                    return await verify_candidate(session, SimpleNamespace(id=actor_id), order_id,
+                    return await verify_candidate(session, actor_snapshot, order_id,
                         MasterMonoCommand(expected_revision=dispatch_revision), raw_key)
             stage = "create_url_verification" if invoice_candidate is not None else "binding_proof"
             request = await session.get(CreateRequest, request_id)
@@ -687,7 +688,7 @@ async def start(session, actor, order_id, payload, raw_key):
                 diagnostic["http_status"], diagnostic["provider_code"], url_rejection,
             )
             await session.rollback()
-            _, order = await actor_order(session, SimpleNamespace(id=actor_id), order_id, lock=True)
+            _, order = await actor_order(session, actor_snapshot, order_id, lock=True)
             result = view(session, order)
             await project_candidate_action(session, order, result)
             intent = await claim_intent(session, key, request_hash)
@@ -699,7 +700,7 @@ async def start(session, actor, order_id, payload, raw_key):
             intent.response_json = {**command_snapshot(result), "dispatch_failure": diagnostic}
             await session.commit()
             return result
-        _, order = await actor_order(session, SimpleNamespace(id=actor_id), order_id, lock=True)
+        _, order = await actor_order(session, actor_snapshot, order_id, lock=True)
         if not order.__dict__.get("master_mono_binding"):
             request = await session.get(CreateRequest, request_id)
             guard(session, request)
@@ -720,6 +721,7 @@ async def recover(session, actor, order_id, payload, raw_key):
 
     try:
         actor, order = await actor_order(session, actor, order_id, lock=True, manager=True)
+        actor_snapshot = sales_access.snapshot_admin_actor(actor)
         actor_id = actor.id
         if order.status == OrderStatus.cancelled:
             fail("master_mono_sale_closed", "This sale has been closed")
@@ -761,7 +763,7 @@ async def recover(session, actor, order_id, payload, raw_key):
             # Inspection does not supply a URL. Never let concurrent recovery
             # replace the in-flight create response with a synthesized payable link.
             fail("master_mono_recovery_url_required", "The bank status does not establish the payment page URL")
-        _, order = await actor_order(session, SimpleNamespace(id=actor_id), order_id, lock=True, manager=True)
+        _, order = await actor_order(session, actor_snapshot, order_id, lock=True, manager=True)
         guard(session, request)
         binding = order.__dict__.get("master_mono_binding")
         replay = await previous(session, key, request_hash)
@@ -832,6 +834,7 @@ async def refresh_archived(session, actor, order_id):
     from app.services.order_archive_payments import is_owner_archived
 
     actor, order = await actor_order(session, actor, order_id)
+    actor_snapshot = sales_access.snapshot_admin_actor(actor)
     request = order.master_mono_create_request
     if not request or order.payments or not await is_owner_archived(session, order):
         return
@@ -848,7 +851,7 @@ async def refresh_archived(session, actor, order_id):
     if proof["status"] != "success":
         return
 
-    actor, order = await actor_order(session, SimpleNamespace(id=actor_id), order_id, lock=True)
+    actor, order = await actor_order(session, actor_snapshot, order_id, lock=True)
     if order.payments or not await is_owner_archived(session, order):
         return
     request = order.master_mono_create_request
@@ -882,6 +885,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
     from app.services.monobank_provider import MonobankError
     try:
         actor, order = await actor_order(session, actor, order_id)
+        actor_snapshot = sales_access.snapshot_admin_actor(actor)
         actor_id = actor.id
         binding = order.__dict__.get("master_mono_binding")
         if not binding:
@@ -890,10 +894,10 @@ async def refresh(session, actor, order_id, payload, raw_key):
         if captured:
             await session.rollback()
             await lock_invoice_reconciliation(session, order_id)
-            actor, order = await actor_order(session, SimpleNamespace(id=actor_id), order_id)
+            actor, order = await actor_order(session, actor_snapshot, order_id)
             binding = order.master_mono_binding
         request = order.__dict__.get("master_mono_create_request")
-        key = operation_key(raw_key, f"master-mono-refresh:{actor.id}:{order_id}")
+        key = operation_key(raw_key, f"master-mono-refresh:{actor_id}:{order_id}")
         request_hash = digest(payload.model_dump(mode="json"))
         replay = await previous(session, key, request_hash)
         if replay:
@@ -923,7 +927,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
                 fiscal_proof = await provider.get_fiscal_checks(invoice_id)
         except MonobankError as error:
             status = error.code
-        actor, order = await actor_order(session, SimpleNamespace(id=actor_id), order_id, lock=True, check_test=not captured)
+        actor, order = await actor_order(session, actor_snapshot, order_id, lock=True, check_test=not captured)
         binding = order.master_mono_binding
         replay = await previous(session, key, request_hash)
         if replay:

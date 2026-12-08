@@ -4,6 +4,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
+from app.models.admin_user import AdminUser
 from app.models.booking_funnel import BookingFunnelEvent as Event, BookingFunnelEventType as Type
 from app.services.booking_no_slots import BookingNoSlotsService
 
@@ -144,6 +145,25 @@ async def test_unknown_master_and_date_preserve_historical_evidence(db):
 async def test_detail_route_passes_inclusive_kyiv_dst_bounds(monkeypatch):
     from types import SimpleNamespace
     from app.api.v1.routes.statistics import get_admin_booking_no_slots
+
+    current_user = SimpleNamespace(id=19, session_version=0, is_active=True, is_superuser=True)
+
+    class CurrentAdminSession:
+        async def scalar(self, statement):
+            descriptions = getattr(statement, 'column_descriptions', [])
+            entity = descriptions[0].get('entity') if descriptions else None
+            if entity is not AdminUser:
+                return None
+            params = statement.compile().params
+            if (
+                current_user.id != params.get('id_1')
+                or current_user.session_version != params.get('session_version_1')
+                or not current_user.is_active
+            ):
+                return None
+            return current_user
+
+    session = CurrentAdminSession()
     captured = {}
     async def details(self, session, **kwargs):
         captured.update(kwargs)
@@ -152,7 +172,7 @@ async def test_detail_route_passes_inclusive_kyiv_dst_bounds(monkeypatch):
     result = await get_admin_booking_no_slots(
         date_from=date(2026, 3, 28), date_to=date(2026, 3, 29), master_id=7,
         unknown_master=False, unattributed=False, attempt_id=None, offset=0, limit=20, snapshot_id=42,
-        current_user=SimpleNamespace(is_superuser=True), session=None,
+        current_user=current_user, session=session,
     )
     assert result == 'result' and captured['snapshot_id'] == 42
     assert captured['start'].astimezone(timezone.utc) == datetime(2026, 3, 27, 22, tzinfo=timezone.utc)

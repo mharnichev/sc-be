@@ -50,12 +50,10 @@ def permitted(actor, *, settings_permission=False, kind='sale', permission=None,
 
 
 async def require(session, actor, *, settings_permission=False, mutation=True, reconcile=False, kind='sale', permission=None, any_read=False):
-    # A fresh locked row also serializes revocation against each accepted command.
-    current = (await session.execute(select(AdminUser).where(AdminUser.id == actor.id)
-        .with_for_update(read=True).execution_options(populate_existing=True))).scalar_one_or_none()
-    from app.services.sales_access import deny_master
-    if current:
-        await deny_master(session, current)
+    # Compare the live row with the JWT snapshot before locking permissions in.
+    from app.services.sales_access import current_admin_actor, deny_master
+    current = await current_admin_actor(session, actor)
+    await deny_master(session, actor)
     if not permitted(current, settings_permission=settings_permission, kind=kind, permission=permission, any_read=any_read):
         raise HTTPException(403, 'Fiscal settings permission required' if settings_permission else 'Fiscal sales permission required')
     if mutation:
@@ -91,9 +89,9 @@ def register_data(register):
 
 
 async def readiness(session, actor):
-    from app.services.sales_access import deny_master
+    from app.services.sales_access import current_admin_actor, deny_master
+    current = await current_admin_actor(session, actor)
     await deny_master(session, actor)
-    current = (await session.scalars(select(AdminUser).where(AdminUser.id == actor.id).execution_options(populate_existing=True))).one_or_none()
     if not (permitted(current, any_read=True)):
         raise HTTPException(403, 'Fiscal permission required')
     reasons = [] if available(session) else ['mock_fiscal_disabled']

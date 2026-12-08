@@ -14,7 +14,14 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import AsyncSessionLocal, get_db_session
 from app.core.security import get_password_hash
-from app.dependencies.auth import get_current_admin_user, get_current_master, get_optional_admin_user
+from app.dependencies.auth import (
+    get_current_admin_user,
+    get_current_master,
+    get_live_admin_user,
+    get_optional_admin_user,
+    get_superuser,
+    require_live_superuser,
+)
 from app.models.admin_user import AdminUser
 from app.models.booking import (
     BarberService,
@@ -84,6 +91,7 @@ from app.services.uploads import delete_upload_file, save_image_upload
 from app.services.waitlist_offers import FreedBookingSlot, offer_freed_booking_slot
 from app.models.booking_recovery import BookingRecoveryEventType
 from app.services.booking_recovery_analytics import booking_recovery_analytics_service
+from app.services.browser_access_tokens import AdminPrincipal
 
 public_router = APIRouter()
 backoffice_router = APIRouter()
@@ -356,9 +364,8 @@ def is_public_barber_service_active(service: BarberService) -> bool:
     )
 
 
-def ensure_superuser(current_user: AdminUser) -> None:
-    if not current_user.is_superuser:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only superusers can manage booking settings")
+async def ensure_superuser(current_user: AdminUser | AdminPrincipal, session: AsyncSession) -> None:
+    await require_live_superuser(session, current_user)
 
 
 async def set_master_login(
@@ -371,8 +378,19 @@ async def set_master_login(
         return
     if account.is_active != enabled:
         account.is_active = enabled
-        if not enabled:
-            account.session_version = (account.session_version or 0) + 1
+        account.session_version = (account.session_version or 0) + 1
+
+
+async def bump_master_link_session_version(session: AsyncSession, user_id: int) -> None:
+    account = await session.scalar(
+        select(AdminUser)
+        .where(AdminUser.id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if account is None or account.is_superuser:
+        raise HTTPException(409, "Master requires a separate barber login")
+    account.session_version = (account.session_version or 0) + 1
 
 
 def barber_booking_response(booking: Booking) -> BookingBackofficeResponse:
@@ -1397,7 +1415,7 @@ async def admin_list_masters(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[MasterBackofficeResponse]:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     stmt = (
         select(Master)
         .options(*master_response_options(include_login=True))
@@ -1418,7 +1436,7 @@ async def admin_create_master(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterBackofficeResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     if payload.password and payload.admin_user_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1444,10 +1462,12 @@ async def admin_create_master(
         session.add(admin_user)
         await session.flush()
         payload.admin_user_id = admin_user.id
+    elif payload.admin_user_id is not None:
+        if payload.login_enabled is not None:
+            await set_master_login(session, payload.admin_user_id, enabled=payload.login_enabled)
+        await bump_master_link_session_version(session, payload.admin_user_id)
     elif payload.login_enabled is not None:
-        if payload.admin_user_id is None:
-            raise HTTPException(409, "Master has no linked login")
-        await set_master_login(session, payload.admin_user_id, enabled=payload.login_enabled)
+        raise HTTPException(409, "Master has no linked login")
     await ensure_booking_redirect_master_valid(
         session,
         source_master_id=None,
@@ -1476,7 +1496,7 @@ async def admin_update_master(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterBackofficeResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     stmt = (
         select(Master)
         .options(*master_response_options(include_login=True))
@@ -1490,6 +1510,8 @@ async def admin_update_master(
     new_user_id = data.get("admin_user_id", old_user_id)
     if new_user_id != old_user_id and old_user_id is not None:
         await set_master_login(session, old_user_id, enabled=False, detaching=True)
+    if new_user_id != old_user_id and new_user_id is not None:
+        await bump_master_link_session_version(session, new_user_id)
     if payload.login_enabled is not None:
         if new_user_id is None:
             raise HTTPException(409, "Master has no linked login")
@@ -1536,7 +1558,7 @@ async def admin_upload_master_photo(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterBackofficeResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     master = await master_repo.get(session, master_id)
     if not master:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Master not found")
@@ -1570,7 +1592,7 @@ async def admin_upload_master_avatar(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterBackofficeResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     master = await master_repo.get(session, master_id)
     if not master:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Master not found")
@@ -1604,7 +1626,7 @@ async def admin_upload_master_passport_photo(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterBackofficeResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     if file.content_type != "image/webp" or not (file.filename or "").lower().endswith(".webp"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1643,7 +1665,7 @@ async def admin_delete_master(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     try:
         if isinstance(session, AsyncSession):
             master = await session.get(Master, master_id, with_for_update=True, populate_existing=True)
@@ -1680,7 +1702,7 @@ async def admin_list_base_services(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[BaseServiceResponse]:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     stmt = select(BaseService).order_by(BaseService.id.asc())
     items = (await session.execute(stmt)).scalars().all()
     return [BaseServiceResponse.model_validate(item) for item in items]
@@ -1692,7 +1714,7 @@ async def admin_create_base_service(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BaseServiceResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     item = BaseService(**sync_service_text_data(payload.model_dump()))
     session.add(item)
     await session.commit()
@@ -1706,7 +1728,7 @@ async def admin_get_base_service(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BaseServiceResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     item = await base_service_repo.get(session, service_id)
     if not item:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
@@ -1720,7 +1742,7 @@ async def admin_update_base_service(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BaseServiceResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     item = await base_service_repo.get(session, service_id)
     if not item:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
@@ -1734,7 +1756,7 @@ async def admin_delete_base_service(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     item = await base_service_repo.get(session, service_id)
     if not item:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
@@ -1855,7 +1877,7 @@ async def admin_sync_default_barber_services(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> SyncDefaultServicesResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     await ensure_master_exists(session, barber_id)
     created_count = await service.sync_default_services_for_barber(session, barber_id)
     await session.commit()
@@ -1869,7 +1891,7 @@ async def admin_list_bookings(
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
     booking_status: BookingStatus | None = Query(default=None, alias="status"),
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_live_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[BookingBackofficeResponse]:
     ownership_filter = None
@@ -1907,7 +1929,7 @@ async def admin_create_booking(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BookingBackofficeResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     create_kwargs = {
         "allow_past": True,
         "allow_private_promotions": True,
@@ -1937,7 +1959,7 @@ async def admin_create_booking(
 @backoffice_router.get("/bookings/{booking_id}", response_model=BookingBackofficeResponse)
 async def admin_get_booking(
     booking_id: int,
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_live_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BookingBackofficeResponse:
     booking = (await session.execute(
@@ -1959,7 +1981,7 @@ async def admin_get_booking(
 async def admin_update_booking_status(
     booking_id: int,
     payload: BookingStatusUpdate,
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_live_admin_user),
     session: AsyncSession = Depends(get_db_session),
     background_tasks: BackgroundTasks = None,
 ) -> BookingBackofficeResponse:
@@ -2009,7 +2031,7 @@ async def admin_update_booking_status(
 async def admin_update_booking(
     booking_id: int,
     payload: AdminBookingUpdate,
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_live_admin_user),
     session: AsyncSession = Depends(get_db_session),
     background_tasks: BackgroundTasks = None,
 ) -> BookingBackofficeResponse:
@@ -2150,7 +2172,7 @@ async def admin_update_booking(
 @backoffice_router.delete("/bookings/{booking_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def admin_delete_booking(
     booking_id: int,
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_live_admin_user),
     session: AsyncSession = Depends(get_db_session),
     background_tasks: BackgroundTasks = None,
 ) -> None:
@@ -2185,7 +2207,7 @@ async def admin_list_availability(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterAvailabilityWindowResponse]:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     start_at, end_at = service.ensure_valid_interval(date_from, date_to)
     stmt = (
         select(MasterAvailabilityWindow)
@@ -2210,7 +2232,7 @@ async def admin_list_calendar_holds(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[CalendarHoldResponse]:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     start_at, end_at = ensure_bounded_calendar_range(date_from, date_to)
     calendar_master_id = await resolve_backoffice_calendar_master_id(session, master_id)
     holds = await service.list_active_waitlist_holds(
@@ -2228,10 +2250,9 @@ async def admin_list_calendar_bookings(
     date_to: datetime = Query(),
     master_id: int | None = Query(default=None),
     booking_status: BookingStatus | None = Query(default=None, alias="status"),
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[BookingBackofficeResponse]:
-    ensure_superuser(current_user)
     start_at, end_at = ensure_bounded_calendar_range(date_from, date_to)
     calendar_master_id = await resolve_backoffice_calendar_master_id(session, master_id)
     stmt = (
@@ -2256,7 +2277,7 @@ async def admin_list_calendar_time_blocks(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterTimeBlockResponse]:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     start_at, end_at = ensure_bounded_calendar_range(date_from, date_to)
     calendar_master_id = await resolve_backoffice_calendar_master_id(session, master_id)
     stmt = (
@@ -2280,7 +2301,7 @@ async def admin_create_availability_days(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterAvailabilityWindowResponse]:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     master = await session.get(Master, payload.master_id)
     if not master:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Master not found")
@@ -2299,7 +2320,7 @@ async def admin_create_availability_window(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterAvailabilityWindowResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     master = await session.get(Master, payload.master_id)
     if not master:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Master not found")
@@ -2314,7 +2335,7 @@ async def admin_delete_availability_window(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     window = await session.get(MasterAvailabilityWindow, window_id)
     if not window:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Availability window not found")
@@ -2330,7 +2351,7 @@ async def admin_list_time_blocks(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[MasterTimeBlockResponse]:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     stmt = select(MasterTimeBlock).order_by(MasterTimeBlock.start_at.asc())
     if master_id is not None:
         master_id = await resolve_backoffice_calendar_master_id(session, master_id)
@@ -2359,7 +2380,7 @@ async def admin_create_time_block(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterTimeBlockResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     master = await session.get(Master, payload.master_id)
     if not master:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Master not found")
@@ -2375,7 +2396,7 @@ async def admin_update_time_block(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterTimeBlockResponse:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     block = await session.get(MasterTimeBlock, block_id)
     if not block:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Time block not found")
@@ -2407,7 +2428,7 @@ async def admin_delete_time_block(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
-    ensure_superuser(current_user)
+    await ensure_superuser(current_user, session)
     block = await session.get(MasterTimeBlock, block_id)
     if not block:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Time block not found")

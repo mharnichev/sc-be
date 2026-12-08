@@ -30,10 +30,8 @@ def fail(code, status=409):
 
 
 async def authorize(session, actor, *, management=True):
-    current = await session.scalar(select(AdminUser).where(AdminUser.id == actor.id)
-        .with_for_update(read=True).execution_options(populate_existing=True))
-    if not current or not current.is_active:
-        fail('access_denied', 403)
+    from app.services.sales_access import current_admin_actor
+    current = await current_admin_actor(session, actor)
     if management:
         if not current.is_superuser:
             fail('access_denied', 403)

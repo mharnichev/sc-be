@@ -57,7 +57,12 @@ async def test_committed_handover_replays_after_freshness_expires_without_bank_r
         await session.commit()
         with pytest.raises(HTTPException) as denied:
             await local_sales.command(session, actor, identifier, payload, key, handover=True)
-        assert denied.value.status_code == 403
+        assert denied.value.status_code == 401
+    async with database() as session:
+        fresh_actor = await session.get(AdminUser, 2)
+        with pytest.raises(HTTPException) as denied_without_permission:
+            await local_sales.command(session, fresh_actor, identifier, payload, key, handover=True)
+        assert denied_without_permission.value.status_code == 403
 
 
 @pytest.fixture(scope="module")
