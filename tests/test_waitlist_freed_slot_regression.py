@@ -1,7 +1,7 @@
 """Freed-slot snapshots must never advertise occupied time or duplicate a hold."""
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import BackgroundTasks, HTTPException
@@ -134,7 +134,7 @@ async def test_closed_availability_is_a_stale_snapshot():
 async def test_edit_routes_schedule_only_after_successful_commit(monkeypatch, admin, offset, commit_fails):
     from app.api.v1.routes import bookings as routes
     from app.models.booking import BookingStatus
-    from app.schemas.booking import AdminBookingUpdate, BookingUpdate
+    from app.schemas.booking import AdminBookingUpdate, BookingBackofficeResponse, BookingUpdate
 
     booking = SimpleNamespace(id=42, master_id=7, redirected_from_master_id=None,
                               status=BookingStatus.confirmed, start_at=START,
@@ -153,7 +153,15 @@ async def test_edit_routes_schedule_only_after_successful_commit(monkeypatch, ad
     for name in ('ensure_booking_within_availability', 'ensure_slot_available'):
         monkeypatch.setattr(routes.service, name, AsyncMock())
     monkeypatch.setattr(routes.service.promotion_service, 'revalidate_first_visit_booking', AsyncMock())
-    monkeypatch.setattr(routes, 'BookingBackofficeResponse', SimpleNamespace(model_validate=lambda b: b))
+    response_model = BookingBackofficeResponse.model_construct(
+        customer=SimpleNamespace(id=99, phone="+380500000099", email="customer@example.com"),
+        customer_id=99,
+        customer_email="customer@example.com",
+    )
+    validate_response = Mock(return_value=response_model)
+    monkeypatch.setattr(
+        routes, 'BookingBackofficeResponse', SimpleNamespace(model_validate=validate_response),
+    )
     payload_type = AdminBookingUpdate if admin else BookingUpdate
     kwargs = dict(booking_id=42, session=session, background_tasks=tasks,
                   payload=payload_type(start_at=START + timedelta(minutes=offset),
@@ -168,11 +176,21 @@ async def test_edit_routes_schedule_only_after_successful_commit(monkeypatch, ad
         with pytest.raises(RuntimeError, match='synthetic commit failure'):
             await route(**kwargs)
         assert tasks.tasks == []
+        validate_response.assert_not_called()
     else:
-        await route(**kwargs)
+        response = await route(**kwargs)
         assert len(tasks.tasks) == (1 if offset else 0)
         if offset:
             assert tasks.tasks[0].args[0] == FreedBookingSlot(7, START, START + timedelta(minutes=30), 42, 7)
+        validate_response.assert_called_once_with(booking)
+        if admin:
+            assert response.customer_id == 99
+            assert response.customer is not None
+            assert response.customer_email == "customer@example.com"
+        else:
+            assert response.customer is None
+            assert response.customer_id is None
+            assert response.customer_email is None
     routes.service.ensure_slot_available.assert_awaited_once_with(
         session, 7, START + timedelta(minutes=offset), START + timedelta(minutes=60 + offset),
         exclude_booking_id=42,
