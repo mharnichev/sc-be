@@ -139,6 +139,8 @@ async def test_delete_archives_completed_visits_and_enforces_ownership(database,
     session, adapter, booking = database
     owner_master = session.get(Master, 1) if owner == 1 else Master(id=2, admin_user_id=102, full_name="Other")
     owner_master.admin_user_id = 101 if owner == 1 else 102
+    admin = session.get(AdminUser, owner_master.admin_user_id)
+    admin.is_superuser = superuser
     if owner == 2:
         session.add(owner_master)
     session.commit()

@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from app.api.v1.routes import bookings as routes
 from app.core.database import get_db_session
 from app.dependencies.auth import get_current_admin_user, get_current_master
+from app.models.admin_user import AdminUser
 from app.models.booking import BarberService, Booking, BookingServiceItem, BookingStatus, Master
 from app.models.customer import Customer
 
@@ -50,7 +51,9 @@ async def read_detail(booking, *, path="/masters/me/bookings/41", master=None, s
     results = [Mock(scalar_one_or_none=Mock(return_value=booking))]
     if not superuser and path == "/bookings/41":
         results.append(Mock(scalar_one_or_none=Mock(return_value=master)))
-    session = SimpleNamespace(execute=AsyncMock(side_effect=results), commit=AsyncMock(),
+    admin = AdminUser(id=101, email="admin@example.test", hashed_password="unused", is_active=True,
+                      is_superuser=superuser, session_version=0)
+    session = SimpleNamespace(execute=AsyncMock(side_effect=results), scalar=AsyncMock(return_value=admin), commit=AsyncMock(),
                               flush=AsyncMock(), add=Mock(), delete=AsyncMock())
     app = FastAPI()
     app.include_router(routes.backoffice_router)
@@ -60,7 +63,7 @@ async def read_detail(booking, *, path="/masters/me/bookings/41", master=None, s
 
     app.dependency_overrides[get_db_session] = database
     app.dependency_overrides[get_current_master] = lambda: master
-    app.dependency_overrides[get_current_admin_user] = lambda: SimpleNamespace(id=101, is_superuser=superuser)
+    app.dependency_overrides[get_current_admin_user] = lambda: admin
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get(path)
     session.commit.assert_not_awaited()

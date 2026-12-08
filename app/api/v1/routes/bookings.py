@@ -14,7 +14,14 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import AsyncSessionLocal, get_db_session
 from app.core.security import get_password_hash
-from app.dependencies.auth import get_current_admin_user, get_current_master, get_optional_admin_user, require_live_superuser
+from app.dependencies.auth import (
+    get_current_admin_user,
+    get_current_master,
+    get_live_admin_user,
+    get_optional_admin_user,
+    get_superuser,
+    require_live_superuser,
+)
 from app.models.admin_user import AdminUser
 from app.models.booking import (
     BarberService,
@@ -1884,7 +1891,7 @@ async def admin_list_bookings(
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
     booking_status: BookingStatus | None = Query(default=None, alias="status"),
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_live_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[BookingBackofficeResponse]:
     ownership_filter = None
@@ -1952,7 +1959,7 @@ async def admin_create_booking(
 @backoffice_router.get("/bookings/{booking_id}", response_model=BookingBackofficeResponse)
 async def admin_get_booking(
     booking_id: int,
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_live_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BookingBackofficeResponse:
     booking = (await session.execute(
@@ -1974,7 +1981,7 @@ async def admin_get_booking(
 async def admin_update_booking_status(
     booking_id: int,
     payload: BookingStatusUpdate,
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_live_admin_user),
     session: AsyncSession = Depends(get_db_session),
     background_tasks: BackgroundTasks = None,
 ) -> BookingBackofficeResponse:
@@ -2024,7 +2031,7 @@ async def admin_update_booking_status(
 async def admin_update_booking(
     booking_id: int,
     payload: AdminBookingUpdate,
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_live_admin_user),
     session: AsyncSession = Depends(get_db_session),
     background_tasks: BackgroundTasks = None,
 ) -> BookingBackofficeResponse:
@@ -2165,7 +2172,7 @@ async def admin_update_booking(
 @backoffice_router.delete("/bookings/{booking_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def admin_delete_booking(
     booking_id: int,
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_live_admin_user),
     session: AsyncSession = Depends(get_db_session),
     background_tasks: BackgroundTasks = None,
 ) -> None:
@@ -2243,10 +2250,9 @@ async def admin_list_calendar_bookings(
     date_to: datetime = Query(),
     master_id: int | None = Query(default=None),
     booking_status: BookingStatus | None = Query(default=None, alias="status"),
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[BookingBackofficeResponse]:
-    await ensure_superuser(current_user, session)
     start_at, end_at = ensure_bounded_calendar_range(date_from, date_to)
     calendar_master_id = await resolve_backoffice_calendar_master_id(session, master_id)
     stmt = (

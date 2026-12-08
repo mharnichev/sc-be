@@ -19,7 +19,8 @@ from app.utils.customer_sessions import customer_token_allowed, issue_customer_t
 
 
 async def call_auth_me(*, current_user, session):
-    return await auth_routes.me(response=Response(), current_user=current_user, session=session)
+    request = Request({"type": "http", "method": "GET", "headers": []})
+    return await auth_routes.me(request=request, response=Response(), current_user=current_user, session=session)
 
 
 class FakeSession:

@@ -601,8 +601,15 @@ async def load_live_admin_record(
             AdminUser.id == principal.id,
             AdminUser.is_active.is_(True),
             AdminUser.session_version == session_version(principal),
-        ).with_for_update().execution_options(populate_existing=True)
+        ).with_for_update(read=True).execution_options(populate_existing=True)
     )
     if user is None:
         raise _credentials_exception()
     return user
+
+
+async def get_live_admin_user(
+    principal: AdminUser | AdminPrincipal = Depends(get_current_admin_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> AdminUser:
+    return await load_live_admin_record(session, principal)

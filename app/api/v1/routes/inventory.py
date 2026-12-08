@@ -7,9 +7,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_backoffice_staff, get_catalog_manager, get_current_admin_user, get_inventory_poster, get_superuser
+from app.dependencies.auth import get_backoffice_staff, get_catalog_manager, get_current_admin_user, get_inventory_poster
 from app.dependencies.common import PaginationDep
 from app.models.admin_user import AdminUser
+from app.services.browser_access_tokens import AdminPrincipal
 from app.models.product import Product
 from app.models.order import ProcurementStatus
 from app.schemas.common import PaginatedResponse
@@ -41,6 +42,40 @@ from app.models.inventory import InventoryDocumentStatus, InventoryReceipt, Inve
 from sqlalchemy import func, select
 
 from app.services.catalog_assembly import loaded_relationship, product_image_urls
+from app.utils.customer_sessions import session_version
+
+
+async def _lock_inventory_permission_accounts(
+    user_id: int,
+    principal: AdminUser | AdminPrincipal = Depends(get_current_admin_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> AdminUser:
+    principal_id = principal.id
+    principal_version = session_version(principal)
+    account_ids = sorted({principal_id, user_id})
+    accounts = (
+        await session.scalars(
+            select(AdminUser)
+            .where(AdminUser.id.in_(account_ids))
+            .order_by(AdminUser.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    accounts_by_id = {account.id: account for account in accounts}
+    actor = accounts_by_id.get(principal_id)
+    if actor is None or not actor.is_active or session_version(actor) != principal_version:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
+        )
+    if not actor.is_superuser:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Superuser permission is required")
+    target = accounts_by_id.get(user_id)
+    if target is None:
+        raise _not_found("User not found")
+    return target
 
 
 def _inventory_product_response(
@@ -374,19 +409,9 @@ async def post_count(count_id: int, idempotency_key: IdempotencyKey, current_use
 async def update_inventory_permission(
     user_id: int,
     payload: InventoryPermissionUpdate,
-    current_user: AdminUser = Depends(get_superuser),
+    user: AdminUser = Depends(_lock_inventory_permission_accounts),
     session: AsyncSession = Depends(get_db_session),
 ) -> InventoryPermissionResponse:
-    if not current_user.is_superuser:
-        raise HTTPException(status_code=403, detail="Superuser permission is required")
-    user = await session.scalar(
-        select(AdminUser)
-        .where(AdminUser.id == user_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if user is None:
-        raise _not_found("User not found")
     if user.can_post_inventory != payload.can_post_inventory:
         user.can_post_inventory = payload.can_post_inventory
         user.session_version = (user.session_version or 0) + 1
