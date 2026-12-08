@@ -12,7 +12,12 @@ from sqlalchemy.orm import selectinload
 from app.core.database import get_db_session
 from app.core.config import settings
 from app.core.rate_limit import SlidingWindowRateLimiter, privacy_safe_rate_key
-from app.dependencies.auth import get_current_admin_user, get_current_customer, get_optional_current_customer
+from app.dependencies.auth import (
+    get_current_admin_user,
+    get_current_customer,
+    get_optional_current_customer,
+    load_live_customer_record,
+)
 from app.dependencies.common import PaginationDep
 from app.models.admin_user import AdminUser
 from app.models.order import Order, OrderItem, OrderStatus, PreliminaryDocument
@@ -128,11 +133,13 @@ async def create_order(
 ) -> PublicOrderResponse:
     if current_customer is None and request.headers.get("authorization") is not None:
         raise HTTPException(status_code=401, detail="Invalid or expired customer authentication")
+    if current_customer is not None:
+        current_customer = await load_live_customer_record(session, current_customer, lock=True)
     if not settings.shop_checkout_enabled and not (
         settings.shop_checkout_pilot_enabled
         and current_customer is not None
         and current_customer.is_active
-        and current_customer.phone_verified_at is not None
+        and current_customer.is_verified
         and current_customer.id in settings.checkout_pilot_customer_ids
     ):
         raise HTTPException(status_code=503, detail={
@@ -153,6 +160,7 @@ async def create_order(
 async def require_order_access(
     session: AsyncSession, actor: AdminUser, *, allow_procurement: bool = False,
 ) -> Literal["operations", "barber", "procurement"]:
+    actor = await sales_access.current_admin_actor(session, actor)
     if actor.is_superuser:
         return "operations"
     if await sales_access.restricted_master(session, actor):
@@ -206,6 +214,7 @@ async def pos_capabilities(current_admin: AdminUser = Depends(get_current_admin_
 @backoffice_router.get("/archive-metrics")
 async def order_archive_metrics(current_admin: AdminUser = Depends(get_current_admin_user),
         session: AsyncSession = Depends(get_db_session)):
+    current_admin = await sales_access.current_admin_actor(session, current_admin)
     if not current_admin.is_active or not current_admin.is_superuser:
         raise HTTPException(403, "Owner permission required")
     return await order_archive.metrics(session)

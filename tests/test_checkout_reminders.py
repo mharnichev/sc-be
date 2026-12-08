@@ -110,13 +110,13 @@ def test_closed_checkout_pilot_capabilities_require_actual_verified_owner(monkey
     monkeypatch.setattr(settings, "shop_checkout_enabled", False)
     monkeypatch.setattr(settings, "shop_checkout_pilot_enabled", True)
     monkeypatch.setattr(settings, "shop_checkout_pilot_customer_ids", "10")
-    owner = SimpleNamespace(id=10, is_active=True, phone_verified_at=datetime.now(UTC))
+    owner = SimpleNamespace(id=10, is_active=True, is_verified=True, phone_verified_at=datetime.now(UTC))
     assert service.capabilities(owner)["enabled"] is True
     assert service.capabilities()["enabled"] is False
     for customer in (
-        SimpleNamespace(id=11, is_active=True, phone_verified_at=datetime.now(UTC)),
-        SimpleNamespace(id=10, is_active=False, phone_verified_at=datetime.now(UTC)),
-        SimpleNamespace(id=10, is_active=True, phone_verified_at=None),
+        SimpleNamespace(id=11, is_active=True, is_verified=True, phone_verified_at=datetime.now(UTC)),
+        SimpleNamespace(id=10, is_active=False, is_verified=True, phone_verified_at=datetime.now(UTC)),
+        SimpleNamespace(id=10, is_active=True, is_verified=False, phone_verified_at=None),
     ):
         assert service.capabilities(customer)["enabled"] is False
     monkeypatch.setattr(settings, "checkout_reminder_enabled", False)
@@ -136,7 +136,7 @@ def test_production_pilot_ready_without_global_checkout(monkeypatch):
     monkeypatch.setattr(settings, "smtp_host", "smtp.example.test")
     monkeypatch.setattr(settings, "smtp_from_email", "sender@example.test")
     assert service.delivery_enabled() and service.scheduler_allowed()
-    assert service.enabled(SimpleNamespace(id=10, is_active=True, phone_verified_at=datetime.now(UTC)))
+    assert service.enabled(SimpleNamespace(id=10, is_active=True, is_verified=True, phone_verified_at=datetime.now(UTC)))
     assert not service.enabled()
     monkeypatch.setattr(settings, "shop_checkout_pilot_customer_ids", "")
     assert not service.delivery_enabled()
@@ -241,7 +241,7 @@ async def test_pilot_capability_http_is_private_and_rejects_invalid_auth(monkeyp
         assert response.headers["referrer-policy"] == "no-referrer"
         assert (await client.get("/checkout-reminders/capabilities", headers={"Authorization": "Bearer invalid"})).status_code == 401
         application.dependency_overrides[routes.get_optional_current_customer] = lambda: SimpleNamespace(
-            id=10, is_active=True, phone_verified_at=datetime.now(UTC))
+            id=10, is_active=True, is_verified=True, phone_verified_at=datetime.now(UTC))
         assert (await client.get("/checkout-reminders/capabilities")).json()["enabled"] is True
 
 

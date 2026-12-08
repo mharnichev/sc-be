@@ -37,10 +37,8 @@ async def enabled(session):
 
 
 async def actor_for(session, actor, operation="read"):
-    actor = await session.scalar(select(AdminUser).where(AdminUser.id == actor.id).with_for_update(read=True)
-        .execution_options(populate_existing=True))
-    if actor:
-        await sales_access.deny_master(session, actor)
+    actor = await sales_access.current_admin_actor(session, actor)
+    await sales_access.deny_master(session, actor)
     read = any(shop_fiscal.permitted(actor, field) for field in ("can_manage_shipments", "can_record_sales",
         "can_post_inventory", "can_fiscalize_sales", "can_fiscalize_returns"))
     if not read or (operation != "read" and not shop_fiscal.permitted(actor, "can_manage_shipments")):

@@ -41,10 +41,8 @@ def permitted(actor, permission=None):
 
 
 async def actor_for(session, actor, permission=None):
-    current = await session.scalar(select(AdminUser).where(AdminUser.id == actor.id)
-        .with_for_update(read=True).execution_options(populate_existing=True))
-    if current:
-        await sales_access.deny_master(session, current)
+    current = await sales_access.current_admin_actor(session, actor)
+    await sales_access.deny_master(session, actor)
     if not permitted(current, permission):
         raise HTTPException(403, "Shop fiscal permission required")
     return current

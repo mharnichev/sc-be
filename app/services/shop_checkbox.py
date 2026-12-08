@@ -47,10 +47,8 @@ def permission(kind):
 
 
 async def actor_for(session, actor, field=None):
-    actor = await session.scalar(select(AdminUser).where(AdminUser.id == actor.id)
-        .with_for_update(read=True).execution_options(populate_existing=True))
-    if actor:
-        await sales_access.deny_master(session, actor)
+    actor = await sales_access.current_admin_actor(session, actor)
+    await sales_access.deny_master(session, actor)
     if not shop_fiscal.permitted(actor, field):
         raise HTTPException(403, "Current Checkbox permission required")
     return actor

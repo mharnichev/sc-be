@@ -153,10 +153,10 @@ def watch_parameters(limit, stale_minutes):
 
 
 async def require_oversight(session, actor):
-    current=await session.scalar(select(AdminUser).where(AdminUser.id==actor.id).execution_options(populate_existing=True))
-    if not current or not current.is_active or not (current.is_superuser or current.can_record_sales and current.can_manage_fiscal_settings):
+    current=await sales_access.current_admin_actor(session,actor)
+    if not (current.is_superuser or current.can_record_sales and current.can_manage_fiscal_settings):
         raise HTTPException(403,'Shop operational and fiscal oversight permissions required')
-    await sales_access.deny_master(session,current)
+    await sales_access.deny_master(session,actor)
 
 
 async def snapshot(session,actor,*,limit=50,stale_minutes=60,process_state=None):

@@ -38,8 +38,8 @@ async def lock_invoice_reconciliation(session, order_id):
 
 
 async def actor_order(session, actor, order_id, *, lock=False, manager=False, check_test=True):
-    actor = await session.scalar(select(AdminUser).where(AdminUser.id == actor.id).with_for_update(read=True).execution_options(populate_existing=True))
-    if not actor or not actor.is_active or not (actor.is_superuser or (actor.can_manage_fiscal_settings if manager else actor.can_record_sales and actor.can_accept_qr_payments)):
+    actor = await sales_access.current_admin_actor(session, actor)
+    if not (actor.is_superuser or (actor.can_manage_fiscal_settings if manager else actor.can_record_sales and actor.can_accept_qr_payments)):
         raise HTTPException(403, "Sales and QR payment permissions required")
     order = await local_sales.load(session, order_id, lock=lock)
     if manager:

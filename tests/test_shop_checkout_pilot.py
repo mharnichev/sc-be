@@ -23,6 +23,8 @@ from app.models.product import Product
 from app.models.shop_ingress_limits import ShopIngressAdmission
 from app.services import shop_ingress_limits as ingress
 from app.utils.customer_sessions import issue_customer_token
+from app.services.browser_access_tokens import issue_customer_access_token
+from app.services.account_sessions import CUSTOMER_COOKIE
 
 
 @pytest.fixture
@@ -147,6 +149,44 @@ async def test_verified_allowlisted_pilot_accepts_and_replays_with_public_false_
         assert await session.scalar(select(func.count()).select_from(Order)) == 1
         assert (await session.scalar(select(Product))).reserved_quantity == 1
         assert await session.scalar(select(func.count()).select_from(ShopIngressAdmission)) == 2
+
+
+@pytest.mark.anyio
+async def test_stale_browser_customer_cannot_create_pilot_order(pilot, monkeypatch):
+    client, factory, body, _tokens = pilot
+    now = datetime.now(UTC)
+    async with factory() as session:
+        customer = await session.get(Customer, 10)
+        access = issue_customer_access_token(
+            customer,
+            session_generation="a" * 32,
+            expires_at=now + timedelta(minutes=10),
+            idle_expires_at=now + timedelta(days=30),
+            absolute_expires_at=now + timedelta(days=365),
+        )
+        customer.session_version += 1
+        await session.commit()
+
+    monkeypatch.setattr(settings, "cors_origins", ["https://pilot.test"])
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("Revoked customer access must not reach OrderService")
+
+    monkeypatch.setattr(orders.service, "create_order", forbidden)
+    response = await client.post(
+        "https://pilot.test/api/v1/public/orders",
+        json=body,
+        headers={
+            "Origin": "https://pilot.test",
+            "Cookie": f"{CUSTOMER_COOKIE}={access}",
+            "X-Expected-Principal": "customer:10",
+            "Idempotency-Key": str(uuid4()),
+        },
+    )
+    assert response.status_code == 401, response.text
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Order)) == 0
+        assert (await session.scalar(select(Product))).reserved_quantity == 0
 
 
 @pytest.mark.anyio

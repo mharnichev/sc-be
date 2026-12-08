@@ -80,10 +80,8 @@ def projection(order):
 
 
 async def actor_for(session,actor,operation="read"):
-    current=await session.scalar(select(AdminUser).where(AdminUser.id==actor.id).with_for_update(read=True).execution_options(populate_existing=True))
-    if not current or not current.is_active:
-        raise HTTPException(403,"Active Shop operator required")
-    await sales_access.deny_master(session,current)
+    current=await sales_access.current_admin_actor(session,actor)
+    await sales_access.deny_master(session,actor)
     fields={"attach":["can_manage_shipments"],"refresh":["can_manage_shipments"],
         "receive":["can_manage_shipments","can_post_inventory"],"close_unpaid":["can_manage_shipments","can_record_sales"],
         "financial_claim":["can_record_sales"]}.get(operation)

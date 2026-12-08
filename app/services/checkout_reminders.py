@@ -70,7 +70,7 @@ def checkout_allowed(customer=None) -> bool:
         settings.shop_checkout_pilot_enabled
         and customer is not None
         and customer.is_active
-        and customer.phone_verified_at is not None
+        and customer.is_verified
         and customer.id in settings.checkout_pilot_customer_ids
     ))
 

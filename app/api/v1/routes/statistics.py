@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_current_admin_user, load_live_admin_record, require_live_superuser
 from app.models.admin_user import AdminUser
 from app.schemas.monthly_discounts import MonthlyDiscountsResponse
 from app.schemas.telegram_booking_funnel import TelegramBookingFunnelAggregate
@@ -27,9 +27,8 @@ statistics_service = StatisticsService()
 admin_dashboard_statistics_service = AdminDashboardStatisticsService()
 
 
-def ensure_admin(current_user: AdminUser) -> None:
-    if not current_user.is_superuser:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admins can view global statistics")
+async def ensure_admin(current_user: AdminUser, session: AsyncSession) -> None:
+    await require_live_superuser(session, current_user)
 
 
 @backoffice_router.get(
@@ -55,7 +54,7 @@ async def get_admin_monthly_discounts(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MonthlyDiscountsResponse:
-    ensure_admin(current_user)
+    await ensure_admin(current_user, session)
     return await get_monthly_discounts(session, year=year, month=month, offset=offset, limit=limit)
 
 
@@ -83,6 +82,7 @@ async def get_barber_monthly_statistics(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BarberMonthlyStatisticsResponse:
+    current_user = await load_live_admin_record(session, current_user)
     if not current_user.is_superuser:
         master = await statistics_service.get_linked_master_or_403(session, current_user.id)
         if master.id != barber_id:
@@ -103,7 +103,7 @@ async def get_admin_monthly_statistics(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminMonthlyStatisticsResponse:
-    ensure_admin(current_user)
+    await ensure_admin(current_user, session)
     return await statistics_service.get_admin_monthly_statistics(
         session,
         year=year,
@@ -119,7 +119,7 @@ async def get_admin_barbers_comparison(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BarbersComparisonResponse:
-    ensure_admin(current_user)
+    await ensure_admin(current_user, session)
     return await statistics_service.get_barbers_comparison(session, year=year, month=month)
 
 
@@ -160,7 +160,7 @@ async def get_admin_dashboard_statistics(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminDashboardStatisticsResponse:
-    ensure_admin(current_user)
+    await ensure_admin(current_user, session)
     return await admin_dashboard_statistics_service.get_dashboard(
         session,
         date_from=date_from,
@@ -185,7 +185,7 @@ async def get_admin_booking_no_slots(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    ensure_admin(current_user)
+    await ensure_admin(current_user, session)
     if unknown_master and master_id is not None:
         raise HTTPException(422, 'Choose master_id or unknown_master, not both')
     period = admin_dashboard_statistics_service.period_bounds(date_from, date_to)
@@ -203,5 +203,5 @@ async def get_telegram_booking_funnel(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> TelegramBookingFunnelAggregate:
-    ensure_admin(current_user)
+    await ensure_admin(current_user, session)
     return await aggregate_telegram_funnel(session, date_from=date_from, date_to=date_to)

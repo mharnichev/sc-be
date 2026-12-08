@@ -14,6 +14,7 @@ from app.core.security import decode_token
 from app.dependencies.auth import _resolve_admin, get_current_master
 from app.models.admin_user import AdminUser
 from app.services.auth import ADMIN_ACCESS_SCOPE, ADMIN_REFRESH_SCOPE, AuthService
+from app.services.sales_access import current_admin_actor
 from app.utils.customer_sessions import customer_token_allowed, issue_customer_token
 
 
@@ -32,15 +33,28 @@ class FakeSession:
             return self.user
         return None
 
+    async def scalar(self, statement):  # noqa: ANN001
+        return self.user
+
     async def execute(self, statement):  # noqa: ANN001
         self.statements.append(statement)
         return SimpleNamespace(scalar_one_or_none=lambda: self.master)
+
+
+class RefreshingAdminSession:
+    def __init__(self, user: SimpleNamespace) -> None:
+        self.user = user
+
+    async def scalar(self, statement):  # noqa: ANN001
+        self.user.session_version += 1
+        return self.user
 
 
 def current_user(*, is_superuser: bool = False, can_post_inventory: bool = False, can_record_sales: bool = False, can_manage_shipments: bool = False, can_fiscalize_sales: bool = False, can_fiscalize_returns: bool = False, can_manage_fiscal_settings: bool = False) -> SimpleNamespace:
     now = datetime.now(UTC)
     return SimpleNamespace(
         id=42,
+        session_version=0,
         email="admin@example.com",
         is_active=True,
         is_superuser=is_superuser,
@@ -98,9 +112,20 @@ async def test_backoffice_rejects_jwt_without_admin_scope() -> None:
 
 
 @pytest.mark.anyio
+async def test_live_admin_guard_compares_snapshot_before_refreshing_orm_row() -> None:
+    actor = current_user()
+    actor.session_version = 0
+
+    with pytest.raises(HTTPException) as exc_info:
+        await current_admin_actor(RefreshingAdminSession(actor), actor)
+
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.anyio
 async def test_get_current_master_allows_inactive_linked_master() -> None:
     master = SimpleNamespace(id=7, is_active=False)
-    session = FakeSession(None, master=master)
+    session = FakeSession(current_user(), master=master)
 
     resolved = await get_current_master(current_user=SimpleNamespace(id=42), session=session)
 
@@ -113,7 +138,7 @@ async def test_get_current_master_allows_inactive_linked_master() -> None:
 @pytest.mark.anyio
 async def test_get_current_master_rejects_unlinked_user() -> None:
     with pytest.raises(HTTPException) as exc_info:
-        await get_current_master(current_user=SimpleNamespace(id=42), session=FakeSession(None))
+        await get_current_master(current_user=current_user(), session=FakeSession(current_user()))
 
     assert exc_info.value.status_code == 403
 

@@ -40,13 +40,13 @@ def identifier(value):
     except (ValueError,TypeError,AttributeError):fail('invalid_identifier',422)
 
 async def seller(session,actor):
-    current=await session.scalar(select(AdminUser).where(AdminUser.id==actor.id).with_for_update(read=True).execution_options(populate_existing=True))
-    if not current or not current.is_active or not (current.is_superuser or current.can_record_sales and current.can_accept_qr_payments):fail('sale_permission_denied',403)
+    current=await sales_access.current_admin_actor(session,actor)
+    if not (current.is_superuser or current.can_record_sales and current.can_accept_qr_payments):fail('sale_permission_denied',403)
     return current
 
 async def manager(session,actor):
-    current=await session.scalar(select(AdminUser).where(AdminUser.id==actor.id).with_for_update(read=True).execution_options(populate_existing=True))
-    if not current or not current.is_active or not current.is_superuser:fail('sale_permission_denied',403)
+    current=await sales_access.current_admin_actor(session,actor)
+    if not current.is_superuser:fail('sale_permission_denied',403)
     return current
 
 async def capabilities(session,actor):

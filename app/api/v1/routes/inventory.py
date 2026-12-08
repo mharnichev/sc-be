@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.dependencies.auth import get_backoffice_staff, get_catalog_manager, get_current_admin_user, get_inventory_poster
+from app.dependencies.auth import get_backoffice_staff, get_catalog_manager, get_current_admin_user, get_inventory_poster, get_superuser
 from app.dependencies.common import PaginationDep
 from app.models.admin_user import AdminUser
 from app.models.product import Product
@@ -374,15 +374,22 @@ async def post_count(count_id: int, idempotency_key: IdempotencyKey, current_use
 async def update_inventory_permission(
     user_id: int,
     payload: InventoryPermissionUpdate,
-    current_user: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_superuser),
     session: AsyncSession = Depends(get_db_session),
 ) -> InventoryPermissionResponse:
     if not current_user.is_superuser:
         raise HTTPException(status_code=403, detail="Superuser permission is required")
-    user = await session.get(AdminUser, user_id)
+    user = await session.scalar(
+        select(AdminUser)
+        .where(AdminUser.id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if user is None:
         raise _not_found("User not found")
-    user.can_post_inventory = payload.can_post_inventory
+    if user.can_post_inventory != payload.can_post_inventory:
+        user.can_post_inventory = payload.can_post_inventory
+        user.session_version = (user.session_version or 0) + 1
     try:
         await session.commit()
     except Exception:

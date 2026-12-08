@@ -39,8 +39,7 @@ def available(session):
 
 
 async def require(session, actor, *, recovery=False):
-    actor = (await session.scalars(select(AdminUser).where(AdminUser.id == actor.id)
-        .with_for_update(read=True).execution_options(populate_existing=True))).one_or_none()
+    actor = await sales_access.current_admin_actor(session, actor)
     if not permitted(actor):
         raise HTTPException(403, 'Sales and QR payment permissions required')
     if not safe_database(session) or (not recovery and not available(session)):

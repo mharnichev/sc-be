@@ -12,7 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
 from app.core.security import JWTError, create_scoped_token, decode_token
-from app.dependencies.auth import get_current_admin_user
+from app.dependencies.auth import get_current_admin_user, load_admin_record
+from app.services.browser_access_tokens import AdminPrincipal
 from app.models.admin_user import AdminUser
 from app.models.shop_balance import ShopBalanceEntry
 from app.services.auth import AuthService
@@ -107,8 +108,11 @@ async def require_balance_access(
 BalanceUser = Annotated[AdminUser, Depends(require_balance_access)]
 
 
-def require_balance_editor(user: Annotated[AdminUser, Depends(get_current_admin_user)]) -> AdminUser:
-    return check_balance_email(user)
+async def require_balance_editor(
+    user: Annotated[AdminUser | AdminPrincipal, Depends(get_current_admin_user)],
+    session: Session,
+) -> AdminUser:
+    return check_balance_email(await load_admin_record(session, user))
 
 
 BalanceEditor = Annotated[AdminUser, Depends(require_balance_editor)]

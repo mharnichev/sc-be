@@ -132,11 +132,8 @@ async def require_test_database(session, code):
 
 
 async def current_actor(session, actor, operation, order):
-    current = await session.scalar(select(AdminUser).where(AdminUser.id == actor.id)
-        .with_for_update(read=True).execution_options(populate_existing=True))
-    if not current or not current.is_active:
-        raise HTTPException(403, "Active Shop operator required")
-    await sales_access.deny_master(session, current)
+    current = await sales_access.current_admin_actor(session, actor)
+    await sales_access.deny_master(session, actor)
     fields = ["can_record_sales"]
     if operation in {"handover", "complete"}:
         fields.append("can_post_inventory")

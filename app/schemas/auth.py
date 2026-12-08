@@ -35,9 +35,11 @@ class BrowserSessionRenewRequest(BaseModel):
 
 
 class BrowserSessionRenewResponse(BaseModel):
-    expires_at: datetime
+    server_time: datetime
+    session_generation: str = Field(pattern=r"^[a-f0-9]{32}$")
+    access_expires_at: datetime
+    idle_expires_at: datetime
     absolute_expires_at: datetime
-    renew_after: datetime | None
 
 
 class AdminUserResponse(TimestampedResponse):
@@ -195,6 +197,14 @@ class CustomerSessionResponse(BaseModel):
     customer: CustomerResponse
     is_new_customer: bool
     attempts_left_today: int
+
+
+class CustomerBrowserSessionResponse(CustomerSessionResponse):
+    server_time: datetime
+    session_generation: str = Field(pattern=r"^[a-f0-9]{32}$")
+    access_expires_at: datetime
+    idle_expires_at: datetime
+    absolute_expires_at: datetime
 
 
 class CustomerAuthResponse(CustomerSessionResponse, TokenResponse):

@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import get_db_session
 from app.core.rate_limit import privacy_safe_rate_key, review_rate_limiter
-from app.dependencies.auth import get_current_admin_user, get_current_master
+from app.dependencies.auth import get_current_admin_user, get_current_master, load_live_admin_record, require_live_superuser
 from app.dependencies.common import PaginationDep
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
@@ -46,9 +46,8 @@ def prevent_private_review_caching(response: Response) -> None:
     response.headers["Pragma"] = "no-cache"
 
 
-def ensure_review_admin(current_user: AdminUser) -> None:
-    if not current_user.is_superuser:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admins can moderate reviews")
+async def ensure_review_admin(current_user: AdminUser, session: AsyncSession) -> None:
+    await require_live_superuser(session, current_user)
 
 
 @public_router.get("/request", response_model=PublicReviewRequestContext)
@@ -158,7 +157,7 @@ async def refresh_reviews(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> GoogleBusinessReviewsResponse:
-    ensure_review_admin(current_user)
+    await ensure_review_admin(current_user, session)
     try:
         return await service.get_reviews(session, force_refresh=True)
     except GoogleBusinessReviewsError as exc:
@@ -184,7 +183,7 @@ async def list_master_reviews(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminMasterReviewsResponse:
-    ensure_review_admin(current_user)
+    await ensure_review_admin(current_user, session)
     items, total = await master_review_service.admin_reviews(
         session,
         page=pagination.page,
@@ -236,7 +235,7 @@ async def get_review_metrics(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> ReviewMetricsResponse:
-    ensure_review_admin(current_user)
+    await ensure_review_admin(current_user, session)
     period_start, period_end = review_metrics_period_bounds(date_from, date_to)
     return await master_review_service.metrics(
         session,
@@ -251,7 +250,7 @@ async def get_review_automation_settings(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> ReviewAutomationSettings:
-    ensure_review_admin(current_user)
+    await ensure_review_admin(current_user, session)
     return await master_review_service.automation_settings(session)
 
 
@@ -261,7 +260,7 @@ async def patch_review_automation_settings(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> ReviewAutomationSettings:
-    ensure_review_admin(current_user)
+    await ensure_review_admin(current_user, session)
     return await master_review_service.update_automation_settings(session, payload)
 
 
@@ -270,7 +269,7 @@ async def get_review_request_settings(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> ReviewRequestSettings:
-    ensure_review_admin(current_user)
+    await ensure_review_admin(current_user, session)
     return await master_review_service.request_settings(session)
 
 
@@ -280,7 +279,7 @@ async def patch_review_request_settings(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> ReviewRequestSettings:
-    ensure_review_admin(current_user)
+    await ensure_review_admin(current_user, session)
     return await master_review_service.update_request_settings(session, payload)
 
 
@@ -305,7 +304,7 @@ async def get_all_master_review_statistics(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterRatingStatistics]:
-    ensure_review_admin(current_user)
+    await ensure_review_admin(current_user, session)
     return await master_review_service.all_rating_statistics(session)
 
 
@@ -315,6 +314,7 @@ async def get_admin_master_review_summary(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterRatingSummary:
+    current_user = await load_live_admin_record(session, current_user)
     if not current_user.is_superuser:
         master = await get_current_master(current_user, session)
         if master.id != master_id:
@@ -328,6 +328,7 @@ async def get_admin_master_review_statistics(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterRatingStatistics:
+    current_user = await load_live_admin_record(session, current_user)
     if not current_user.is_superuser:
         master = await get_current_master(current_user, session)
         if master.id != master_id:
@@ -341,7 +342,7 @@ async def get_master_review_detail(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminMasterReviewDetail:
-    ensure_review_admin(current_user)
+    await ensure_review_admin(current_user, session)
     return await master_review_service.admin_review_detail(session, review_id)
 
 
@@ -352,7 +353,7 @@ async def approve_master_review(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminMasterReviewDetail:
-    ensure_review_admin(current_user)
+    await ensure_review_admin(current_user, session)
     return await master_review_service.moderate(
         session,
         review_id,
@@ -369,7 +370,7 @@ async def reject_master_review(
     current_user: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminMasterReviewDetail:
-    ensure_review_admin(current_user)
+    await ensure_review_admin(current_user, session)
     return await master_review_service.moderate(
         session,
         review_id,

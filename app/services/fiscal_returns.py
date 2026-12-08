@@ -27,11 +27,9 @@ def permitted(actor, permission=None):
 
 
 async def require(session, actor, permission=None, *, mutation=True):
-    current = (await session.scalars(select(AdminUser).where(AdminUser.id == actor.id)
-        .with_for_update(read=True).execution_options(populate_existing=True))).one_or_none()
-    from app.services.sales_access import deny_master
-    if current:
-        await deny_master(session, current)
+    from app.services.sales_access import current_admin_actor, deny_master
+    current = await current_admin_actor(session, actor)
+    await deny_master(session, actor)
     if not permitted(current, permission):
         raise HTTPException(403, 'Mock return permission required')
     if mutation:
