@@ -153,6 +153,32 @@ async def admit_backoffice_totp(email: str, *, session_factory=None) -> None:
     )
 
 
+async def admit_backoffice_mfa_reset_email(request: Request, email: str) -> None:
+    normalized_email = email.strip().lower()
+    source = _credential_source(request)
+    await _admit(
+        "backoffice_auth",
+        f"totp-reset-email:source:{source}",
+        3,
+        3600,
+        required=True,
+    )
+    await _admit(
+        "backoffice_auth",
+        f"totp-reset-email:account:{normalized_email}",
+        3,
+        3600,
+        required=True,
+    )
+    await _admit(
+        "backoffice_auth",
+        f"totp-reset-email-cooldown:account:{normalized_email}",
+        1,
+        60,
+        required=True,
+    )
+
+
 async def admit_master_registration(request: Request) -> None:
     await _admit("master_register", f"registration:source:{_credential_source(request)}", 12, 60, required=True)
 

@@ -20,7 +20,10 @@ class TokenResponse(BaseModel):
 class BackofficeBrowserLogin(BaseModel):
     username: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=1, max_length=1024)
-    totp_code: str | None = Field(default=None, min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
+    totp_code: str | None = Field(
+        default=None, min_length=6, max_length=19,
+        pattern=r"^(?:[0-9]{6}|[A-Fa-f0-9]{4}(?:-[A-Fa-f0-9]{4}){3})$",
+    )
 
 
 class BrowserSessionRenewRequest(BaseModel):
@@ -43,10 +46,32 @@ class AdminSessionLoginResponse(BaseModel):
     access_expires_at: datetime | None = None
     idle_expires_at: datetime | None = None
     absolute_expires_at: datetime | None = None
+    recovery_codes: list[str] | None = None
 
 
 class AdminTotpCode(BaseModel):
-    code: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
+    code: str = Field(
+        min_length=6, max_length=19,
+        pattern=r"^(?:[0-9]{6}|[A-Fa-f0-9]{4}(?:-[A-Fa-f0-9]{4}){3})$",
+    )
+
+
+class AdminMfaEmailCode(BaseModel):
+    code: str = Field(min_length=8, max_length=8, pattern=r"^[0-9]{8}$")
+
+
+class AdminTotpResetResponse(BaseModel):
+    next_step: Literal["authenticated", "totp_setup"]
+    server_time: datetime | None = None
+    session_generation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    access_expires_at: datetime | None = None
+    idle_expires_at: datetime | None = None
+    absolute_expires_at: datetime | None = None
+    requires_setup: bool
+
+
+class AdminTotpPolicyUpdate(BaseModel):
+    required: bool = Field(strict=True)
 
 
 class AdminAccountCreate(BaseModel):
@@ -88,6 +113,7 @@ class AdminUserResponse(TimestampedResponse):
     is_locked: bool = False
     totp_enabled: bool = False
     totp_required: bool = False
+    totp_reenrollment_required: bool = False
     is_superuser: bool
     can_manage_admin_users: bool = False
     can_post_inventory: bool = False

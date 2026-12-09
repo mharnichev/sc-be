@@ -85,7 +85,8 @@ def issue_admin_access_token(
             "is_active": user.is_active,
             "is_locked": user.is_locked,
             "mfa_verified": mfa_verified,
-            "totp_required": user.totp_required,
+            "totp_required": (user.totp_required or user.totp_reenrollment_required)
+            and (master_id is None or user.is_superuser),
             "is_superuser": user.is_superuser,
             "can_manage_admin_users": user.can_manage_admin_users,
             "permissions": {

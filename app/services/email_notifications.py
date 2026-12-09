@@ -47,6 +47,20 @@ class EmailNotificationService:
             raise RuntimeError("Registration email is unavailable")
         await asyncio.to_thread(self._send_message, self.build_master_registration_email(email, code))
 
+    async def send_admin_mfa_reset_code(self, email: str, code: str) -> None:
+        if not settings.email_notifications_enabled or not settings.smtp_from_email or not settings.smtp_host:
+            raise RuntimeError("Administrator recovery email is unavailable")
+        message = EmailMessage()
+        message["Subject"] = "Код для відновлення двофакторної автентифікації Soul Cuts"
+        message["From"] = formataddr((settings.smtp_from_name, settings.smtp_from_email))
+        message["To"] = email
+        message.set_content(
+            f"Код для відновлення двофакторної автентифікації: {code}\n"
+            "Код діє 10 хвилин і може бути використаний один раз.\n"
+            "Якщо ви не починали відновлення, проігноруйте цей лист."
+        )
+        await asyncio.to_thread(self._send_message, message)
+
     def build_master_registration_email(self, email: str, code: str) -> EmailMessage:
         if not settings.smtp_from_email:
             raise RuntimeError("Registration email sender is unavailable")

@@ -11,11 +11,14 @@ from urllib.parse import quote
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import HTTPException, Request, Response
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.security import JWTError, create_scoped_token, decode_token
+from app.models.admin_mfa_recovery_code import AdminMfaRecoveryCode
+from app.models.admin_mfa_reset_code import AdminMfaResetCode
 from app.models.admin_user import AdminUser
 from app.utils.customer_sessions import session_version
 
@@ -82,6 +85,89 @@ def verify_encrypted_totp_counter(
     if matched_step is None or (last_used_step is not None and matched_step <= last_used_step):
         return None
     return matched_step
+
+
+def new_admin_recovery_codes() -> tuple[str, ...]:
+    codes = []
+    for _ in range(10):
+        raw = secrets.token_hex(8).upper()
+        codes.append("-".join(raw[index:index + 4] for index in range(0, len(raw), 4)))
+    return tuple(codes)
+
+
+def admin_recovery_code_digest(admin_id: int, code: str) -> str | None:
+    normalized = code.replace("-", "").strip().upper()
+    if len(normalized) != 16 or any(character not in "0123456789ABCDEF" for character in normalized):
+        return None
+    payload = f"soulcuts-admin-recovery-v1:{admin_id}:{normalized}".encode("ascii")
+    return hashlib.sha256(payload).hexdigest()
+
+
+async def replace_admin_recovery_codes(session: AsyncSession, admin_id: int) -> list[str]:
+    codes = new_admin_recovery_codes()
+    await session.execute(delete(AdminMfaRecoveryCode).where(AdminMfaRecoveryCode.admin_id == admin_id))
+    digests = [admin_recovery_code_digest(admin_id, code) for code in codes]
+    if any(digest is None for digest in digests):
+        raise ValueError("Generated administrator recovery code is invalid")
+    session.add_all(AdminMfaRecoveryCode(admin_id=admin_id, code_digest=digest) for digest in digests)
+    return list(codes)
+
+
+async def consume_admin_recovery_code(session: AsyncSession, admin_id: int, code: str) -> bool:
+    digest = admin_recovery_code_digest(admin_id, code)
+    if digest is None:
+        return False
+    consumed = await session.scalar(
+        delete(AdminMfaRecoveryCode)
+        .where(
+            AdminMfaRecoveryCode.admin_id == admin_id,
+            AdminMfaRecoveryCode.code_digest == digest,
+        )
+        .returning(AdminMfaRecoveryCode.id)
+    )
+    return consumed is not None
+
+
+def new_email_reset_code() -> str:
+    return f"{secrets.randbelow(100_000_000):08d}"
+
+
+def email_reset_code_digest(admin_id: int, code: str) -> str:
+    payload = f"soulcuts-admin-mfa-email-reset-v1:{admin_id}:{code}".encode("ascii")
+    return hmac.new(settings.secret_key.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def verify_email_reset_code(admin_id: int, code: str, expected_digest: str) -> bool:
+    if len(code) != 8 or not code.isascii() or not code.isdigit():
+        return False
+    return hmac.compare_digest(email_reset_code_digest(admin_id, code), expected_digest)
+
+
+async def clear_admin_recovery_codes(session: AsyncSession, admin_id: int) -> None:
+    await session.execute(delete(AdminMfaRecoveryCode).where(AdminMfaRecoveryCode.admin_id == admin_id))
+
+
+async def clear_admin_reset_code(session: AsyncSession, admin_id: int) -> None:
+    await session.execute(delete(AdminMfaResetCode).where(AdminMfaResetCode.admin_id == admin_id))
+
+
+async def store_admin_reset_code(
+    session: AsyncSession,
+    *,
+    admin_id: int,
+    code_digest: str,
+    expires_at: datetime,
+) -> None:
+    statement = pg_insert(AdminMfaResetCode).values(
+        admin_id=admin_id,
+        code_digest=code_digest,
+        attempts=0,
+        expires_at=expires_at,
+    )
+    await session.execute(statement.on_conflict_do_update(
+        index_elements=[AdminMfaResetCode.admin_id],
+        set_={"code_digest": code_digest, "attempts": 0, "expires_at": expires_at, "created_at": datetime.now(UTC)},
+    ))
 
 
 def set_mfa_challenge(response: Response, user: AdminUser) -> None:

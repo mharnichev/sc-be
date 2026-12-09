@@ -140,12 +140,17 @@ async def start_browser_session(
     now = datetime.now(UTC).replace(microsecond=0)
     session_kind = BROWSER_SESSION_KINDS[cookie]
     if isinstance(user, AdminUser):
-        if not user.is_active or user.is_locked or ((user.totp_required or user.totp_enabled) and not mfa_verified):
+        master_id = await session.scalar(select(Master.id).where(Master.admin_user_id == user.id))
+        if (
+            not user.is_active
+            or user.is_locked
+            or (user.totp_enabled and not mfa_verified)
+            or ((user.totp_required or user.totp_reenrollment_required) and (master_id is None or user.is_superuser) and not mfa_verified)
+        ):
             raise _browser_session_credentials_exception()
         idle_lifespan = timedelta(days=settings.backoffice_browser_session_idle_ttl_days)
         absolute_lifespan = timedelta(days=settings.backoffice_browser_session_absolute_ttl_days)
         principal = {"admin_id": user.id, "principal_version": session_version(user)}
-        master_id = await session.scalar(select(Master.id).where(Master.admin_user_id == user.id))
     else:
         idle_lifespan = timedelta(days=settings.customer_browser_session_idle_ttl_days)
         absolute_lifespan = timedelta(days=settings.customer_browser_session_absolute_ttl_days)
@@ -267,16 +272,20 @@ async def renew_browser_session(
         raise _browser_session_credentials_exception()
 
     now = datetime.now(UTC).replace(microsecond=0)
+    master_id = None
+    requires_totp = False
+    if isinstance(locked_principal, AdminUser):
+        master_id = await session.scalar(select(Master.id).where(Master.admin_user_id == locked_principal.id))
+        requires_totp = locked_principal.totp_enabled or (
+            (locked_principal.totp_required or locked_principal.totp_reenrollment_required)
+            and (master_id is None or locked_principal.is_superuser)
+        )
     if (
         locked_principal is None
         or not locked_principal.is_active
         or (isinstance(locked_principal, AdminUser) and locked_principal.is_locked)
         or session_version(locked_principal) != account_session.principal_version
-        or (
-            isinstance(locked_principal, AdminUser)
-            and (locked_principal.totp_required or locked_principal.totp_enabled)
-            and not account_session.mfa_verified
-        )
+        or (requires_totp and not account_session.mfa_verified)
         or account_session.expires_at <= now
         or account_session.absolute_expires_at <= now
     ):
@@ -326,10 +335,6 @@ async def renew_browser_session(
         account_session.expires_at,
         account_session.absolute_expires_at,
     )
-    if isinstance(locked_principal, AdminUser):
-        master_id = await session.scalar(select(Master.id).where(Master.admin_user_id == locked_principal.id))
-    else:
-        master_id = None
     access_token = _issue_access_token(
         locked_principal,
         cookie=cookie,

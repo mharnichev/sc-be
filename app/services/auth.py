@@ -47,7 +47,7 @@ class AuthService:
         return user
 
     def issue_access_token(self, user: AdminUser) -> str:
-        if user.totp_required or user.totp_enabled:
+        if user.totp_required or user.totp_reenrollment_required or user.totp_enabled:
             raise login_failed()
         return create_scoped_token(
             subject=user.id,

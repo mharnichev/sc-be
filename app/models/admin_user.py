@@ -20,6 +20,7 @@ class AdminUser(TimestampMixin, Base):
     is_superuser: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     can_manage_admin_users: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     totp_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    totp_reenrollment_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     totp_secret_encrypted: Mapped[str | None] = mapped_column(Text)
     totp_pending_secret_encrypted: Mapped[str | None] = mapped_column(Text)
     totp_enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

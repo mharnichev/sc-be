@@ -273,11 +273,12 @@ async def _resolve_admin(
     if payload.get("scope") != "admin":
         return None
     user = await session.get(AdminUser, user_id)
+    master_id = await session.scalar(select(Master.id).where(Master.admin_user_id == user_id)) if user else None
     if (
         not user
         or not user.is_active
         or user.is_locked
-        or user.totp_required
+        or ((user.totp_required or user.totp_reenrollment_required) and (master_id is None or user.is_superuser))
         or user.totp_enabled
         or payload.get("sv", 0) != session_version(user)
     ):
