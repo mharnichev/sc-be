@@ -124,6 +124,7 @@ jobs:
           POSTGRES_PORT: ${{ job.services.master-test-postgres.ports[5432] }}
           POSTGRES_DB: master_registration_ci_test
           MASTER_REGISTRATION_TEST_DATABASE: master_registration_ci_test
+          CORS_ORIGINS: https://localhost:3000
           DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports[5432] }}/master_registration_ci_test
           INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports[5432] }}/master_registration_ci_test
           SEGMENTS_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports[5432] }}/master_registration_ci_test

@@ -470,7 +470,6 @@ async def test_inactive_master_login_is_independent_from_booking(client_factory,
             assert logged_in.status_code == 401
             return
         assert logged_in.status_code == 200
-        barber = {}
         async with AsyncSessionLocal() as session:
             service = BarberService(master_id=master["id"], name="Test cut", duration_minutes=45, price=500)
             session.add(service)
@@ -478,8 +477,15 @@ async def test_inactive_master_login_is_independent_from_booking(client_factory,
             service_id = service.id
             await session.commit()
 
-        updated = await client.patch(f"{BO}/masters/me/services/{service_id}", headers=barber, json={"price": 650})
-        assert updated.status_code == 200
+        updated = await client.patch(
+            f"{BO}/masters/me/services/{service_id}",
+            headers={
+                "Origin": str(client.base_url).rstrip("/"),
+                "X-Expected-Principal": f"admin:{master['admin_user_id']}",
+            },
+            json={"price": 650},
+        )
+        assert updated.status_code == 200, updated.text
         assert updated.json()["price"] == 650
 
 
@@ -514,10 +520,13 @@ async def test_access_and_revocation(client_factory, accounts):
         assert enabled.json()["login_enabled"] is True
         assert (await client.get(f"{BO}/auth/me", headers=barber)).status_code == 401
 
-        current = await login(client, actors.barber.email)
-        assert (await client.put(endpoint, headers=admin, json={"admin_user_id": None})).status_code == 200
-        assert current.status_code == 200
-        assert (await client.get(f"{BO}/auth/me")).status_code == 401
+        async with client_factory("198.51.100.72") as browser:
+            current = await login(browser, actors.barber.email)
+            assert current.status_code == 200
+            expected_principal = {"X-Expected-Principal": f"admin:{actors.barber.id}"}
+            assert (await browser.get(f"{BO}/auth/me", headers=expected_principal)).status_code == 200
+            assert (await client.put(endpoint, headers=admin, json={"admin_user_id": None})).status_code == 200
+            assert (await browser.get(f"{BO}/auth/me", headers=expected_principal)).status_code == 401
 
         assert (await client.delete(f"{BO}/masters/{seller_id}", headers=admin)).status_code == 204
         assert (await client.get(f"{BO}/orders", headers=seller)).status_code == 401
@@ -644,16 +653,23 @@ def test_registration_password_strength(password, valid):
 @pytest.mark.anyio
 async def test_unlink_revokes_already_authenticated_staff_scope(client_factory, accounts):
     actors, master_id, *_ = accounts
-    async with AsyncSessionLocal() as pending_request:
-        stale_actor = await pending_request.get(AdminUser, actors.barber.id)
-        assert await sales_access.restricted_master(pending_request, stale_actor) is True
-        async with client_factory("198.51.100.81") as admin:
-            response = await admin.put(
-                f"{BO}/masters/{master_id}", headers=bearer(actors.admin), json={"admin_user_id": None},
-            )
-            assert response.status_code == 200
+    async with AsyncSessionLocal() as snapshot_session:
+        actor = await snapshot_session.get(AdminUser, actors.barber.id)
+        assert await sales_access.restricted_master(snapshot_session, actor) is True
+        stale_actor_state = {
+            column.key: getattr(actor, column.key)
+            for column in AdminUser.__table__.columns
+        }
+        stale_actor_state["is_locked"] = actor.is_locked
+        stale_actor = SimpleNamespace(**stale_actor_state)
+    async with client_factory("198.51.100.81") as admin:
+        response = await admin.put(
+            f"{BO}/masters/{master_id}", headers=bearer(actors.admin), json={"admin_user_id": None},
+        )
+        assert response.status_code == 200
+    async with AsyncSessionLocal() as revalidation_session:
         with pytest.raises(HTTPException) as revoked:
-            await sales_access.restricted_master(pending_request, stale_actor)
+            await sales_access.restricted_master(revalidation_session, stale_actor)
         assert revoked.value.status_code == 401
 
 
@@ -708,11 +724,12 @@ async def test_inventory_only_operator_can_read_open_procurement_context(client_
         )
         session.add(line)
         await session.commit()
+        await session.refresh(operator)
 
     async with client_factory("198.51.100.83") as client:
         headers = bearer(operator)
         queue = await client.get(f"{BO}/inventory/procurement", headers=headers)
-        assert queue.status_code == 200
+        assert queue.status_code == 200, queue.text
         assert any(requirement["order_id"] == own_order for row in queue.json() for requirement in row["requirements"])
         context = await client.get(f"{BO}/orders/{own_order}", headers=headers)
         assert context.status_code == 200, context.text
