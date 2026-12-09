@@ -414,13 +414,14 @@ async def test_admin_totp_opt_in_email_reset_reenrollment_and_self_disable(accou
         initial = await client.get("/backoffice/auth/me")
         assert initial.json()["totp_required"] is False
         assert initial.json()["totp_reenrollment_required"] is False
+        admin_headers = {"Origin": ORIGIN, "X-Expected-Principal": f"admin:{initial.json()['id']}"}
 
-        setup = await client.post("/backoffice/auth/totp/setup", headers={"Origin": ORIGIN})
+        setup = await client.post("/backoffice/auth/totp/setup", headers=admin_headers)
         secret = setup.json()["secret"]
         enabled = await client.post(
             "/backoffice/auth/totp/setup/confirm",
             json={"code": totp_code(secret, at=FrozenDateTime.current)},
-            headers={"Origin": ORIGIN},
+            headers=admin_headers,
         )
         assert enabled.status_code == 200
         assert len(enabled.json()["recovery_codes"]) == 10
@@ -452,12 +453,12 @@ async def test_admin_totp_opt_in_email_reset_reenrollment_and_self_disable(accou
             )
             assert replay.status_code == 401
 
-        sent = await client.post("/backoffice/auth/totp/reset-email", headers={"Origin": ORIGIN})
+        sent = await client.post("/backoffice/auth/totp/reset-email", headers=admin_headers)
         assert sent.status_code == 200 and delivered_codes
         reset = await client.post(
             "/backoffice/auth/totp/reset-email/confirm",
             json={"code": delivered_codes[-1]},
-            headers={"Origin": ORIGIN},
+            headers=admin_headers,
         )
         assert reset.status_code == 200
         assert reset.json()["next_step"] == "totp_setup"
@@ -469,7 +470,7 @@ async def test_admin_totp_opt_in_email_reset_reenrollment_and_self_disable(accou
         assert new_secret
         assert "__Host-sc-backoffice-mfa" in client.cookies
         reenrolled = await client.post(
-            "/backoffice/auth/totp/setup/confirm",
+            "/backoffice/auth/session/totp/setup/confirm",
             json={"code": totp_code(new_secret, at=FrozenDateTime.current)},
             headers={"Origin": ORIGIN},
         )
@@ -484,7 +485,7 @@ async def test_admin_totp_opt_in_email_reset_reenrollment_and_self_disable(accou
         disabled = await client.post(
             "/backoffice/auth/totp/disable",
             json={"code": totp_code(new_secret, at=FrozenDateTime.current)},
-            headers={"Origin": ORIGIN},
+            headers=admin_headers,
         )
         assert disabled.status_code == 200
         after_disable = await client.get("/backoffice/auth/me")
@@ -540,13 +541,14 @@ async def test_master_is_not_forced_to_use_totp_but_can_enable_it(account_app, d
         profile = await client.get("/backoffice/auth/me")
         assert profile.json()["role"] == "barber"
         assert profile.json()["totp_required"] is False
+        master_headers = {"Origin": ORIGIN, "X-Expected-Principal": f"admin:{profile.json()['id']}"}
 
-        setup = await client.post("/backoffice/auth/totp/setup", headers={"Origin": ORIGIN})
+        setup = await client.post("/backoffice/auth/totp/setup", headers=master_headers)
         secret = setup.json()["secret"]
         enabled = await client.post(
             "/backoffice/auth/totp/setup/confirm",
             json={"code": totp_code(secret, at=FrozenDateTime.current)},
-            headers={"Origin": ORIGIN},
+            headers=master_headers,
         )
         assert enabled.status_code == 200
         assert enabled.json()["recovery_codes"] is None
@@ -572,12 +574,12 @@ async def test_master_is_not_forced_to_use_totp_but_can_enable_it(account_app, d
         assert verified.status_code == 200
         assert verified.json()["recovery_codes"] is None
 
-        sent = await client.post("/backoffice/auth/totp/reset-email", headers={"Origin": ORIGIN})
+        sent = await client.post("/backoffice/auth/totp/reset-email", headers=master_headers)
         assert sent.status_code == 200 and delivered_codes
         reset = await client.post(
             "/backoffice/auth/totp/reset-email/confirm",
             json={"code": delivered_codes[-1]},
-            headers={"Origin": ORIGIN},
+            headers=master_headers,
         )
         assert reset.status_code == 200 and reset.json()["next_step"] == "authenticated"
         assert reset.json()["requires_setup"] is False
@@ -595,7 +597,7 @@ async def test_master_is_not_forced_to_use_totp_but_can_enable_it(account_app, d
 
 
 @pytest.mark.anyio
-async def test_superuser_delegates_admin_management_and_manager_can_lock_other_admin(account_app):
+async def test_superuser_delegates_admin_management_and_manager_can_lock_other_admin(account_app, database):
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as root_client:
         root_login = await root_client.post(
             "/backoffice/auth/session",
