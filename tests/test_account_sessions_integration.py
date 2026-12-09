@@ -524,10 +524,12 @@ async def test_master_is_not_forced_to_use_totp_but_can_enable_it(account_app, d
     async with database() as session:
         master_user = AdminUser(
             email="voluntary-master@example.com", hashed_password=get_password_hash("master-password-123"),
-            is_active=True, is_superuser=False, totp_required=True,
+            is_active=True, is_superuser=False,
         )
         session.add(master_user)
         await session.flush()
+        legacy_token_before_mfa = AuthService().issue_access_token(master_user)
+        master_user.totp_required = True
         session.add(Master(admin_user_id=master_user.id, full_name="Test Master"))
         await session.commit()
 
@@ -594,6 +596,11 @@ async def test_master_is_not_forced_to_use_totp_but_can_enable_it(account_app, d
             headers={"Origin": ORIGIN},
         )
         assert password_only.status_code == 200 and password_only.json()["next_step"] == "authenticated"
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as legacy_client:
+            revoked_legacy = await legacy_client.get(
+                "/test/protected-admin", headers={"Authorization": f"Bearer {legacy_token_before_mfa}"},
+            )
+            assert revoked_legacy.status_code == 401
 
 
 @pytest.mark.anyio
@@ -646,7 +653,16 @@ async def test_superuser_delegates_admin_management_and_manager_can_lock_other_a
         )
         assert created_staff.status_code == 201
         staff_id = created_staff.json()["id"]
+        async with database() as session:
+            staff = await session.get(AdminUser, staff_id)
+            token_before_password_reset = AuthService().issue_access_token(staff)
 
+        blocked_password_reset = await manager_client.post(
+            f"/backoffice/admin-users/{staff_id}/password-reset",
+            json={"password": "staff-password-456"},
+            headers=manager_headers,
+        )
+        assert blocked_password_reset.status_code == 403
         blocked_policy = await manager_client.patch(
             f"/backoffice/admin-users/{staff_id}/totp-policy", json={"required": True}, headers=manager_headers,
         )
@@ -666,6 +682,21 @@ async def test_superuser_delegates_admin_management_and_manager_can_lock_other_a
             headers=manager_headers,
         )
         assert manager_totp_enabled.status_code == 200
+        password_reset = await manager_client.post(
+            f"/backoffice/admin-users/{staff_id}/password-reset",
+            json={"password": "staff-password-456"},
+            headers=manager_headers,
+        )
+        assert password_reset.status_code == 204
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as legacy_client:
+            revoked_legacy = await legacy_client.get(
+                "/test/protected-admin", headers={"Authorization": f"Bearer {token_before_password_reset}"},
+            )
+            assert revoked_legacy.status_code == 401
+
+        async with database() as session:
+            staff = await session.get(AdminUser, staff_id)
+            token_before_policy_change = AuthService().issue_access_token(staff)
 
         policy_on = await manager_client.patch(
             f"/backoffice/admin-users/{staff_id}/totp-policy", json={"required": True}, headers=manager_headers,
@@ -674,7 +705,7 @@ async def test_superuser_delegates_admin_management_and_manager_can_lock_other_a
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as forced_client:
             forced = await forced_client.post(
                 "/backoffice/auth/session",
-                json={"username": "staff-two@example.com", "password": "staff-password-123"},
+                json={"username": "staff-two@example.com", "password": "staff-password-456"},
                 headers={"Origin": ORIGIN},
             )
             assert forced.status_code == 200 and forced.json()["next_step"] == "totp_setup"
@@ -683,10 +714,15 @@ async def test_superuser_delegates_admin_management_and_manager_can_lock_other_a
             f"/backoffice/admin-users/{staff_id}/totp-policy", json={"required": False}, headers=manager_headers,
         )
         assert policy_off.status_code == 200 and policy_off.json()["totp_required"] is False
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as legacy_client:
+            revoked_legacy = await legacy_client.get(
+                "/test/protected-admin", headers={"Authorization": f"Bearer {token_before_policy_change}"},
+            )
+            assert revoked_legacy.status_code == 401
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as optional_client:
             optional = await optional_client.post(
                 "/backoffice/auth/session",
-                json={"username": "staff-two@example.com", "password": "staff-password-123"},
+                json={"username": "staff-two@example.com", "password": "staff-password-456"},
                 headers={"Origin": ORIGIN},
             )
             assert optional.status_code == 200 and optional.json()["next_step"] == "authenticated"
@@ -708,6 +744,10 @@ async def test_superuser_delegates_admin_management_and_manager_can_lock_other_a
         )
         assert cannot_force_master.status_code == 409
 
+        async with database() as session:
+            staff = await session.get(AdminUser, staff_id)
+            token_before_lock = AuthService().issue_access_token(staff)
+
         locked = await manager_client.post(f"/backoffice/admin-users/{staff_id}/lock", headers=manager_headers)
         assert locked.status_code == 200
         assert locked.json()["is_locked"] is True
@@ -715,13 +755,18 @@ async def test_superuser_delegates_admin_management_and_manager_can_lock_other_a
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as locked_client:
             rejected = await locked_client.post(
                 "/backoffice/auth/session",
-                json={"username": "staff-two@example.com", "password": "staff-password-123"},
+                json={"username": "staff-two@example.com", "password": "staff-password-456"},
                 headers={"Origin": ORIGIN},
             )
             assert rejected.status_code == 401
         unlocked = await manager_client.post(f"/backoffice/admin-users/{staff_id}/unlock", headers=manager_headers)
         assert unlocked.status_code == 200
         assert unlocked.json()["is_locked"] is False
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as legacy_client:
+            revoked_legacy = await legacy_client.get(
+                "/test/protected-admin", headers={"Authorization": f"Bearer {token_before_lock}"},
+            )
+            assert revoked_legacy.status_code == 401
 
         async with database() as session:
             staff = await session.get(AdminUser, staff_id)
@@ -738,7 +783,7 @@ async def test_superuser_delegates_admin_management_and_manager_can_lock_other_a
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as reset_client:
             reset_login = await reset_client.post(
                 "/backoffice/auth/session",
-                json={"username": "staff-two@example.com", "password": "staff-password-123"},
+                json={"username": "staff-two@example.com", "password": "staff-password-456"},
                 headers={"Origin": ORIGIN},
             )
             assert reset_login.status_code == 200
@@ -752,7 +797,7 @@ async def test_superuser_delegates_admin_management_and_manager_can_lock_other_a
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as disabled_client:
             password_login = await disabled_client.post(
                 "/backoffice/auth/session",
-                json={"username": "staff-two@example.com", "password": "staff-password-123"},
+                json={"username": "staff-two@example.com", "password": "staff-password-456"},
                 headers={"Origin": ORIGIN},
             )
             assert password_login.status_code == 200 and password_login.json()["next_step"] == "authenticated"

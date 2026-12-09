@@ -270,6 +270,7 @@ async def confirm_admin_totp_setup(
     user.totp_enabled_at = datetime.now(UTC)
     user.totp_last_used_step = matched_step
     user.totp_reenrollment_required = False
+    user.session_version += 1
     master_id = await session.scalar(select(Master.id).where(Master.admin_user_id == user.id))
     recovery_codes = await replace_admin_recovery_codes(session, user.id) if master_id is None or user.is_superuser else None
     await session.flush()
@@ -335,6 +336,7 @@ async def confirm_admin_totp_reset_email(
     elif not is_admin_role:
         user.totp_required = False
         user.totp_reenrollment_required = False
+    user.session_version += 1
     await clear_admin_recovery_codes(session, user.id)
     await session.flush()
     await session.refresh(user)
@@ -381,6 +383,7 @@ async def confirm_own_admin_totp_reset_email(
         user.totp_reenrollment_required = False
     if setup_secret is not None:
         user.totp_pending_secret_encrypted = encrypt_totp_secret(setup_secret)
+    user.session_version += 1
     await clear_admin_recovery_codes(session, user.id)
     await session.flush()
     await session.refresh(user)
@@ -446,6 +449,7 @@ async def confirm_own_admin_totp_setup(
     user.totp_enabled_at = datetime.now(UTC)
     user.totp_last_used_step = matched_step
     user.totp_reenrollment_required = False
+    user.session_version += 1
     master_id = await session.scalar(select(Master.id).where(Master.admin_user_id == user.id))
     recovery_codes = await replace_admin_recovery_codes(session, user.id) if master_id is None or user.is_superuser else None
     await session.flush()
@@ -486,6 +490,7 @@ async def disable_own_admin_totp(
     if not is_admin_role:
         user.totp_required = False
         user.totp_reenrollment_required = False
+    user.session_version += 1
     await clear_admin_recovery_codes(session, user.id)
     await clear_admin_reset_code(session, user.id)
     await session.flush()

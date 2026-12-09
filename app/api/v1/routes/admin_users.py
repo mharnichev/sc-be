@@ -91,8 +91,10 @@ async def reset_admin_password(
     session: AsyncSession = Depends(get_db_session),
 ) -> Response:
     current = await _require_manager(session, actor)
+    _require_mfa_for_totp_management(current, actor)
     target = await _get_managed_target(session, current, admin_id)
     target.hashed_password = get_password_hash(payload.password)
+    target.session_version += 1
     await session.execute(delete(AccountSession).where(AccountSession.admin_id == target.id))
     await session.execute(delete(AdminMfaResetCode).where(AdminMfaResetCode.admin_id == target.id))
     await session.commit()
@@ -109,6 +111,7 @@ async def lock_admin_account(
     _require_mfa_for_totp_management(current, actor)
     target = await _get_managed_target(session, current, admin_id)
     target.security_locked_at = datetime.now(UTC)
+    target.session_version += 1
     await session.execute(delete(AccountSession).where(AccountSession.admin_id == target.id))
     await session.execute(delete(AdminMfaResetCode).where(AdminMfaResetCode.admin_id == target.id))
     await session.commit()
@@ -126,6 +129,8 @@ async def unlock_admin_account(
     current = await _require_manager(session, actor)
     _require_mfa_for_totp_management(current, actor)
     target = await _get_managed_target(session, current, admin_id)
+    if target.security_locked_at is not None:
+        target.session_version += 1
     target.security_locked_at = None
     await session.commit()
     await session.refresh(target)
@@ -186,6 +191,7 @@ async def update_admin_totp_policy(
             target.totp_reenrollment_required = False
             changed = True
     if changed:
+        target.session_version += 1
         await session.execute(delete(AccountSession).where(AccountSession.admin_id == target.id))
         await session.commit()
         await session.refresh(target)
@@ -208,6 +214,7 @@ async def disable_admin_totp(
     target.totp_last_used_step = None
     target.totp_required = False
     target.totp_reenrollment_required = False
+    target.session_version += 1
     await session.execute(delete(AdminMfaRecoveryCode).where(AdminMfaRecoveryCode.admin_id == target.id))
     await session.execute(delete(AdminMfaResetCode).where(AdminMfaResetCode.admin_id == target.id))
     await session.execute(delete(AccountSession).where(AccountSession.admin_id == target.id))

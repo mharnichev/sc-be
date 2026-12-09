@@ -36,7 +36,12 @@ class FakeSession:
         return None
 
     async def scalar(self, statement):  # noqa: ANN001
-        return self.user
+        query = str(statement)
+        if "FROM admin_users" in query:
+            return self.user
+        if "FROM masters" in query:
+            return getattr(self.master, "id", None)
+        return None
 
     async def execute(self, statement):  # noqa: ANN001
         self.statements.append(statement)
