@@ -658,28 +658,20 @@ async def test_unlink_revokes_already_authenticated_staff_scope(client_factory, 
 
 
 @pytest.mark.anyio
-async def test_balance_bearer_does_not_revive_after_backoffice_login_is_reenabled(client_factory, accounts, monkeypatch):
-    actors, master_id, *_ = accounts
+async def test_legacy_shop_balance_login_is_removed_and_masters_cannot_read_balance(
+    client_factory, accounts, monkeypatch,
+):
+    actors, _, *_ = accounts
     monkeypatch.setattr(shop_balance, "ALLOWED_EMAILS", {actors.barber.email})
-    url = "/api/v1/shop-balance"
+    old_balance_api = "/api/v1/shop-balance"
+    backoffice_entries = "/api/v1/backoffice/shop-balance/entries?month=" + date.today().strftime("%Y-%m")
     async with client_factory("198.51.100.82") as client:
         credentials = {"username": actors.barber.email, "password": PASSWORD}
-        initial = await client.post(url + "/login", data=credentials)
-        assert initial.status_code == 200
-        headers = {"Authorization": "Bearer " + initial.json()["access_token"]}
-        entries = url + "/entries?month=" + date.today().strftime("%Y-%m")
-        assert (await client.get(entries, headers=headers)).status_code == 200
-        for enabled in (False, True):
-            response = await client.put(
-                f"{BO}/masters/{master_id}", headers=bearer(actors.admin), json={"login_enabled": enabled},
-            )
-            assert response.status_code == 200
-            assert (await client.get(entries, headers=headers)).status_code == 401
-        current = await client.post(url + "/login", data=credentials)
-        assert current.status_code == 200
-        assert (await client.get(entries, headers={
-            "Authorization": "Bearer " + current.json()["access_token"],
-        })).status_code == 200
+        assert (await client.post(old_balance_api + "/login", data=credentials)).status_code == 404
+        assert (await client.get(
+            old_balance_api + "/entries?month=" + date.today().strftime("%Y-%m"),
+        )).status_code == 404
+        assert (await client.get(backoffice_entries, headers=bearer(actors.barber))).status_code == 403
 
 
 

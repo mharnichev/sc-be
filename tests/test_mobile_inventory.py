@@ -47,6 +47,7 @@ def admin_principal(
         can_fiscalize_sales=False,
         can_manage_fiscal_settings=False,
         master_id=None,
+        email=f"admin-{identifier}@example.test",
     )
 
 

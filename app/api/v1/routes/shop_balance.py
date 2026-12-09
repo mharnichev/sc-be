@@ -1,23 +1,20 @@
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_serializer, field_validator
 from sqlalchemy import Date, cast, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.core.security import JWTError, create_scoped_token, decode_token
-from app.dependencies.auth import get_current_admin_user, load_admin_record
-from app.services.browser_access_tokens import AdminPrincipal
+from app.dependencies.auth import get_current_admin_user
 from app.models.admin_user import AdminUser
+from app.models.booking import Master
 from app.models.shop_balance import ShopBalanceEntry
-from app.services.auth import AuthService
-from app.services.shop_ingress_limits import admit_balance_login
+from app.services.browser_access_tokens import AdminPrincipal
 
 ALLOWED_EMAILS = {
     "admin.generated@example.com",
@@ -27,11 +24,7 @@ ALLOWED_EMAILS = {
 KYIV = ZoneInfo("Europe/Kyiv")
 Kind = Literal["income", "expense"]
 
-router = APIRouter(prefix="/shop-balance")
 backoffice_router = APIRouter(prefix="/shop-balance")
-BALANCE_SCOPE = "shop-balance"
-balance_bearer = OAuth2PasswordBearer(tokenUrl="/api/v1/shop-balance/login")
-auth_service = AuthService()
 Session = Annotated[AsyncSession, Depends(get_db_session)]
 
 
@@ -52,10 +45,6 @@ class EntryEdit(EntryDetails):
         if value is not None and not 2000 <= value.year <= 2099:
             raise ValueError("Entry date must be between 2000 and 2099")
         return value
-
-
-class EntryInput(EntryDetails):
-    id: UUID
 
 
 class EntryCreate(EntryEdit):
@@ -80,69 +69,33 @@ class EntryResponse(EntryDetails):
         return description
 
 
-def check_balance_email(user: AdminUser) -> AdminUser:
-    if user.email.casefold() not in ALLOWED_EMAILS:
+def check_balance_email(email: str | None) -> str:
+    if email is None:
+        raise HTTPException(401, detail={"code": "access_token_expired"})
+    if email.casefold() not in ALLOWED_EMAILS:
         raise HTTPException(403, "Shop balance access denied")
-    return user
-
-
-async def require_balance_access(
-    token: Annotated[str, Depends(balance_bearer)], session: Session,
-) -> AdminUser:
-    try:
-        payload = decode_token(token)
-    except JWTError:
-        payload = {}
-    subject = payload.get("sub")
-    if (
-        payload.get("scope") == BALANCE_SCOPE
-        and isinstance(subject, str) and len(subject) <= 10 and subject.isascii() and subject.isdecimal()
-        and 0 < int(subject) <= 2_147_483_647
-    ):
-        user = await session.get(AdminUser, int(subject))
-        if user is not None and user.is_active and payload.get("sv", 0) == (user.session_version or 0):
-            return check_balance_email(user)
-    raise HTTPException(401, "Invalid shop balance session", headers={"WWW-Authenticate": "Bearer"})
-
-
-BalanceUser = Annotated[AdminUser, Depends(require_balance_access)]
+    return email
 
 
 async def require_balance_editor(
     user: Annotated[AdminUser | AdminPrincipal, Depends(get_current_admin_user)],
     session: Session,
-) -> AdminUser:
-    return check_balance_email(await load_admin_record(session, user))
+) -> AdminUser | AdminPrincipal:
+    if isinstance(user, AdminPrincipal):
+        is_master = user.master_id is not None
+    else:
+        is_master = await session.scalar(
+            select(Master.id).where(Master.admin_user_id == user.id),
+        ) is not None
+    if is_master:
+        raise HTTPException(403, "Shop balance access denied")
+    check_balance_email(user.email)
+    return user
 
 
-BalanceEditor = Annotated[AdminUser, Depends(require_balance_editor)]
+BalanceEditor = Annotated[AdminUser | AdminPrincipal, Depends(require_balance_editor)]
 
 
-class ShopBalanceToken(BaseModel):
-    access_token: str
-
-
-@router.post("/login", response_model=ShopBalanceToken)
-async def login(
-    form: Annotated[OAuth2PasswordRequestForm, Depends()],
-    session: Session,
-    request: Request,
-    response: Response,
-) -> ShopBalanceToken:
-    email = form.username.casefold()
-    await admit_balance_login(request, email if email in ALLOWED_EMAILS else None)
-    user = await auth_service.authenticate(session, email=form.username, password=form.password)
-    check_balance_email(user)
-    response.headers["Cache-Control"] = "no-store"
-    return ShopBalanceToken(
-        access_token=create_scoped_token(
-            user.id, BALANCE_SCOPE, datetime.now(UTC) + timedelta(minutes=15),
-            session_version=user.session_version or 0,
-        ),
-    )
-
-
-@router.get("/entries", response_model=list[EntryResponse], dependencies=[Depends(require_balance_access)])
 @backoffice_router.get("/entries", response_model=list[EntryResponse], dependencies=[Depends(require_balance_editor)])
 async def list_entries(
     session: Session,
@@ -164,13 +117,6 @@ async def list_entries(
     return list(entries)
 
 
-@router.post("/entries", response_model=EntryResponse)
-async def create_entry(
-    payload: EntryInput, user: BalanceUser, session: Session, response: Response,
-) -> ShopBalanceEntry:
-    return await save_entry(payload, user, session, response)
-
-
 @backoffice_router.post("/entries", response_model=EntryResponse)
 async def create_backoffice_entry(
     payload: EntryCreate, user: BalanceEditor, session: Session, response: Response,
@@ -179,13 +125,19 @@ async def create_backoffice_entry(
 
 
 async def save_entry(
-    payload: EntryInput | EntryCreate, user: AdminUser, session: AsyncSession, response: Response,
+    payload: EntryCreate, user: AdminUser | AdminPrincipal, session: AsyncSession, response: Response,
     requested_date: date | None = None,
 ) -> ShopBalanceEntry:
     entry_date = requested_date or datetime.now(KYIV).date()
+    author_email = check_balance_email(user.email)
     statement = (
         insert(ShopBalanceEntry)
-        .values(**payload.model_dump(exclude={"entry_date"}), entry_date=entry_date, author_id=user.id, author_email=user.email)
+        .values(
+            **payload.model_dump(exclude={"entry_date"}),
+            entry_date=entry_date,
+            author_id=user.id,
+            author_email=author_email,
+        )
         .on_conflict_do_nothing(index_elements=[ShopBalanceEntry.id])
         .returning(ShopBalanceEntry)
     )
@@ -216,7 +168,11 @@ async def edit_entry(
     statement = (
         update(ShopBalanceEntry)
         .where(ShopBalanceEntry.id == entry_id)
-        .values(**payload.model_dump(exclude_none=True), updated_at=datetime.now(UTC), updated_by_email=user.email)
+        .values(
+            **payload.model_dump(exclude_none=True),
+            updated_at=datetime.now(UTC),
+            updated_by_email=check_balance_email(user.email),
+        )
         .returning(ShopBalanceEntry)
     )
     entry = (await session.scalars(statement)).one_or_none()

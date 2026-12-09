@@ -39,6 +39,7 @@ class AdminPrincipal:
     can_fiscalize_sales: bool
     can_manage_fiscal_settings: bool
     master_id: int | None
+    email: str | None
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,7 @@ def issue_admin_access_token(
         idle_expires_at=idle_expires_at,
         absolute_expires_at=absolute_expires_at,
         principal_claims={
+            "email": user.email,
             "is_active": user.is_active,
             "is_locked": user.is_locked,
             "mfa_verified": mfa_verified,
@@ -181,6 +183,7 @@ def decode_browser_access_token(
             totp_required = payload["totp_required"]
             can_manage_admin_users = payload["can_manage_admin_users"]
             master_id = payload["master_id"]
+            email = payload.get("email")
             if (
                 type(is_superuser) is not bool
                 or type(is_locked) is not bool
@@ -190,6 +193,7 @@ def decode_browser_access_token(
                 or is_locked
                 or (totp_required and not mfa_verified)
                 or (master_id is not None and type(master_id) is not int)
+                or (email is not None and (not isinstance(email, str) or not email.strip() or len(email) > 255))
             ):
                 raise ValueError
             principal: BrowserPrincipal = AdminPrincipal(
@@ -202,6 +206,7 @@ def decode_browser_access_token(
                 is_superuser=is_superuser,
                 can_manage_admin_users=can_manage_admin_users,
                 master_id=master_id,
+                email=email,
                 **permission_claims,
             )
         elif scope == CUSTOMER_BROWSER_SCOPE:
