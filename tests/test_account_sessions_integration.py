@@ -1,6 +1,10 @@
 import asyncio
+import base64
 from datetime import UTC, datetime, timedelta
+import hashlib
+import hmac
 import jwt
+import struct
 from uuid import uuid4
 
 import pytest
@@ -8,10 +12,10 @@ from fastapi import Depends, FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 
-from app.api.v1.routes import auth, customers
+from app.api.v1.routes import admin_users, auth, customers
 from app.core.config import settings
 from app.core.database import get_db_session
-from app.core.security import decode_token, get_password_hash, hash_otp_code
+from app.core.security import get_password_hash, hash_otp_code
 from app.models.account_session import AccountSession
 from app.dependencies.auth import (
     get_current_admin_user,
@@ -27,6 +31,8 @@ from app.models.customer_otp_code import CustomerOtpCode
 from app.services.account_sessions import (
     ADMIN_COOKIE, ADMIN_REFRESH_COOKIE, CUSTOMER_COOKIE, CUSTOMER_REFRESH_COOKIE,
 )
+from app.services import admin_mfa
+from app.services.admin_mfa import encrypt_totp_secret
 from app.services.auth import AuthService
 from app.services.browser_access_tokens import CustomerPrincipal
 from app.services.customer_auth import CustomerAuthService
@@ -68,6 +74,15 @@ BROWSER_RENEW_CASES = [
 ]
 
 
+def totp_code(secret: str, *, at: datetime | None = None) -> str:
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    counter = int((at or datetime.now(UTC)).timestamp()) // 30
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{value % 1_000_000:06d}"
+
+
 def refresh_cookie_name(cookie: str) -> str:
     return ADMIN_REFRESH_COOKIE if cookie == ADMIN_COOKIE else CUSTOMER_REFRESH_COOKIE
 
@@ -101,8 +116,10 @@ async def account_app(database, monkeypatch):
         return None
 
     monkeypatch.setattr(auth, "admit_backoffice_account", allow_auth_attempt)
+    monkeypatch.setattr(auth, "admit_backoffice_totp", allow_auth_attempt)
     app = FastAPI()
     app.include_router(auth.backoffice_router, prefix="/backoffice/auth")
+    app.include_router(admin_users.backoffice_router, prefix="/backoffice/admin-users")
     app.include_router(customers.public_router, prefix="/public/customers")
 
     async def protected_admin(current_user: AdminUser = Depends(get_current_admin_user)):
@@ -159,6 +176,8 @@ async def test_browser_session_lifecycle(account_app, database, login_path, body
         assert (await client.post(login_path, json=body)).status_code == 403
         response = await client.post(login_path, json=body, headers={"Origin": ORIGIN})
         assert response.status_code == 200
+        if cookie == ADMIN_COOKIE:
+            assert response.json()["next_step"] == "authenticated"
         assert "no-store" in response.headers["cache-control"]
         if response.content:
             assert "access_token" not in response.json()
@@ -240,6 +259,548 @@ async def test_browser_session_lifecycle(account_app, database, login_path, body
         assert "set-cookie" not in denied.headers
         assert client.cookies.get(cookie) == expired_snapshot
         assert int(denied.headers["content-length"]) == len(denied.content)
+
+
+@pytest.mark.anyio
+async def test_database_totp_flag_forces_enrollment_and_authenticator_code(account_app, database, monkeypatch):
+    class FrozenDateTime(datetime):
+        current = datetime.now(UTC).replace(microsecond=0)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+    monkeypatch.setattr(admin_mfa, "datetime", FrozenDateTime)
+
+    async def allow_email_rate_limit(*args, **kwargs):
+        return None
+
+    delivered_codes: list[str] = []
+
+    async def capture_reset_code(email: str, code: str):
+        delivered_codes.append(code)
+
+    monkeypatch.setattr(auth, "admit_backoffice_mfa_reset_email", allow_email_rate_limit)
+    monkeypatch.setattr(auth.email_notification_service, "send_admin_mfa_reset_code", capture_reset_code)
+    async with database() as session:
+        admin = await session.scalar(select(AdminUser).where(AdminUser.email == USERNAME))
+        admin.totp_required = True
+        await session.commit()
+
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
+        login = await client.post(
+            "/backoffice/auth/session",
+            json={"username": USERNAME, "password": PASSWORD},
+            headers={"Origin": ORIGIN},
+        )
+        assert login.status_code == 200
+        assert login.json()["next_step"] == "totp_setup"
+        assert "access_token" not in login.json()
+
+        setup = await client.post("/backoffice/auth/session/totp/setup", headers={"Origin": ORIGIN})
+        assert setup.status_code == 200
+        assert setup.headers["cache-control"] == "no-store, private"
+        secret = setup.json()["secret"]
+        assert setup.json()["otpauth_uri"].startswith("otpauth://totp/")
+        async with database() as session:
+            admin = await session.scalar(select(AdminUser).where(AdminUser.email == USERNAME))
+            assert admin.totp_pending_secret_encrypted
+            assert admin.totp_pending_secret_encrypted != secret
+
+        enabled = await client.post(
+            "/backoffice/auth/session/totp/setup/confirm",
+            json={"code": totp_code(secret, at=FrozenDateTime.current)},
+            headers={"Origin": ORIGIN},
+        )
+        assert enabled.status_code == 200
+        assert enabled.json()["next_step"] == "authenticated"
+        assert client.cookies.get(ADMIN_COOKIE)
+        assert client.cookies.get(ADMIN_REFRESH_COOKIE)
+        profile = await client.get("/backoffice/auth/me")
+        assert profile.status_code == 200
+
+        admin_id = profile.json()["id"]
+        logout = await client.delete(
+            "/backoffice/auth/session",
+            headers={"Origin": ORIGIN, "X-Expected-Principal": f"admin:{admin_id}"},
+        )
+        assert logout.status_code == 204
+
+        challenge = await client.post(
+            "/backoffice/auth/session",
+            json={"username": USERNAME, "password": PASSWORD},
+            headers={"Origin": ORIGIN},
+        )
+        assert challenge.status_code == 200
+        assert challenge.json()["next_step"] == "totp_code"
+        invalid = f"{(int(totp_code(secret)) + 1) % 1_000_000:06d}"
+        rejected = await client.post(
+            "/backoffice/auth/session/verify-totp",
+            json={"code": invalid},
+            headers={"Origin": ORIGIN},
+        )
+        assert rejected.status_code == 401
+        replayed = await client.post(
+            "/backoffice/auth/session/verify-totp",
+            json={"code": totp_code(secret, at=FrozenDateTime.current)},
+            headers={"Origin": ORIGIN},
+        )
+        assert replayed.status_code == 401
+        FrozenDateTime.current += timedelta(seconds=30)
+        verified = await client.post(
+            "/backoffice/auth/session/verify-totp",
+            json={"code": totp_code(secret, at=FrozenDateTime.current)},
+            headers={"Origin": ORIGIN},
+        )
+        assert verified.status_code == 200
+        assert verified.json()["next_step"] == "authenticated"
+        profile = await client.get("/backoffice/auth/me")
+        assert profile.status_code == 200
+
+        signed_out = await client.delete(
+            "/backoffice/auth/session",
+            headers={"Origin": ORIGIN, "X-Expected-Principal": f"admin:{profile.json()['id']}"},
+        )
+        assert signed_out.status_code == 204
+        reset_challenge = await client.post(
+            "/backoffice/auth/session",
+            json={"username": USERNAME, "password": PASSWORD},
+            headers={"Origin": ORIGIN},
+        )
+        assert reset_challenge.status_code == 200 and reset_challenge.json()["next_step"] == "totp_code"
+        assert (await client.post("/backoffice/auth/session/totp/reset-email", headers={"Origin": ORIGIN})).status_code == 200
+        reset_setup = await client.post(
+            "/backoffice/auth/session/totp/reset-email/confirm",
+            json={"code": delivered_codes[-1]},
+            headers={"Origin": ORIGIN},
+        )
+        assert reset_setup.status_code == 200 and reset_setup.json()["next_step"] == "totp_setup"
+        new_setup = await client.post("/backoffice/auth/session/totp/setup", headers={"Origin": ORIGIN})
+        new_secret = new_setup.json()["secret"]
+        completed_setup = await client.post(
+            "/backoffice/auth/session/totp/setup/confirm",
+            json={"code": totp_code(new_secret, at=FrozenDateTime.current)},
+            headers={"Origin": ORIGIN},
+        )
+        assert completed_setup.status_code == 200
+        assert len(completed_setup.json()["recovery_codes"]) == 10
+
+
+@pytest.mark.anyio
+async def test_admin_totp_opt_in_email_reset_reenrollment_and_self_disable(account_app, database, monkeypatch):
+    class FrozenDateTime(datetime):
+        current = datetime.now(UTC).replace(microsecond=0)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+    monkeypatch.setattr(admin_mfa, "datetime", FrozenDateTime)
+
+    async def allow_email_rate_limit(*args, **kwargs):
+        return None
+
+    delivered_codes: list[str] = []
+
+    async def capture_reset_code(email: str, code: str):
+        delivered_codes.append(code)
+
+    monkeypatch.setattr(auth, "admit_backoffice_mfa_reset_email", allow_email_rate_limit)
+    monkeypatch.setattr(auth.email_notification_service, "send_admin_mfa_reset_code", capture_reset_code)
+
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
+        login = await client.post("/backoffice/auth/session", json={"username": USERNAME, "password": PASSWORD}, headers={"Origin": ORIGIN})
+        assert login.status_code == 200 and login.json()["next_step"] == "authenticated"
+        initial = await client.get("/backoffice/auth/me")
+        assert initial.json()["totp_required"] is False
+        assert initial.json()["totp_reenrollment_required"] is False
+        admin_headers = {"Origin": ORIGIN, "X-Expected-Principal": f"admin:{initial.json()['id']}"}
+
+        setup = await client.post("/backoffice/auth/totp/setup", headers=admin_headers)
+        secret = setup.json()["secret"]
+        enabled = await client.post(
+            "/backoffice/auth/totp/setup/confirm",
+            json={"code": totp_code(secret, at=FrozenDateTime.current)},
+            headers=admin_headers,
+        )
+        assert enabled.status_code == 200
+        assert len(enabled.json()["recovery_codes"]) == 10
+        recovery_code = enabled.json()["recovery_codes"][0]
+        profile = await client.get("/backoffice/auth/me")
+        assert profile.json()["totp_enabled"] is True
+
+        signed_out = await client.delete(
+            "/backoffice/auth/session",
+            headers={"Origin": ORIGIN, "X-Expected-Principal": f"admin:{profile.json()['id']}"},
+        )
+        assert signed_out.status_code == 204
+        recovery_login = await client.post(
+            "/backoffice/auth/session", json={"username": USERNAME, "password": PASSWORD}, headers={"Origin": ORIGIN},
+        )
+        assert recovery_login.status_code == 200 and recovery_login.json()["next_step"] == "totp_code"
+        recovery_verify = await client.post(
+            "/backoffice/auth/session/verify-totp", json={"code": recovery_code}, headers={"Origin": ORIGIN},
+        )
+        assert recovery_verify.status_code == 200 and recovery_verify.json()["next_step"] == "authenticated"
+
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as replay_client:
+            replay_login = await replay_client.post(
+                "/backoffice/auth/session", json={"username": USERNAME, "password": PASSWORD}, headers={"Origin": ORIGIN},
+            )
+            assert replay_login.status_code == 200 and replay_login.json()["next_step"] == "totp_code"
+            replay = await replay_client.post(
+                "/backoffice/auth/session/verify-totp", json={"code": recovery_code}, headers={"Origin": ORIGIN},
+            )
+            assert replay.status_code == 401
+
+        sent = await client.post("/backoffice/auth/totp/reset-email", headers=admin_headers)
+        assert sent.status_code == 200 and delivered_codes
+        reset = await client.post(
+            "/backoffice/auth/totp/reset-email/confirm",
+            json={"code": delivered_codes[-1]},
+            headers=admin_headers,
+        )
+        assert reset.status_code == 200
+        assert reset.json()["next_step"] == "totp_setup"
+        assert reset.json()["requires_setup"] is True
+        after_reset = await client.get("/backoffice/auth/me")
+        assert after_reset.status_code == 401
+        setup = await client.post("/backoffice/auth/session/totp/setup", headers={"Origin": ORIGIN})
+        new_secret = setup.json()["secret"]
+        assert new_secret
+        assert "__Host-sc-backoffice-mfa" in client.cookies
+        reenrolled = await client.post(
+            "/backoffice/auth/session/totp/setup/confirm",
+            json={"code": totp_code(new_secret, at=FrozenDateTime.current)},
+            headers={"Origin": ORIGIN},
+        )
+        assert reenrolled.status_code == 200
+        assert len(reenrolled.json()["recovery_codes"]) == 10
+        after_setup = await client.get("/backoffice/auth/me")
+        assert after_setup.json()["totp_enabled"] is True
+        assert after_setup.json()["totp_required"] is False
+        assert after_setup.json()["totp_reenrollment_required"] is False
+
+        FrozenDateTime.current += timedelta(seconds=30)
+        disabled = await client.post(
+            "/backoffice/auth/totp/disable",
+            json={"code": totp_code(new_secret, at=FrozenDateTime.current)},
+            headers=admin_headers,
+        )
+        assert disabled.status_code == 200
+        after_disable = await client.get("/backoffice/auth/me")
+        assert after_disable.json()["totp_enabled"] is False
+        assert after_disable.json()["totp_required"] is False
+        assert after_disable.json()["totp_reenrollment_required"] is False
+
+        password_only = await client.post("/backoffice/auth/session", json={"username": USERNAME, "password": PASSWORD}, headers={"Origin": ORIGIN})
+        assert password_only.status_code == 200
+        assert password_only.json()["next_step"] == "authenticated"
+
+
+@pytest.mark.anyio
+async def test_master_is_not_forced_to_use_totp_but_can_enable_it(account_app, database, monkeypatch):
+    class FrozenDateTime(datetime):
+        current = datetime.now(UTC).replace(microsecond=0)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+    monkeypatch.setattr(admin_mfa, "datetime", FrozenDateTime)
+
+    async def allow_mfa_rate_limit(*args, **kwargs):
+        return None
+
+    delivered_codes: list[str] = []
+
+    async def capture_reset_code(email: str, code: str):
+        delivered_codes.append(code)
+
+    monkeypatch.setattr(auth, "admit_backoffice_mfa_reset_email", allow_mfa_rate_limit)
+    monkeypatch.setattr(auth, "admit_backoffice_account", allow_mfa_rate_limit)
+    monkeypatch.setattr(auth, "admit_backoffice_totp", allow_mfa_rate_limit)
+    monkeypatch.setattr(auth.email_notification_service, "send_admin_mfa_reset_code", capture_reset_code)
+    async with database() as session:
+        master_user = AdminUser(
+            email="voluntary-master@example.com", hashed_password=get_password_hash("master-password-123"),
+            is_active=True, is_superuser=False,
+        )
+        session.add(master_user)
+        await session.flush()
+        legacy_token_before_mfa = AuthService().issue_access_token(master_user)
+        master_user.totp_required = True
+        session.add(Master(admin_user_id=master_user.id, full_name="Test Master"))
+        await session.commit()
+
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
+        login = await client.post(
+            "/backoffice/auth/session",
+            json={"username": "voluntary-master@example.com", "password": "master-password-123"},
+            headers={"Origin": ORIGIN},
+        )
+        assert login.status_code == 200 and login.json()["next_step"] == "authenticated"
+        profile = await client.get("/backoffice/auth/me")
+        assert profile.json()["role"] == "barber"
+        assert profile.json()["totp_required"] is False
+        master_headers = {"Origin": ORIGIN, "X-Expected-Principal": f"admin:{profile.json()['id']}"}
+
+        setup = await client.post("/backoffice/auth/totp/setup", headers=master_headers)
+        secret = setup.json()["secret"]
+        enabled = await client.post(
+            "/backoffice/auth/totp/setup/confirm",
+            json={"code": totp_code(secret, at=FrozenDateTime.current)},
+            headers=master_headers,
+        )
+        assert enabled.status_code == 200
+        assert enabled.json()["recovery_codes"] is None
+        profile = await client.get("/backoffice/auth/me")
+        assert profile.json()["totp_enabled"] is True
+
+        FrozenDateTime.current += timedelta(seconds=30)
+        await client.delete(
+            "/backoffice/auth/session",
+            headers={"Origin": ORIGIN, "X-Expected-Principal": f"admin:{profile.json()['id']}"},
+        )
+        challenge = await client.post(
+            "/backoffice/auth/session",
+            json={"username": "voluntary-master@example.com", "password": "master-password-123"},
+            headers={"Origin": ORIGIN},
+        )
+        assert challenge.status_code == 200 and challenge.json()["next_step"] == "totp_code"
+        verified = await client.post(
+            "/backoffice/auth/session/verify-totp",
+            json={"code": totp_code(secret, at=FrozenDateTime.current)},
+            headers={"Origin": ORIGIN},
+        )
+        assert verified.status_code == 200
+        assert verified.json()["recovery_codes"] is None
+
+        sent = await client.post("/backoffice/auth/totp/reset-email", headers=master_headers)
+        assert sent.status_code == 200 and delivered_codes
+        reset = await client.post(
+            "/backoffice/auth/totp/reset-email/confirm",
+            json={"code": delivered_codes[-1]},
+            headers=master_headers,
+        )
+        assert reset.status_code == 200 and reset.json()["next_step"] == "authenticated"
+        assert reset.json()["requires_setup"] is False
+        profile = await client.get("/backoffice/auth/me")
+        assert profile.json()["totp_enabled"] is False
+        assert profile.json()["totp_required"] is False
+        assert profile.json()["totp_reenrollment_required"] is False
+
+        password_only = await client.post(
+            "/backoffice/auth/session",
+            json={"username": "voluntary-master@example.com", "password": "master-password-123"},
+            headers={"Origin": ORIGIN},
+        )
+        assert password_only.status_code == 200 and password_only.json()["next_step"] == "authenticated"
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as legacy_client:
+            revoked_legacy = await legacy_client.get(
+                "/test/protected-admin", headers={"Authorization": f"Bearer {legacy_token_before_mfa}"},
+            )
+            assert revoked_legacy.status_code == 401
+
+
+@pytest.mark.anyio
+async def test_superuser_delegates_admin_management_and_manager_can_lock_other_admin(account_app, database):
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as root_client:
+        root_login = await root_client.post(
+            "/backoffice/auth/session",
+            json={"username": USERNAME, "password": PASSWORD},
+            headers={"Origin": ORIGIN},
+        )
+        assert root_login.status_code == 200
+        root = await root_client.get("/backoffice/auth/me")
+        root_id = root.json()["id"]
+        root_headers = {"Origin": ORIGIN, "X-Expected-Principal": f"admin:{root_id}"}
+        created_manager = await root_client.post(
+            "/backoffice/admin-users",
+            json={"email": "manager@example.com", "password": "manager-password-123", "can_manage_admin_users": True},
+            headers=root_headers,
+        )
+        assert created_manager.status_code == 201
+        assert created_manager.json()["can_manage_admin_users"] is True
+
+    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as manager_client:
+        manager_login = await manager_client.post(
+            "/backoffice/auth/session",
+            json={"username": "manager@example.com", "password": "manager-password-123"},
+            headers={"Origin": ORIGIN},
+        )
+        assert manager_login.status_code == 200
+        manager = await manager_client.get("/backoffice/auth/me")
+        manager_id = manager.json()["id"]
+        manager_headers = {"Origin": ORIGIN, "X-Expected-Principal": f"admin:{manager_id}"}
+        assert (await manager_client.get("/backoffice/admin-users", headers=manager_headers)).status_code == 200
+        denied_escalation = await manager_client.post(
+            "/backoffice/admin-users",
+            json={"email": "another-manager@example.com", "password": "manager-password-456", "can_manage_admin_users": True},
+            headers=manager_headers,
+        )
+        assert denied_escalation.status_code == 403
+        denied_permission_grant = await manager_client.post(
+            "/backoffice/admin-users",
+            json={"email": "fiscal-admin@example.com", "password": "fiscal-password-456", "can_fiscalize_sales": True},
+            headers=manager_headers,
+        )
+        assert denied_permission_grant.status_code == 403
+        created_staff = await manager_client.post(
+            "/backoffice/admin-users",
+            json={"email": "staff-two@example.com", "password": "staff-password-123"},
+            headers=manager_headers,
+        )
+        assert created_staff.status_code == 201
+        staff_id = created_staff.json()["id"]
+        async with database() as session:
+            staff = await session.get(AdminUser, staff_id)
+            token_before_password_reset = AuthService().issue_access_token(staff)
+
+        blocked_password_reset = await manager_client.post(
+            f"/backoffice/admin-users/{staff_id}/password-reset",
+            json={"password": "staff-password-456"},
+            headers=manager_headers,
+        )
+        assert blocked_password_reset.status_code == 403
+        blocked_policy = await manager_client.patch(
+            f"/backoffice/admin-users/{staff_id}/totp-policy", json={"required": True}, headers=manager_headers,
+        )
+        assert blocked_policy.status_code == 403
+        blocked_reset = await manager_client.post(
+            f"/backoffice/admin-users/{staff_id}/totp-reset", headers=manager_headers,
+        )
+        blocked_disable = await manager_client.post(
+            f"/backoffice/admin-users/{staff_id}/totp-disable", headers=manager_headers,
+        )
+        assert blocked_reset.status_code == 403
+        assert blocked_disable.status_code == 403
+        manager_setup = await manager_client.post("/backoffice/auth/totp/setup", headers=manager_headers)
+        manager_totp_enabled = await manager_client.post(
+            "/backoffice/auth/totp/setup/confirm",
+            json={"code": totp_code(manager_setup.json()["secret"])},
+            headers=manager_headers,
+        )
+        assert manager_totp_enabled.status_code == 200
+        password_reset = await manager_client.post(
+            f"/backoffice/admin-users/{staff_id}/password-reset",
+            json={"password": "staff-password-456"},
+            headers=manager_headers,
+        )
+        assert password_reset.status_code == 204
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as legacy_client:
+            revoked_legacy = await legacy_client.get(
+                "/test/protected-admin", headers={"Authorization": f"Bearer {token_before_password_reset}"},
+            )
+            assert revoked_legacy.status_code == 401
+
+        async with database() as session:
+            staff = await session.get(AdminUser, staff_id)
+            token_before_policy_change = AuthService().issue_access_token(staff)
+
+        policy_on = await manager_client.patch(
+            f"/backoffice/admin-users/{staff_id}/totp-policy", json={"required": True}, headers=manager_headers,
+        )
+        assert policy_on.status_code == 200 and policy_on.json()["totp_required"] is True
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as forced_client:
+            forced = await forced_client.post(
+                "/backoffice/auth/session",
+                json={"username": "staff-two@example.com", "password": "staff-password-456"},
+                headers={"Origin": ORIGIN},
+            )
+            assert forced.status_code == 200 and forced.json()["next_step"] == "totp_setup"
+
+        policy_off = await manager_client.patch(
+            f"/backoffice/admin-users/{staff_id}/totp-policy", json={"required": False}, headers=manager_headers,
+        )
+        assert policy_off.status_code == 200 and policy_off.json()["totp_required"] is False
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as legacy_client:
+            revoked_legacy = await legacy_client.get(
+                "/test/protected-admin", headers={"Authorization": f"Bearer {token_before_policy_change}"},
+            )
+            assert revoked_legacy.status_code == 401
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as optional_client:
+            optional = await optional_client.post(
+                "/backoffice/auth/session",
+                json={"username": "staff-two@example.com", "password": "staff-password-456"},
+                headers={"Origin": ORIGIN},
+            )
+            assert optional.status_code == 200 and optional.json()["next_step"] == "authenticated"
+
+        created_master = await manager_client.post(
+            "/backoffice/admin-users",
+            json={"email": "managed-master@example.com", "password": "master-password-123"},
+            headers=manager_headers,
+        )
+        assert created_master.status_code == 201
+        master_id = created_master.json()["id"]
+        async with database() as session:
+            session.add(Master(admin_user_id=master_id, full_name="Managed Master"))
+            await session.commit()
+        account_rows = await manager_client.get("/backoffice/admin-users", headers=manager_headers)
+        assert next(row for row in account_rows.json() if row["id"] == master_id)["role"] == "barber"
+        cannot_force_master = await manager_client.patch(
+            f"/backoffice/admin-users/{master_id}/totp-policy", json={"required": True}, headers=manager_headers,
+        )
+        assert cannot_force_master.status_code == 409
+
+        async with database() as session:
+            staff = await session.get(AdminUser, staff_id)
+            token_before_lock = AuthService().issue_access_token(staff)
+
+        locked = await manager_client.post(f"/backoffice/admin-users/{staff_id}/lock", headers=manager_headers)
+        assert locked.status_code == 200
+        assert locked.json()["is_locked"] is True
+
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as locked_client:
+            rejected = await locked_client.post(
+                "/backoffice/auth/session",
+                json={"username": "staff-two@example.com", "password": "staff-password-456"},
+                headers={"Origin": ORIGIN},
+            )
+            assert rejected.status_code == 401
+        unlocked = await manager_client.post(f"/backoffice/admin-users/{staff_id}/unlock", headers=manager_headers)
+        assert unlocked.status_code == 200
+        assert unlocked.json()["is_locked"] is False
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as legacy_client:
+            revoked_legacy = await legacy_client.get(
+                "/test/protected-admin", headers={"Authorization": f"Bearer {token_before_lock}"},
+            )
+            assert revoked_legacy.status_code == 401
+
+        async with database() as session:
+            staff = await session.get(AdminUser, staff_id)
+            staff.totp_secret_encrypted = encrypt_totp_secret("JBSWY3DPEHPK3PXP")
+            staff.totp_enabled_at = datetime.now(UTC)
+            await session.commit()
+
+        reset = await manager_client.post(f"/backoffice/admin-users/{staff_id}/totp-reset", headers=manager_headers)
+        assert reset.status_code == 200
+        assert reset.json()["totp_enabled"] is False
+        assert reset.json()["totp_required"] is False
+        assert reset.json()["totp_reenrollment_required"] is True
+
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as reset_client:
+            reset_login = await reset_client.post(
+                "/backoffice/auth/session",
+                json={"username": "staff-two@example.com", "password": "staff-password-456"},
+                headers={"Origin": ORIGIN},
+            )
+            assert reset_login.status_code == 200
+            assert reset_login.json()["next_step"] == "totp_setup"
+            assert reset_client.cookies.get(ADMIN_REFRESH_COOKIE) is None
+
+        manager_disabled = await manager_client.post(f"/backoffice/admin-users/{staff_id}/totp-disable", headers=manager_headers)
+        assert manager_disabled.status_code == 200
+        assert manager_disabled.json()["totp_required"] is False
+        assert manager_disabled.json()["totp_reenrollment_required"] is False
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as disabled_client:
+            password_login = await disabled_client.post(
+                "/backoffice/auth/session",
+                json={"username": "staff-two@example.com", "password": "staff-password-456"},
+                headers={"Origin": ORIGIN},
+            )
+            assert password_login.status_code == 200 and password_login.json()["next_step"] == "authenticated"
 
 
 @pytest.mark.anyio
@@ -1371,39 +1932,22 @@ async def test_admin_and_master_binding_reject_stale_tab_and_preserve_bearer(acc
         assert "set-cookie" not in invalid_optional.headers
         assert client_b.cookies.get(ADMIN_COOKIE) == expired_admin_cookie
 
-        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as bearer_client:
-            bearer_login = await bearer_client.post(
-                "/backoffice/auth/login",
-                data={"username": "barber@example.com", "password": PASSWORD},
-            )
-            assert bearer_login.status_code == 200
-            bearer_response = await bearer_client.get(
-                "/test/protected-admin",
-                headers={
-                    "Authorization": f"Bearer {bearer_login.json()['access_token']}",
-                    "X-Expected-Principal": "admin:999",
-                },
-            )
-        assert bearer_response.status_code == 200
-        assert bearer_response.json() == {"id": admin_b_id}
+        assert (await client_b.post("/backoffice/auth/login", data={
+            "username": "barber@example.com", "password": PASSWORD,
+        })).status_code == 404
 
 
 @pytest.mark.anyio
-async def test_admin_api_refresh_consumes_previous_token_without_extending_expiry(account_app):
+async def test_legacy_admin_token_endpoints_are_removed(account_app):
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as client:
         login = await client.post("/backoffice/auth/login", data={"username": USERNAME, "password": PASSWORD})
-        assert login.status_code == 200
-        original = login.json()["refresh_token"]
-        first = await client.post("/backoffice/auth/refresh", json={"refresh_token": original})
-        assert first.status_code == 200
-        assert first.json()["refresh_token"] != original
-        assert decode_token(first.json()["refresh_token"])["exp"] == decode_token(original)["exp"]
-        assert (await client.post("/backoffice/auth/refresh", json={"refresh_token": original})).status_code == 401
+        refresh = await client.post("/backoffice/auth/refresh", json={"refresh_token": "unused"})
+        assert login.status_code == refresh.status_code == 404
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("change", ["password", "role"])
-async def test_admin_epoch_change_revokes_browser_and_api_sessions(account_app, database, change):
+async def test_admin_epoch_change_revokes_browser_sessions(account_app, database, change):
     async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as browser_client:
         browser_login = await browser_client.post(
             "/backoffice/auth/session",
@@ -1413,23 +1957,14 @@ async def test_admin_epoch_change_revokes_browser_and_api_sessions(account_app, 
         assert browser_login.status_code == 200
         browser_principal_id = (await browser_client.get("/backoffice/auth/me")).json()["id"]
 
-    async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as api_client:
-        api_login = await api_client.post(
-            "/backoffice/auth/login",
-            data={"username": USERNAME, "password": PASSWORD},
-        )
-        assert api_login.status_code == 200
-        access_token = api_login.json()["access_token"]
-        refresh_token = api_login.json()["refresh_token"]
-
-        async with database() as session:
-            user = (await session.scalars(select(AdminUser).where(AdminUser.email == USERNAME))).one()
-            if change == "password":
-                user.hashed_password = get_password_hash("replacement-password")
-            else:
-                user.is_superuser = False
-            user.session_version += 1
-            await session.commit()
+    async with database() as session:
+        user = (await session.scalars(select(AdminUser).where(AdminUser.email == USERNAME))).one()
+        if change == "password":
+            user.hashed_password = get_password_hash("replacement-password")
+        else:
+            user.is_superuser = False
+        user.session_version += 1
+        await session.commit()
 
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as revoked_browser:
             revoked_browser.cookies.update(browser_client.cookies)
@@ -1449,12 +1984,6 @@ async def test_admin_epoch_change_revokes_browser_and_api_sessions(account_app, 
             assert browser_refresh.status_code == 401
             assert browser_refresh.json()["detail"]["code"] == "session_expired"
             assert "set-cookie" not in browser_refresh.headers
-
-        bearer = {"Authorization": f"Bearer {access_token}"}
-        assert (await api_client.get("/backoffice/auth/me", headers=bearer)).status_code == 401
-        assert (await api_client.post(
-            "/backoffice/auth/refresh", json={"refresh_token": refresh_token},
-        )).status_code == 401
 
         async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as new_browser_client:
             new_browser = await new_browser_client.post(

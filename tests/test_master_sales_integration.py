@@ -55,7 +55,7 @@ async def setup_sale(database):
             QRCreate(expected_revision=own.revision, cash_register_id=fiscal.REGISTER, confirm=True), str(uuid4()))
         foreign = await qr_payment.create(session, await session.get(AdminUser, 3), other.id,
             QRCreate(expected_revision=other.revision, cash_register_id=fiscal.REGISTER, confirm=True), str(uuid4()))
-        token = AuthService().issue_token_pair(master).access_token
+        token = AuthService().issue_access_token(master)
         return product.id, own, other, attempt, foreign, token
 
 

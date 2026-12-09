@@ -115,6 +115,17 @@ async def test_actions_separate_and_rows_contain_only_hmac_not_source_phone_or_c
         assert "203.0.113.12" not in repr(vars(row))
 
 
+async def test_backoffice_totp_budget_is_account_wide(database):
+    for _ in range(5):
+        await ingress.admit_backoffice_totp("Admin@example.test", session_factory=database.first)
+    with pytest.raises(HTTPException) as raised:
+        await ingress.admit_backoffice_totp("admin@example.test", session_factory=database.second)
+    assert raised.value.status_code == 429
+    assert 1 <= int(raised.value.headers["Retry-After"]) <= 900
+    rows = [row for row in await events(database) if row.action == "backoffice_auth"]
+    assert len(rows) == 5
+
+
 async def test_spoofed_forwarding_headers_and_unknown_source_cannot_bypass(database, monkeypatch):
     monkeypatch.setattr(settings, "otp_source_send_limit", 1)
     assert await attempt(database.first, request(forwarded="198.51.100.1")) == 200

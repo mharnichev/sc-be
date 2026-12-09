@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordBearer
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,7 +31,7 @@ from app.services.browser_access_tokens import (
 from app.services.sales_access import deny_master, restricted_master
 from app.utils.customer_sessions import customer_token_allowed, session_version
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/backoffice/auth/login", auto_error=False)
+admin_bearer_scheme = HTTPBearer(auto_error=False)
 customer_bearer_scheme = HTTPBearer(auto_error=False)
 optional_bearer_scheme = HTTPBearer(auto_error=False)
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
@@ -145,10 +145,10 @@ def _browser_credentials_missing(request: Request, *, cookie: str) -> None:
 
 async def get_current_admin_user(
     request: Request,
-    token: str | None = Depends(oauth2_scheme),
+    credentials: HTTPAuthorizationCredentials | None = Depends(admin_bearer_scheme),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminUser | AdminPrincipal:
-    user = await _resolve_admin(request, token, session)
+    user = await _resolve_admin(request, credentials.credentials if credentials else None, session)
     if user is None:
         raise _credentials_exception()
     return user
@@ -168,10 +168,10 @@ async def get_current_admin_browser_user(
 
 async def get_current_admin_user_for_bootstrap(
     request: Request,
-    token: str | None = Depends(oauth2_scheme),
+    credentials: HTTPAuthorizationCredentials | None = Depends(admin_bearer_scheme),
     session: AsyncSession = Depends(get_db_session),
 ) -> AdminUser:
-    user = await _resolve_admin(request, token, session, allow_missing_principal=True)
+    user = await _resolve_admin(request, credentials.credentials if credentials else None, session, allow_missing_principal=True)
     if user is None:
         raise _credentials_exception()
     if isinstance(user, AdminPrincipal):
@@ -179,6 +179,7 @@ async def get_current_admin_user_for_bootstrap(
         if (
             account is None
             or not account.is_active
+            or account.is_locked
             or session_version(account) != user.session_version
         ):
             raise _credentials_exception()
@@ -272,7 +273,15 @@ async def _resolve_admin(
     if payload.get("scope") != "admin":
         return None
     user = await session.get(AdminUser, user_id)
-    if not user or not user.is_active or payload.get("sv", 0) != session_version(user):
+    master_id = await session.scalar(select(Master.id).where(Master.admin_user_id == user_id)) if user else None
+    if (
+        not user
+        or not user.is_active
+        or user.is_locked
+        or ((user.totp_required or user.totp_reenrollment_required) and (master_id is None or user.is_superuser))
+        or user.totp_enabled
+        or payload.get("sv", 0) != session_version(user)
+    ):
         return None
     return user
 

@@ -12,6 +12,8 @@ from app.models.sms_queue import SmsQueueJob, SmsAccountThrottle
 from app.models.segment import CustomerSegment
 from app.models.campaign_run import CampaignRun
 from app.models.admin_user import AdminUser
+from app.models.admin_mfa_reset_code import AdminMfaResetCode
+from app.models.admin_mfa_recovery_code import AdminMfaRecoveryCode
 from app.models.account_session import AccountSession
 from app.models.analytics import AnalyticsTrackingMarker
 from app.models.blog import BlogBrevoSyncJob, BlogSubscription, BlogSubscriptionEvent
@@ -93,6 +95,8 @@ all_models = [
     CustomerSegment,
     CampaignRun,
     AdminUser,
+    AdminMfaResetCode,
+    AdminMfaRecoveryCode,
     AccountSession,
     AnalyticsTrackingMarker,
     BlogSubscription,

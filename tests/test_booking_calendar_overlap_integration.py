@@ -81,6 +81,7 @@ async def test_stale_superuser_access_cannot_read_or_change_bookings(database,ac
             expires_at=now+timedelta(minutes=5),
             idle_expires_at=now+timedelta(days=30),
             absolute_expires_at=now+timedelta(days=30),
+            mfa_verified=False,
         )
         master=Master(full_name='Sensitive booking master')
         session.add(master)

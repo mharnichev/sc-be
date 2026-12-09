@@ -34,7 +34,11 @@ def admin_principal(
         id=identifier,
         session_version=0,
         is_active=True,
+        is_locked=False,
+        mfa_verified=False,
+        totp_required=False,
         is_superuser=is_superuser,
+        can_manage_admin_users=False,
         can_post_inventory=can_post_inventory,
         can_accept_qr_payments=can_accept_qr_payments,
         can_record_sales=can_record_sales,
@@ -43,6 +47,7 @@ def admin_principal(
         can_fiscalize_sales=False,
         can_manage_fiscal_settings=False,
         master_id=None,
+        email=f"admin-{identifier}@example.test",
     )
 
 
@@ -52,6 +57,8 @@ def live_admin_record(principal: AdminPrincipal) -> AdminUser:
         email=f"admin-{principal.id}@example.test",
         hashed_password="synthetic-test-hash",
         is_active=principal.is_active,
+        can_manage_admin_users=principal.can_manage_admin_users,
+        totp_required=principal.totp_required,
         session_version=principal.session_version,
         is_superuser=principal.is_superuser,
         can_post_inventory=principal.can_post_inventory,
