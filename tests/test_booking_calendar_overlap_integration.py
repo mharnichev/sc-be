@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from app.api.v1.routes import bookings as routes
+from app.core.config import settings
 from app.core.database import get_db_session
 from app.core.security import create_scoped_access_token
 from app.dependencies.auth import get_current_admin_user
@@ -108,7 +109,7 @@ async def test_stale_superuser_access_cannot_read_or_change_bookings(database,ac
     async def get_session():
         async with database() as session:yield session
     app.dependency_overrides[get_db_session]=get_session
-    origin='http://localhost:3000'
+    origin=next((value for value in settings.cors_origins if value.startswith('https://')), settings.cors_origins[0])
     headers={
         'Cookie':f'{ADMIN_COOKIE}={token}',
         'X-Expected-Principal':'admin:1',
