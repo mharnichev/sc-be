@@ -56,6 +56,8 @@ def live_admin_record(principal: AdminPrincipal) -> AdminUser:
         email=f"admin-{principal.id}@example.test",
         hashed_password="synthetic-test-hash",
         is_active=principal.is_active,
+        can_manage_admin_users=principal.can_manage_admin_users,
+        totp_required=principal.totp_required,
         session_version=principal.session_version,
         is_superuser=principal.is_superuser,
         can_post_inventory=principal.can_post_inventory,

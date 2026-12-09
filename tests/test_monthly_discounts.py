@@ -308,7 +308,7 @@ def test_openapi_exposes_accepted_query_and_decimal_string_contract(report):
     schema = app.openapi()
     operation = schema["paths"][PATH]["get"]
     assert {param["name"] for param in operation["parameters"]} == {"year", "month", "offset", "limit"}
-    assert operation["security"] == [{"OAuth2PasswordBearer": []}]
+    assert operation["security"] == [{"HTTPBearer": []}]
     item = schema["components"]["schemas"]["MonthlyDiscountItem"]
     assert {"type": "string"} in item["properties"]["discount_amount"]["anyOf"]
     assert {"type": "null"} in item["properties"]["discount_amount"]["anyOf"]
