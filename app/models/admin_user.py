@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Index, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base, TimestampMixin
@@ -23,6 +23,7 @@ class AdminUser(TimestampMixin, Base):
     totp_secret_encrypted: Mapped[str | None] = mapped_column(Text)
     totp_pending_secret_encrypted: Mapped[str | None] = mapped_column(Text)
     totp_enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    totp_last_used_step: Mapped[int | None] = mapped_column(BigInteger)
     can_post_inventory: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     can_accept_qr_payments: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)

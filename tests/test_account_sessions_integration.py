@@ -31,6 +31,8 @@ from app.models.customer_otp_code import CustomerOtpCode
 from app.services.account_sessions import (
     ADMIN_COOKIE, ADMIN_REFRESH_COOKIE, CUSTOMER_COOKIE, CUSTOMER_REFRESH_COOKIE,
 )
+from app.services import admin_mfa
+from app.services.admin_mfa import encrypt_totp_secret
 from app.services.auth import AuthService
 from app.services.browser_access_tokens import CustomerPrincipal
 from app.services.customer_auth import CustomerAuthService
@@ -114,6 +116,7 @@ async def account_app(database, monkeypatch):
         return None
 
     monkeypatch.setattr(auth, "admit_backoffice_account", allow_auth_attempt)
+    monkeypatch.setattr(auth, "admit_backoffice_totp", allow_auth_attempt)
     app = FastAPI()
     app.include_router(auth.backoffice_router, prefix="/backoffice/auth")
     app.include_router(admin_users.backoffice_router, prefix="/backoffice/admin-users")
@@ -259,7 +262,15 @@ async def test_browser_session_lifecycle(account_app, database, login_path, body
 
 
 @pytest.mark.anyio
-async def test_database_totp_flag_forces_enrollment_and_authenticator_code(account_app, database):
+async def test_database_totp_flag_forces_enrollment_and_authenticator_code(account_app, database, monkeypatch):
+    class FrozenDateTime(datetime):
+        current = datetime.now(UTC).replace(microsecond=0)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+    monkeypatch.setattr(admin_mfa, "datetime", FrozenDateTime)
     async with database() as session:
         admin = await session.scalar(select(AdminUser).where(AdminUser.email == USERNAME))
         admin.totp_required = True
@@ -287,7 +298,7 @@ async def test_database_totp_flag_forces_enrollment_and_authenticator_code(accou
 
         enabled = await client.post(
             "/backoffice/auth/session/totp/setup/confirm",
-            json={"code": totp_code(secret)},
+            json={"code": totp_code(secret, at=FrozenDateTime.current)},
             headers={"Origin": ORIGIN},
         )
         assert enabled.status_code == 200
@@ -318,9 +329,16 @@ async def test_database_totp_flag_forces_enrollment_and_authenticator_code(accou
             headers={"Origin": ORIGIN},
         )
         assert rejected.status_code == 401
+        replayed = await client.post(
+            "/backoffice/auth/session/verify-totp",
+            json={"code": totp_code(secret, at=FrozenDateTime.current)},
+            headers={"Origin": ORIGIN},
+        )
+        assert replayed.status_code == 401
+        FrozenDateTime.current += timedelta(seconds=30)
         verified = await client.post(
             "/backoffice/auth/session/verify-totp",
-            json={"code": totp_code(secret)},
+            json={"code": totp_code(secret, at=FrozenDateTime.current)},
             headers={"Origin": ORIGIN},
         )
         assert verified.status_code == 200
@@ -392,6 +410,27 @@ async def test_superuser_delegates_admin_management_and_manager_can_lock_other_a
         unlocked = await manager_client.post(f"/backoffice/admin-users/{staff_id}/unlock", headers=manager_headers)
         assert unlocked.status_code == 200
         assert unlocked.json()["is_locked"] is False
+
+        async with database() as session:
+            staff = await session.get(AdminUser, staff_id)
+            staff.totp_secret_encrypted = encrypt_totp_secret("JBSWY3DPEHPK3PXP")
+            staff.totp_enabled_at = datetime.now(UTC)
+            await session.commit()
+
+        reset = await manager_client.post(f"/backoffice/admin-users/{staff_id}/totp-reset", headers=manager_headers)
+        assert reset.status_code == 200
+        assert reset.json()["totp_enabled"] is False
+        assert reset.json()["totp_required"] is True
+
+        async with AsyncClient(transport=ASGITransport(app=account_app), base_url=ORIGIN) as reset_client:
+            reset_login = await reset_client.post(
+                "/backoffice/auth/session",
+                json={"username": "staff-two@example.com", "password": "staff-password-123"},
+                headers={"Origin": ORIGIN},
+            )
+            assert reset_login.status_code == 200
+            assert reset_login.json()["next_step"] == "totp_setup"
+            assert reset_client.cookies.get(ADMIN_REFRESH_COOKIE) is None
 
 
 @pytest.mark.anyio

@@ -23,6 +23,7 @@ def upgrade() -> None:
     op.add_column("admin_users", sa.Column("totp_secret_encrypted", sa.Text(), nullable=True))
     op.add_column("admin_users", sa.Column("totp_pending_secret_encrypted", sa.Text(), nullable=True))
     op.add_column("admin_users", sa.Column("totp_enabled_at", sa.DateTime(timezone=True), nullable=True))
+    op.add_column("admin_users", sa.Column("totp_last_used_step", sa.BigInteger(), nullable=True))
 
     op.execute("DROP TRIGGER bump_admin_browser_auth_version ON admin_users")
     op.execute("DROP FUNCTION bump_admin_browser_auth_version()")
@@ -33,6 +34,7 @@ def downgrade() -> None:
     op.execute("DROP TRIGGER bump_admin_browser_auth_version ON admin_users")
     op.execute("DROP FUNCTION bump_admin_browser_auth_version()")
     op.drop_column("admin_users", "totp_enabled_at")
+    op.drop_column("admin_users", "totp_last_used_step")
     op.drop_column("admin_users", "totp_pending_secret_encrypted")
     op.drop_column("admin_users", "totp_secret_encrypted")
     op.drop_column("admin_users", "totp_required")

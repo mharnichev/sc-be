@@ -128,9 +128,13 @@ async def reset_admin_totp(
 ) -> AdminUserResponse:
     current = await _require_manager(session, actor)
     target = await _get_managed_target(session, current, admin_id)
+    was_totp_enabled = target.totp_enabled
     target.totp_secret_encrypted = None
     target.totp_pending_secret_encrypted = None
     target.totp_enabled_at = None
+    target.totp_last_used_step = None
+    if was_totp_enabled:
+        target.totp_required = True
     await session.execute(delete(AccountSession).where(AccountSession.admin_id == target.id))
     await session.commit()
     await session.refresh(target)

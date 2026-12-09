@@ -47,29 +47,41 @@ def totp_uri(secret: str, email: str) -> str:
     return f"otpauth://totp/{label}?secret={secret}&issuer=Soul%20Cuts&algorithm=SHA1&digits=6&period=30"
 
 
-def verify_totp(secret: str, code: str, *, now: datetime | None = None) -> bool:
+def matching_totp_counter(secret: str, code: str, *, now: datetime | None = None) -> int | None:
     if len(code) != 6 or not code.isascii() or not code.isdigit():
-        return False
+        return None
     try:
         key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=False)
     except (ValueError, TypeError):
-        return False
+        return None
     timestamp = int((now or datetime.now(UTC)).timestamp())
     counter = timestamp // 30
+    matches: list[tuple[int, int]] = []
     for offset in (-1, 0, 1):
-        digest = hmac.new(key, struct.pack(">Q", counter + offset), hashlib.sha1).digest()
+        candidate = counter + offset
+        digest = hmac.new(key, struct.pack(">Q", candidate), hashlib.sha1).digest()
         start = digest[-1] & 0x0F
         number = (struct.unpack(">I", digest[start:start + 4])[0] & 0x7FFFFFFF) % 1_000_000
         if hmac.compare_digest(f"{number:06d}", code):
-            return True
-    return False
+            matches.append((candidate, offset))
+    if not matches:
+        return None
+    return min(matches, key=lambda match: (abs(match[1]), match[1] > 0))[0]
 
 
-def verify_encrypted_totp(encrypted: str, code: str) -> bool:
+def verify_encrypted_totp_counter(
+    encrypted: str,
+    code: str,
+    *,
+    last_used_step: int | None,
+) -> int | None:
     try:
-        return verify_totp(decrypt_totp_secret(encrypted), code)
+        matched_step = matching_totp_counter(decrypt_totp_secret(encrypted), code)
     except (InvalidTag, ValueError):
-        return False
+        return None
+    if matched_step is None or (last_used_step is not None and matched_step <= last_used_step):
+        return None
+    return matched_step
 
 
 def set_mfa_challenge(response: Response, user: AdminUser) -> None:

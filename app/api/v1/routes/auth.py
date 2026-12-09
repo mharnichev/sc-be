@@ -38,10 +38,10 @@ from app.services.admin_mfa import (
     require_mfa_challenge,
     set_mfa_challenge,
     totp_uri,
-    verify_encrypted_totp,
+    verify_encrypted_totp_counter,
 )
 from app.services.auth import AuthService, login_failed
-from app.services.shop_ingress_limits import admit_backoffice_account
+from app.services.shop_ingress_limits import admit_backoffice_account, admit_backoffice_totp
 
 backoffice_router = APIRouter()
 auth_service = AuthService()
@@ -81,8 +81,14 @@ async def open_browser_session(
                 next_step="totp_code",
                 challenge_expires_at=datetime.now(UTC) + timedelta(minutes=5),
             )
-        if not verify_encrypted_totp(user.totp_secret_encrypted or "", payload.totp_code):
+        await admit_backoffice_totp(user.email)
+        matched_step = verify_encrypted_totp_counter(
+            user.totp_secret_encrypted or "", payload.totp_code,
+            last_used_step=user.totp_last_used_step,
+        )
+        if matched_step is None:
             raise login_failed()
+        user.totp_last_used_step = matched_step
         mfa_verified = True
     elif user.totp_required:
         set_mfa_challenge(response, user)
@@ -116,8 +122,14 @@ async def verify_admin_login_totp(
     no_store(response)
     user = await require_mfa_challenge(request, session)
     await admit_backoffice_account(request, user.email.lower())
-    if not user.totp_enabled or not verify_encrypted_totp(user.totp_secret_encrypted or "", payload.code):
+    await admit_backoffice_totp(user.email)
+    matched_step = verify_encrypted_totp_counter(
+        user.totp_secret_encrypted or "", payload.code,
+        last_used_step=user.totp_last_used_step,
+    )
+    if not user.totp_enabled or matched_step is None:
         raise login_failed()
+    user.totp_last_used_step = matched_step
     clear_mfa_challenge(response)
     renewal = await start_browser_session(
         session, request, response, cookie=ADMIN_COOKIE, user=user, mfa_verified=True,
@@ -165,6 +177,7 @@ async def confirm_admin_totp_setup(
     no_store(response)
     user = await require_mfa_challenge(request, session)
     await admit_backoffice_account(request, user.email.lower())
+    await admit_backoffice_totp(user.email)
     encrypted_secret = user.totp_pending_secret_encrypted
     if encrypted_secret is None:
         raise HTTPException(
@@ -172,11 +185,16 @@ async def confirm_admin_totp_setup(
             detail="Start authenticator setup first",
             headers={"Cache-Control": "no-store, private"},
         )
-    if not verify_encrypted_totp(encrypted_secret, payload.code):
+    matched_step = verify_encrypted_totp_counter(
+        encrypted_secret, payload.code,
+        last_used_step=user.totp_last_used_step,
+    )
+    if matched_step is None:
         raise login_failed()
     user.totp_secret_encrypted = encrypted_secret
     user.totp_pending_secret_encrypted = None
     user.totp_enabled_at = datetime.now(UTC)
+    user.totp_last_used_step = matched_step
     await session.flush()
     await session.refresh(user)
     clear_mfa_challenge(response)
