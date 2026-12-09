@@ -39,7 +39,9 @@ from tests.test_shop_sales_integration import attach as attach_outbound, execute
 @pytest.mark.parametrize("kind", ["full", "partial"])
 async def test_post_dispatch_refund_uses_inspected_quantities_and_never_moves_stock(
         database, checkout_dependencies, online, monkeypatch, kind):
-    actor = SimpleNamespace(id=1)
+    async with database() as session:
+        actor = await session.get(AdminUser, 1)
+        assert actor is not None
     order_id, product_id = await seed(database, kind="nova_poshta", method="onlineCard", quantity=2)
     owner = None
     async with database() as session:
@@ -152,6 +154,8 @@ async def test_post_dispatch_refund_uses_inspected_quantities_and_never_moves_st
         operator.is_superuser = operator.can_post_inventory = operator.can_manage_shipments = False
         operator.can_record_sales = True
         await session.commit()
+        await session.refresh(operator)
+        actor = operator
 
     requests = []
     bank = {}

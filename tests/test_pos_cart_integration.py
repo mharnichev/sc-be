@@ -1,11 +1,13 @@
 """Exercise the POS cart through the mounted private API and isolated PostgreSQL."""
 import asyncio
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select, text
 
+from app.core.security import create_scoped_token
 from app.models.admin_user import AdminUser
 from app.models.category import Category
 from app.models.order import Order
@@ -174,11 +176,21 @@ async def test_quote_validation_role_and_anonymous_code_limit(client, database, 
         seller = await session.get(AdminUser, 3)
         seller.can_accept_qr_payments = False
         await session.commit()
+        await session.refresh(seller, attribute_names=["session_version"])
+        seller_token = create_scoped_token(
+            str(seller.id), "admin", datetime.now(UTC) + timedelta(minutes=5),
+            session_version=seller.session_version,
+        )
     rejected = await client.post(BASE + "/cart/quote", headers=auth(), json={"items": cart, "promo_code": "CART25"})
     assert rejected.status_code == 409 and rejected.json()["detail"]["code"] == "promo_not_applicable"
     body = checkout_body(cart, await quote(client, cart))
-    denied_quote = await client.post(BASE + "/cart/quote", headers=auth(3), json={"items": cart})
-    assert denied_quote.status_code == 403 and (await checkout(client, body, actor=3)).status_code == 403
+    seller_headers = {"Authorization": f"Bearer {seller_token}"}
+    denied_quote = await client.post(BASE + "/cart/quote", headers=seller_headers, json={"items": cart})
+    denied_checkout = await client.post(
+        BASE + "/checkouts", json=body,
+        headers={**seller_headers, "Idempotency-Key": str(uuid4())},
+    )
+    assert denied_quote.status_code == denied_checkout.status_code == 403
     async with database() as session:
         assert await session.scalar(select(func.count()).select_from(Order)) == 0
     assert mock_provider["post_calls"] == 0
