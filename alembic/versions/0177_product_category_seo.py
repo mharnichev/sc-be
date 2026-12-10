@@ -138,11 +138,8 @@ def upgrade() -> None:
     )
 
 def downgrade() -> None:
-    with op.get_context().autocommit_block():
-        op.execute("SET lock_timeout = '3s'")
-        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_product_reviews_product_created_at_id")
-        op.execute("RESET lock_timeout")
     op.execute("SET LOCAL lock_timeout = '3s'")
+    op.execute("DROP INDEX IF EXISTS ix_product_reviews_product_created_at_id")
     op.execute("DROP TRIGGER categories_touch_content_updated_at ON categories")
     op.execute("DROP TRIGGER products_touch_content_updated_at ON products")
     op.execute("DROP FUNCTION touch_category_content_updated_at()")

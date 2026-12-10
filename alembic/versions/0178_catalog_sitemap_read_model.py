@@ -243,7 +243,9 @@ def upgrade() -> None:
     )
     op.execute(
         """
-        CREATE FUNCTION seo_sitemap_refresh_product(p_product_id integer) RETURNS void
+        CREATE FUNCTION seo_sitemap_refresh_product(
+            p_product_id integer, p_category_lastmod timestamptz DEFAULT NULL
+        ) RETURNS void
         LANGUAGE plpgsql AS $$
         DECLARE
             product_row record;
@@ -266,7 +268,7 @@ def upgrade() -> None:
             ) VALUES (
                 'product', product_row.id, product_bucket,
                 '/products/' || product_row.slug,
-                product_row.content_updated_at,
+                GREATEST(product_row.content_updated_at, p_category_lastmod),
                 seo_sitemap_product_images(product_row.id),
                 product_row.is_active AND product_row.is_indexable
                     AND seo_sitemap_category_visible(product_row.category_id)
@@ -280,7 +282,7 @@ def upgrade() -> None:
             ON CONFLICT (entity_type, entity_id) DO UPDATE
             SET bucket = EXCLUDED.bucket,
                 url_path = EXCLUDED.url_path,
-                lastmod = EXCLUDED.lastmod,
+                lastmod = GREATEST(seo_sitemap_entries.lastmod, EXCLUDED.lastmod),
                 image_urls = EXCLUDED.image_urls,
                 is_eligible = EXCLUDED.is_eligible
             WHERE ROW(
@@ -288,7 +290,7 @@ def upgrade() -> None:
                 seo_sitemap_entries.lastmod, seo_sitemap_entries.image_urls,
                 seo_sitemap_entries.is_eligible
             ) IS DISTINCT FROM ROW(
-                EXCLUDED.bucket, EXCLUDED.url_path, EXCLUDED.lastmod,
+                EXCLUDED.bucket, EXCLUDED.url_path, GREATEST(seo_sitemap_entries.lastmod, EXCLUDED.lastmod),
                 EXCLUDED.image_urls, EXCLUDED.is_eligible
             );
         END;
@@ -530,22 +532,23 @@ def upgrade() -> None:
                     AND descendant.id <> NEW.id
                     AND (descendant.content_updated_at IS NULL OR descendant.content_updated_at < category_stamp);
 
-                WITH RECURSIVE descendants(id, path) AS (
-                    SELECT category.id, ARRAY[category.id]
-                    FROM categories AS category
-                    WHERE category.id = NEW.id
-                    UNION ALL
-                    SELECT child.id, descendants.path || child.id
-                    FROM categories AS child
-                    JOIN descendants ON child.parent_id = descendants.id
-                    WHERE NOT child.id = ANY(descendants.path)
+                -- Category edits advance the projection without locking inventory rows.
+                PERFORM seo_sitemap_refresh_product(product.id, category_stamp)
+                FROM products AS product
+                WHERE product.category_id IN (
+                    WITH RECURSIVE descendants(id, path) AS (
+                        SELECT category.id, ARRAY[category.id]
+                        FROM categories AS category
+                        WHERE category.id = NEW.id
+                        UNION ALL
+                        SELECT child.id, descendants.path || child.id
+                        FROM categories AS child
+                        JOIN descendants ON child.parent_id = descendants.id
+                        WHERE NOT child.id = ANY(descendants.path)
+                    )
+                    SELECT id FROM descendants
                 )
-                UPDATE products AS product
-                SET content_updated_at = GREATEST(
-                    COALESCE(product.content_updated_at, category_stamp), category_stamp
-                )
-                WHERE product.category_id IN (SELECT id FROM descendants)
-                    AND (product.content_updated_at IS NULL OR product.content_updated_at < category_stamp);
+                ORDER BY product.id;
             END IF;
 
             RETURN NEW;
@@ -757,14 +760,11 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    with op.get_context().autocommit_block():
-        op.execute("SET lock_timeout = '3s'")
-        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_products_category_id")
-        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_products_brand_id")
-        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_categories_parent_id")
-        op.execute("RESET lock_timeout")
-
+    # Keep the downgrade atomic with the live-ledger guard in older revisions.
     op.execute("SET LOCAL lock_timeout = '3s'")
+    op.execute("DROP INDEX IF EXISTS ix_products_category_id")
+    op.execute("DROP INDEX IF EXISTS ix_products_brand_id")
+    op.execute("DROP INDEX IF EXISTS ix_categories_parent_id")
     for table_name, trigger_name in (
         ("brands", "seo_sitemap_brand_changed"),
         ("product_reviews", "seo_sitemap_review_changed"),
@@ -790,7 +790,7 @@ def downgrade() -> None:
         "seo_sitemap_sync_category()",
         "seo_sitemap_sync_product()",
         "seo_sitemap_rebuild_categories()",
-        "seo_sitemap_refresh_product(integer)",
+        "seo_sitemap_refresh_product(integer, timestamp with time zone)",
         "seo_sitemap_product_images(integer)",
         "seo_sitemap_category_visible(integer)",
         "seo_sitemap_entry_changed()",
