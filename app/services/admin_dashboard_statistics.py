@@ -27,6 +27,7 @@ from app.schemas.statistics import (
     DashboardActionSignal,
     DashboardCapacityLeakage,
     DashboardCountMetric,
+    DashboardCreatedBooking,
     DashboardDatePeriod,
     DashboardDefinitions,
     DashboardExecutiveMetrics,
@@ -418,6 +419,7 @@ class AdminDashboardStatisticsService:
             session,
             master_id=master_id,
         )
+        created_bookings = await self._created_bookings(session, period=current, master_id=master_id)
         booking_funnel = await self.booking_funnel_service.aggregate(
             session,
             start=current.start,
@@ -492,6 +494,8 @@ class AdminDashboardStatisticsService:
                 ratings=ratings,
             ),
             services=services,
+            created_bookings_total=len(created_bookings),
+            created_bookings=created_bookings,
             booking_funnel=booking_funnel,
             telegram_bookings=self._telegram_booking_response(
                 telegram_current,
@@ -508,6 +512,17 @@ class AdminDashboardStatisticsService:
                 failed_review_deliveries=review_counts.failed_deliveries,
             ),
         )
+
+    async def _created_bookings(
+        self, session: AsyncSession, *, period: PeriodBounds, master_id: int | None
+    ) -> list[DashboardCreatedBooking]:
+        stmt = (
+            select(Booking.id, Booking.created_at, Booking.start_at, Booking.source, Booking.status)
+            .where(Booking.created_at >= period.start, Booking.created_at < period.end)
+            .order_by(Booking.created_at.desc(), Booking.id.desc())
+        )
+        rows = await session.execute(self._master_filter(stmt, master_id))
+        return [DashboardCreatedBooking(**row) for row in rows.mappings()]
 
     async def _telegram_booking_aggregate(
         self,

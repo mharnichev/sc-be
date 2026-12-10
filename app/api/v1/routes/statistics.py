@@ -129,6 +129,7 @@ async def get_admin_barbers_comparison(
     summary="Owner revenue, capacity, retention and leakage dashboard",
     description=(
         "Admin-only dashboard for an inclusive Europe/Kyiv calendar-date range. "
+        "Created bookings use the creation timestamp and are ordered newest first. "
         "Gross revenue uses completed booking snapshots and must not be interpreted as profit."
     ),
     responses={

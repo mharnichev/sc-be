@@ -26,6 +26,7 @@ from app.schemas.master_rewards import PolicyCommand, EntryCommand, ReviewComman
 from app.schemas.master_mono import MasterMonoCommand
 from app.schemas.order import OrderHandoverCreate
 from app.services import master_rewards as service, master_mono, local_sales
+from app.services.sales_access import snapshot_admin_actor
 from tests.test_inventory_integration import checkout_dependencies
 from tests.test_shop_fiscal_integration import template_database, database
 from tests.test_master_mono_integration import mock_provider, prepared, invoke, receipt
@@ -119,6 +120,37 @@ async def test_policy_unset_and_no_automatic_accrual(database, sale):
         await command(database,'entry',EntryCommand(order_id=sale[0],order_item_id=sale[1],master_id=sale[2],
             expected_order_revision=revision,expected_policy_revision=0,reason='manual'))
     assert error.value.detail['code'] == 'policy_not_configured'
+
+
+async def test_reward_write_rejects_stale_admin_mfa_policy(database):
+    async with database() as session:
+        account = await session.get(AdminUser, 1)
+        assert account is not None and account.is_superuser
+        stale_actor = snapshot_admin_actor(account)
+        current_policy = await service.policy(session)
+        account.totp_required = True
+        account.session_version += 1
+        await session.commit()
+
+    async with database() as session:
+        with pytest.raises(HTTPException) as denied:
+            await service.command(
+                session,
+                stale_actor,
+                'policy',
+                PolicyCommand(
+                    expected_revision=current_policy['revision'],
+                    rate_bps=1250,
+                    reason='synthetic stale MFA policy check',
+                ),
+                str(uuid4()),
+            )
+        assert denied.value.status_code == 401
+
+    async with database() as session:
+        assert await service.policy(session) == current_policy
+        assert await session.scalar(select(func.count()).select_from(RewardOperation)) == 0
+        assert await session.scalar(select(func.count()).select_from(RewardAudit)) == 0
 
 
 async def test_snapshot_idempotency_and_explicit_attribution(database, sale):
