@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import JSON, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, func, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.core.database import Base, TimestampMixin
@@ -24,6 +24,8 @@ class Product(TimestampMixin, Base):
             name="products_variant_group_requires_volume",
         ),
         Index("ix_products_top_sort", "is_top", "top_score"),
+        Index("ix_products_category_id", "category_id"),
+        Index("ix_products_brand_id", "brand_id"),
         Index("ix_products_variant_group_volume", "variant_group_key", "volume_ml"),
         CheckConstraint("purchase_unit_cost IS NULL OR purchase_unit_cost >= 0", name="products_purchase_cost_nonnegative"),
         CheckConstraint("stock_quantity >= 0", name="products_stock_quantity_nonnegative"),
@@ -44,6 +46,12 @@ class Product(TimestampMixin, Base):
     package_size: Mapped[str | None] = mapped_column(String(64), nullable=True)
     slug: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    seo_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    seo_description: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    is_indexable: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    content_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=func.now(), nullable=True,
+    )
     description_en: Mapped[str | None] = mapped_column(Text, nullable=True)
     ingredients: Mapped[str | None] = mapped_column(Text, nullable=True)
     ingredients_en: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -105,6 +113,9 @@ class Product(TimestampMixin, Base):
     wishlist_items = relationship("CustomerWishlistItem", back_populates="product", cascade="all, delete-orphan")
     reviews = relationship("ProductReview", back_populates="product", cascade="all, delete-orphan")
     views = relationship("ProductView", back_populates="product", cascade="all, delete-orphan")
+
+    def __init__(self, *, is_indexable: bool = True, **values: object) -> None:
+        super().__init__(is_indexable=is_indexable, **values)
 
     @property
     def effective_shop_price(self) -> Decimal:

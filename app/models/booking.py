@@ -88,6 +88,7 @@ class Master(TimestampMixin, Base):
     )
     show_on_master_block: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    public_content_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     admin_user = relationship("AdminUser")
     photo_upload = relationship(Upload, foreign_keys=[photo_upload_id])

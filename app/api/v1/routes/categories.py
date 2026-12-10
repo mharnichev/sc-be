@@ -89,6 +89,10 @@ def _category_node(category: Category) -> CategoryTreeNode:
         slug=category.slug,
         description=category.description,
         description_en=category.description_en,
+        seo_title=category.seo_title,
+        seo_description=category.seo_description,
+        is_indexable=category.is_indexable,
+        content_updated_at=category.content_updated_at,
         is_active=category.is_active,
         parent_id=category.parent_id,
         created_at=category.created_at,
@@ -338,7 +342,8 @@ async def public_category_tree(
                 {
                     "id": category.id,
                     "parent_id": category.parent_id,
-                    "updated_at": category.updated_at.isoformat() if category.updated_at else None,
+                    "content_updated_at": category.content_updated_at.isoformat() if category.content_updated_at else None,
+                    "is_indexable": category.is_indexable,
                     "has_products": category.id in product_category_ids,
                 }
                 for category in categories

@@ -20,15 +20,21 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from tests.test_segments_integration import anyio_backend  # noqa: F401
 
 
-def test_browser_refresh_migration_is_single_short_alembic_head():
+def test_admin_mfa_stays_in_the_single_alembic_chain():
     root = Path(__file__).resolve().parents[1]
     config = Config(str(root / "alembic.ini"))
     config.set_main_option("script_location", str(root / "alembic"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["0176_admin_mfa_security"]
+    heads = script.get_heads()
+    assert len(heads) == 1
+    assert len(heads[0]) <= 32
     revision = script.get_revision("0176_admin_mfa_security")
     assert revision.down_revision == "0175_browser_access_refresh"
     assert len(revision.revision) <= 32
+    assert revision.revision in {
+        candidate.revision
+        for candidate in script.iterate_revisions(heads[0], "0175_browser_access_refresh")
+    }
 
 
 @pytest.mark.anyio

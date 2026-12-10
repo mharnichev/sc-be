@@ -37,6 +37,9 @@ class ProductBase(_SanitizedProductDescriptions):
     slug: str = Field(min_length=2, max_length=255)
     description: str | None = None
     description_en: str | None = None
+    seo_title: str | None = Field(default=None, max_length=255)
+    seo_description: str | None = Field(default=None, max_length=500)
+    is_indexable: bool = True
     ingredients: str | None = Field(default=None, description="Склад: composition text, including any source qualifications.")
     ingredients_en: str | None = None
     usage: str | None = None
@@ -74,6 +77,9 @@ class ProductUpdate(_SanitizedProductDescriptions):
     slug: str | None = Field(default=None, min_length=2, max_length=255)
     description: str | None = None
     description_en: str | None = None
+    seo_title: str | None = Field(default=None, max_length=255)
+    seo_description: str | None = Field(default=None, max_length=500)
+    is_indexable: bool = True
     ingredients: str | None = None
     ingredients_en: str | None = None
     usage: str | None = None
@@ -108,6 +114,10 @@ class ProductResponse(TimestampedResponse, _SanitizedProductDescriptions):
     slug: str
     description: str | None
     description_en: str | None = None
+    seo_title: str | None = None
+    seo_description: str | None = None
+    is_indexable: bool = True
+    content_updated_at: datetime | None = None
     ingredients: str | None = None
     ingredients_en: str | None = None
     usage: str | None = None
@@ -158,6 +168,10 @@ class PublicProductResponse(TimestampedResponse, _SanitizedProductDescriptions):
     slug: str
     description: str | None
     description_en: str | None = None
+    seo_title: str | None = None
+    seo_description: str | None = None
+    is_indexable: bool = True
+    content_updated_at: datetime | None = None
     ingredients: str | None = None
     ingredients_en: str | None = None
     usage: str | None = None
@@ -284,6 +298,8 @@ class ShopProductCardResponse(BaseModel):
     product_type_en: str | None = None
     package_size: str | None
     slug: str
+    is_indexable: bool = True
+    content_updated_at: datetime | None = None
     sku: str | None
     brand_id: int | None
     category_id: int | None

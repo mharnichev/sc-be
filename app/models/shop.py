@@ -107,6 +107,7 @@ class ProductReview(TimestampMixin, Base):
     __table_args__ = (
         UniqueConstraint("product_id", "customer_id", name="uq_product_reviews_product_customer"),
         CheckConstraint("rating >= 1 AND rating <= 5", name="product_reviews_rating_range"),
+        Index("ix_product_reviews_product_created_at_id", "product_id", "created_at", "id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
