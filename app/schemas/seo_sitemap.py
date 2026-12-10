@@ -12,6 +12,7 @@ class SitemapBucket(BaseModel):
     bucket: int
     count: int
     version: str
+    lastmod: datetime | None = None
 
 
 class SitemapManifest(BaseModel):
@@ -28,3 +29,4 @@ class SitemapEntry(BaseModel):
 class SitemapSnapshot(BaseModel):
     version: str
     items: list[SitemapEntry]
+    lastmod: datetime | None = None
