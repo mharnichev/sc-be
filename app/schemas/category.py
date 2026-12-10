@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -13,6 +14,9 @@ class CategoryBase(BaseModel):
     slug: str = Field(min_length=2, max_length=255)
     description: str | None = None
     description_en: str | None = None
+    seo_title: str | None = Field(default=None, max_length=255)
+    seo_description: str | None = Field(default=None, max_length=500)
+    is_indexable: bool = True
     is_active: bool = True
     parent_id: int | None = None
 
@@ -27,6 +31,9 @@ class CategoryUpdate(BaseModel):
     slug: str | None = Field(default=None, min_length=2, max_length=255)
     description: str | None = None
     description_en: str | None = None
+    seo_title: str | None = Field(default=None, max_length=255)
+    seo_description: str | None = Field(default=None, max_length=500)
+    is_indexable: bool | None = None
     is_active: bool | None = None
     parent_id: int | None = None
 
@@ -38,6 +45,10 @@ class CategoryResponse(TimestampedResponse):
     slug: str
     description: str | None
     description_en: str | None = None
+    seo_title: str | None = None
+    seo_description: str | None = None
+    is_indexable: bool = True
+    content_updated_at: datetime | None = None
     is_active: bool
     parent_id: int | None
 

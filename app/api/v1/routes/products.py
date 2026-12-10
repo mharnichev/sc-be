@@ -208,8 +208,9 @@ def _customer_display_name(customer: Customer | None) -> str | None:
     return value or customer.phone
 
 
-def _review_response(review: ProductReview) -> ProductReviewResponse:
-    comments_count = len(review.comments) if _loaded_relationship(review, "comments") else 0
+def _review_response(review: ProductReview, *, comments_count: int | None = None) -> ProductReviewResponse:
+    if comments_count is None:
+        comments_count = len(review.comments) if _loaded_relationship(review, "comments") else 0
     return ProductReviewResponse(
         id=review.id,
         product_id=review.product_id,
@@ -221,6 +222,19 @@ def _review_response(review: ProductReview) -> ProductReviewResponse:
         created_at=review.created_at,
         updated_at=review.updated_at,
     )
+
+
+async def _review_comment_counts(session: AsyncSession, review_ids: list[int]) -> dict[int, int]:
+    if not review_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(ProductReviewComment.review_id, func.count(ProductReviewComment.id))
+            .where(ProductReviewComment.review_id.in_(review_ids))
+            .group_by(ProductReviewComment.review_id)
+        )
+    ).all()
+    return {review_id: int(count) for review_id, count in rows}
 
 
 def _review_comment_response(comment: ProductReviewComment) -> ProductReviewCommentResponse:
@@ -751,6 +765,8 @@ async def list_products(
 @public_router.get("/{product_id}/reviews", response_model=ProductReviewListResponse)
 async def list_product_reviews(
     product_id: int,
+    limit: int | None = Query(default=None, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     session: AsyncSession = Depends(get_db_session),
 ) -> ProductReviewListResponse:
     visibility = await CatalogVisibility.load(session)
@@ -761,24 +777,23 @@ async def list_product_reviews(
     ).scalar_one_or_none()
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
-    reviews = list(
-        (
-            await session.execute(
-                select(ProductReview)
-                .options(selectinload(ProductReview.customer), selectinload(ProductReview.comments))
-                .where(ProductReview.product_id == product_id)
-                .order_by(ProductReview.created_at.desc(), ProductReview.id.desc())
-            )
-        )
-        .scalars()
-        .all()
+    reviews_stmt = (
+        select(ProductReview)
+        .options(selectinload(ProductReview.customer))
+        .where(ProductReview.product_id == product_id)
+        .order_by(ProductReview.created_at.desc(), ProductReview.id.desc())
+        .offset(offset)
     )
+    if limit is not None:
+        reviews_stmt = reviews_stmt.limit(limit)
+    reviews = list((await session.execute(reviews_stmt)).scalars().all())
+    comment_counts = await _review_comment_counts(session, [review.id for review in reviews])
     stats = await _review_stats(session, [product_id])
     average_rating, reviews_count = stats.get(product_id, (None, 0))
     return ProductReviewListResponse(
         total=reviews_count,
         average_rating=average_rating,
-        items=[_review_response(review) for review in reviews],
+        items=[_review_response(review, comments_count=comment_counts.get(review.id, 0)) for review in reviews],
     )
 
 

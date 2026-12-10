@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import JSON, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, func, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.core.database import Base, TimestampMixin
@@ -44,6 +44,12 @@ class Product(TimestampMixin, Base):
     package_size: Mapped[str | None] = mapped_column(String(64), nullable=True)
     slug: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    seo_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    seo_description: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    is_indexable: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    content_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=func.now(), nullable=True,
+    )
     description_en: Mapped[str | None] = mapped_column(Text, nullable=True)
     ingredients: Mapped[str | None] = mapped_column(Text, nullable=True)
     ingredients_en: Mapped[str | None] = mapped_column(Text, nullable=True)

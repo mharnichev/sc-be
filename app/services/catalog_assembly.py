@@ -201,6 +201,8 @@ def build_shop_product_card(
         product_type_en=product.product_type_en,
         package_size=product.package_size,
         slug=product.slug,
+        is_indexable=product.is_indexable,
+        content_updated_at=product.content_updated_at,
         sku=product.sku,
         brand_id=product.brand_id,
         category_id=product.category_id,
