@@ -8,20 +8,27 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
 
-class ShopRedirect(Base):
-    __tablename__ = "shop_redirects"
+class SiteRedirect(Base):
+    __tablename__ = "site_redirects"
     __table_args__ = (
-        Index("uq_shop_redirects_source_path", "source_path", unique=True),
+        Index("uq_site_redirects_source_path", "source_path", unique=True),
         Index(
-            "ix_shop_redirects_target",
+            "ix_site_redirects_target",
             "target_kind",
             "target_id",
             postgresql_where=text("target_id IS NOT NULL"),
         ),
-        Index("ix_shop_redirects_created", desc("created_at"), desc("id")),
+        Index("ix_site_redirects_created", desc("created_at"), desc("id")),
+        Index(
+            "ix_site_redirects_section_created",
+            "section",
+            desc("created_at"),
+            desc("id"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    section: Mapped[str] = mapped_column(String(16), nullable=False)
     source_path: Mapped[str] = mapped_column(String(500), nullable=False)
     origin: Mapped[str] = mapped_column(String(16), nullable=False)
     target_kind: Mapped[str] = mapped_column(String(16), nullable=False)

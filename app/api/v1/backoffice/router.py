@@ -27,7 +27,7 @@ from app.api.v1.routes import (
     repeat_booking,
     shop_balance,
     shop_promotions,
-    shop_redirects,
+    site_redirects,
     statistics,
     uploads,
 )
@@ -49,7 +49,7 @@ router.include_router(shop_checkbox.backoffice_router, tags=["backoffice:shop-ch
 router.include_router(auth.backoffice_router, prefix="/auth", tags=["backoffice:auth"])
 router.include_router(admin_users.backoffice_router, prefix="/admin-users", tags=["backoffice:admin-users"])
 router.include_router(products.backoffice_router, prefix="/products", tags=["backoffice:products"])
-router.include_router(shop_redirects.backoffice_router, tags=["backoffice:shop-redirects"])
+router.include_router(site_redirects.backoffice_router, tags=["backoffice:seo-redirects"])
 router.include_router(promotions.backoffice_router, prefix="/promotions", tags=["backoffice:promotions"])
 router.include_router(
     shop_promotions.backoffice_router,

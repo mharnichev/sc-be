@@ -24,7 +24,7 @@ from app.api.v1.routes import (
     repeat_booking,
     seo_sitemap,
     shop_promotions,
-    shop_redirects,
+    site_redirects,
     waitlist,
     waitlist_offers,
 )
@@ -37,7 +37,7 @@ router.include_router(health.public_router, tags=["public:health"])
 router.include_router(products.public_router, prefix="/products", tags=["public:products"])
 router.include_router(categories.public_router, prefix="/categories", tags=["public:categories"])
 router.include_router(seo_sitemap.public_router, tags=["public:seo-sitemap"])
-router.include_router(shop_redirects.public_router, tags=["public:shop-redirects"])
+router.include_router(site_redirects.public_router, tags=["public:seo-redirects"])
 router.include_router(brands.public_router, prefix="/brands", tags=["public:brands"])
 router.include_router(orders.public_router, prefix="/orders", tags=["public:orders"])
 router.include_router(

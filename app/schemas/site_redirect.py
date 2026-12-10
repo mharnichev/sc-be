@@ -4,19 +4,24 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
-class ShopRedirectCreate(BaseModel):
+RedirectSection = Literal["shop", "blog", "barbershop"]
+RedirectSectionFilter = RedirectSection | None
+
+
+class SiteRedirectCreate(BaseModel):
     source_path: str = Field(min_length=1, max_length=500)
     target_path: str = Field(min_length=1, max_length=500)
 
 
-class ShopRedirectUpdate(BaseModel):
+class SiteRedirectUpdate(BaseModel):
     source_path: str | None = Field(default=None, min_length=1, max_length=500)
     target_path: str | None = Field(default=None, min_length=1, max_length=500)
     is_active: bool | None = None
 
 
-class ShopRedirectResponse(BaseModel):
+class SiteRedirectResponse(BaseModel):
     id: int
+    section: RedirectSection
     source_path: str
     target_path: str | None
     origin: Literal["manual", "automatic"]
@@ -24,10 +29,10 @@ class ShopRedirectResponse(BaseModel):
     created_at: datetime
 
 
-class ShopRedirectListResponse(BaseModel):
-    items: list[ShopRedirectResponse]
+class SiteRedirectListResponse(BaseModel):
+    items: list[SiteRedirectResponse]
     total: int
 
 
-class ShopRedirectResolution(BaseModel):
+class SiteRedirectResolution(BaseModel):
     location: str
