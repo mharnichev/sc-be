@@ -24,6 +24,8 @@ class Product(TimestampMixin, Base):
             name="products_variant_group_requires_volume",
         ),
         Index("ix_products_top_sort", "is_top", "top_score"),
+        Index("ix_products_category_id", "category_id"),
+        Index("ix_products_brand_id", "brand_id"),
         Index("ix_products_variant_group_volume", "variant_group_key", "volume_ml"),
         CheckConstraint("purchase_unit_cost IS NULL OR purchase_unit_cost >= 0", name="products_purchase_cost_nonnegative"),
         CheckConstraint("stock_quantity >= 0", name="products_stock_quantity_nonnegative"),
