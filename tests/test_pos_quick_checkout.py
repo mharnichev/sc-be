@@ -6,7 +6,7 @@ from uuid import uuid4
 from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import func,select
+from sqlalchemy import func,select,text
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.product import Product
@@ -30,6 +30,8 @@ async def sellers(database):
         for ident in (2,3):
             s.add(AdminUser(id=ident,email=f'pos-{ident}@example.test',hashed_password='unused',is_active=True,is_superuser=False,can_record_sales=True,can_accept_qr_payments=True))
             s.add(Master(admin_user_id=ident,full_name=f'Synthetic seller {ident}'))
+        s.add(AdminUser(id=5,email='pos-cashier@example.test',hashed_password='unused',is_active=True,
+            is_superuser=False,can_record_sales=True,can_accept_qr_payments=True))
         await s.commit()
 
 @pytest.fixture
@@ -67,6 +69,62 @@ async def test_concurrent_tabs_same_intent_dispatch_once(database,product,checko
     assert all(isinstance(r,dict) for r in results),results
     assert len({r['order_id'] for r in results})==1
     assert mock_provider['post_calls']==1
+
+async def test_mfa_policy_change_before_provider_start_blocks_pos_write(
+    database, product, checkout_dependencies, mock_provider, monkeypatch,
+):
+    provider_phase_committed = asyncio.Event()
+    continue_to_provider = asyncio.Event()
+    start_provider = pos.ensure_started
+
+    async def pause_before_provider(session, actor, checkout_id, key):
+        provider_phase_committed.set()
+        await continue_to_provider.wait()
+        return await start_provider(session, actor, checkout_id, key)
+
+    monkeypatch.setattr(pos, 'ensure_started', pause_before_provider)
+    task = asyncio.create_task(call(database, pos.create, payload(product), str(uuid4()), actor_id=5))
+    try:
+        await asyncio.wait_for(provider_phase_committed.wait(), timeout=5)
+        async with database() as security_update:
+            await security_update.begin()
+            account = await security_update.scalar(
+                select(AdminUser).where(AdminUser.id == 5).with_for_update()
+            )
+            assert account is not None
+            account.totp_required = True
+            account.session_version += 1
+            await security_update.flush()
+            continue_to_provider.set()
+
+            deadline = asyncio.get_running_loop().time() + 5
+            blocked = False
+            while asyncio.get_running_loop().time() < deadline:
+                async with database() as observer:
+                    blocked = bool(await observer.scalar(text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                        "WHERE wait_event_type = 'Lock' AND query ILIKE '%admin_users%' "
+                        "AND query ILIKE '%FOR SHARE%' AND pid <> pg_backend_pid())"
+                    )))
+                if blocked:
+                    break
+                await asyncio.sleep(0.01)
+            assert blocked, 'POS provider start did not wait for the account policy lock'
+            await security_update.commit()
+
+        with pytest.raises(HTTPException) as denied:
+            await asyncio.wait_for(task, timeout=5)
+        assert denied.value.status_code == 401
+        assert mock_provider['post_calls'] == 0
+        async with database() as session:
+            assert await session.scalar(select(func.count()).select_from(Order)) == 1
+            assert await session.scalar(select(func.count()).select_from(POSCheckoutIntent)) == 1
+            assert await session.scalar(select(func.count()).select_from(MasterMonoCreateRequest)) == 0
+    finally:
+        continue_to_provider.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 async def test_price_change_rolls_back_all_and_explicit_confirmation(database,product,checkout_dependencies,mock_provider):
     body=payload(product).model_copy(update={'expected_amount_minor':9900})
