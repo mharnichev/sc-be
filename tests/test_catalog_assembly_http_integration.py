@@ -64,7 +64,8 @@ PRODUCT_INPUTS = {
 def category_golden(category_id):
     row = next(row for row in CATEGORY_INPUTS if row[0] == category_id)
     return dict(id=row[0], name=row[1], name_en=None, slug=row[2], parent_id=row[3], is_active=row[4],
-                description=None, description_en=None, created_at=STAMP, updated_at=STAMP)
+                description=None, description_en=None, seo_title=None, seo_description=None,
+                is_indexable=True, content_updated_at=STAMP, created_at=STAMP, updated_at=STAMP)
 
 
 def product_golden(product_id, *, catalog=False):
@@ -81,7 +82,8 @@ def product_golden(product_id, *, catalog=False):
     result = dict(
         id=product_id, name=raw["name"], name_en=None, product_type_en=None, slug=raw["slug"], old_name=None,
         model_name=raw.get("model_name"), product_type=None, package_size=None,
-        description=None, description_en=None, ingredients=None, ingredients_en=None, short_description=None, short_description_en=None,
+        description=None, seo_title=None, seo_description=None, is_indexable=True, content_updated_at=STAMP,
+        description_en=None, ingredients=None, ingredients_en=None, short_description=None, short_description_en=None,
         usage=None, usage_en=None,
         price="100.00" if product_id == 101 else raw["price"],
         recommended_retail_price=None, shop_price=None, sku=f"CAT-{product_id}",
@@ -134,7 +136,7 @@ def page_golden(ids, *, total=None, page=1, page_size=20):
 async def catalog(database):
     async with database() as session:
         session.add_all([Category(id=cid, name=name, slug=slug, parent_id=parent, is_active=active,
-                                 created_at=AT, updated_at=AT)
+                                 content_updated_at=AT, created_at=AT, updated_at=AT)
                          for cid, name, slug, parent, active in CATEGORY_INPUTS])
         session.add(Brand(id=31, name="Synthetic brand", slug="synthetic-brand", created_at=AT, updated_at=AT))
         session.add_all([Customer(id=cid, phone=f"+3805000000{cid}", name=f"Synthetic {cid}")
@@ -146,7 +148,8 @@ async def catalog(database):
             values["price"] = Decimal(values["price"])
             if "top_score" in values:
                 values["top_score"] = Decimal(values["top_score"])
-            product = Product(id=pid, sku=f"CAT-{pid}", brand_id=31, created_at=AT, updated_at=AT, **values)
+            product = Product(id=pid, sku=f"CAT-{pid}", brand_id=31,
+                              content_updated_at=AT, created_at=AT, updated_at=AT, **values)
             seeded_products[pid] = product
             session.add(product)
         await session.flush()

@@ -64,12 +64,16 @@ async def test_populated_0152_upgrade_and_forward_recovery(database, template_da
     await asyncio.to_thread(migration.upgrade, config, "head")
     upgraded = dict(await snapshot(database))
     assert upgraded.pop("revision") == script.get_current_head()
-    # Additive migrations leave these new fields empty on legacy products.
+    # Additive migrations leave the new SEO fields empty/defaulted on legacy products.
     added = {
         "usage": None,
         "usage_en": None,
         "supplier_purchase_unit_cost": None,
         "barbershop_price_override": None,
+        "content_updated_at": None,
+        "is_indexable": True,
+        "seo_description": None,
+        "seo_title": None,
     }
     assert all(added.keys().isdisjoint(product) for product in before["products"])
     expected = {**before, "products": [{**product, **added} for product in before["products"]]}
