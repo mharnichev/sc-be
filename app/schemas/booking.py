@@ -329,6 +329,7 @@ class MasterResponse(TimestampedResponse):
     avatar: UploadResponse | None = None
     show_on_master_block: bool = Field(serialization_alias="showOnMasterBlock")
     is_active: bool
+    public_content_updated_at: datetime | None = None
     services: list[BarberServiceResponse] = Field(default_factory=list)
 
     @field_validator("position", mode="before")
