@@ -189,6 +189,7 @@ def _product_card_stmt(visibility: CatalogVisibility) -> Select[tuple[Product]]:
                 Product.attributes_json, Product.is_active, Product.price, Product.shop_price,
                 Product.stock_quantity, Product.reserved_quantity, Product.allow_backorder,
                 Product.created_at, Product.is_top,
+                Product.is_indexable, Product.content_updated_at,
                 raiseload=True,
             ),
             selectinload(Product.brand).load_only(Brand.id, Brand.name, Brand.slug),
