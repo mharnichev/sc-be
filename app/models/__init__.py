@@ -57,6 +57,7 @@ from app.models.messaging import (
 )
 from app.models.order import Order, OrderItem, OrderStatus
 from app.models.product import Product
+from app.models.shop_redirect import ShopRedirect
 from app.models.inventory import (
     InventoryCount,
     InventoryCountItem,
@@ -136,6 +137,7 @@ all_models = [
     MasterMessageDelivery,
     MasterScheduleReminder,
     Product,
+    ShopRedirect,
     InventoryMovement,
     InventoryReceipt,
     InventoryReceiptItem,
