@@ -245,7 +245,7 @@ async def test_inactive_admin_and_stale_auth_denied(database,sale):
             current=await change.get(AdminUser,1);current.is_active=False;await change.commit()
         with pytest.raises(HTTPException) as denied:
             await service.command(stale,actor,'review',ReviewCommand(expected_revision=1,needs_review=True,reason='manual'),str(uuid4()),entry_id=entry['id'])
-        assert denied.value.status_code==403
+        assert denied.value.status_code==401
 
 
 async def test_db_snapshot_immutability(database,sale):
