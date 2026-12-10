@@ -33,7 +33,7 @@ class CategoryUpdate(BaseModel):
     description_en: str | None = None
     seo_title: str | None = Field(default=None, max_length=255)
     seo_description: str | None = Field(default=None, max_length=500)
-    is_indexable: bool | None = None
+    is_indexable: bool = True
     is_active: bool | None = None
     parent_id: int | None = None
 

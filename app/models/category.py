@@ -30,3 +30,6 @@ class Category(TimestampMixin, Base):
     products = relationship("Product", back_populates="category")
     parent = relationship("Category", remote_side=lambda: Category.id, back_populates="children")
     children = relationship("Category", back_populates="parent")
+
+    def __init__(self, *, is_indexable: bool = True, **values: object) -> None:
+        super().__init__(is_indexable=is_indexable, **values)

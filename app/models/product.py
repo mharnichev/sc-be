@@ -114,6 +114,9 @@ class Product(TimestampMixin, Base):
     reviews = relationship("ProductReview", back_populates="product", cascade="all, delete-orphan")
     views = relationship("ProductView", back_populates="product", cascade="all, delete-orphan")
 
+    def __init__(self, *, is_indexable: bool = True, **values: object) -> None:
+        super().__init__(is_indexable=is_indexable, **values)
+
     @property
     def effective_shop_price(self) -> Decimal:
         return self.shop_price if self.shop_price is not None else self.price
