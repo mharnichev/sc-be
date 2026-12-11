@@ -5,6 +5,7 @@ from sqlalchemy import update
 import pytest
 
 from app.models.brand import Brand
+from app.models.catalog_attribute import CatalogAttribute, CatalogAttributeValue, ProductCatalogAttributeValue
 from app.models.category import Category
 from app.models.product import Product
 from tests.test_catalog_assembly_http_integration import catalog, get, http  # noqa: F401
@@ -16,6 +17,40 @@ CATALOG = "/products/catalog"
 
 def counts(body, group):
     return {value["slug"]: value["count"] for value in body["filters"][group]["values"]}
+
+
+@pytest.mark.anyio
+async def test_catalog_attribute_filters_or_within_group_and_and_between_groups(http, database):
+    async with database() as session:
+        session.add_all([
+            CatalogAttribute(id=42, slug="finish", name="Finish"),
+            CatalogAttributeValue(id=421, attribute_id=42, slug="matte", name="Matte"),
+            CatalogAttributeValue(id=422, attribute_id=42, slug="gloss", name="Gloss"),
+        ])
+        await session.flush()
+        session.add_all([
+            ProductCatalogAttributeValue(product_id=101, value_id=421, source="legacy"),
+            ProductCatalogAttributeValue(product_id=102, value_id=422, source="legacy"),
+        ])
+        await session.commit()
+
+    either_color, _ = await get(http, CATALOG, params=[
+        ("attribute", "color:red"), ("attribute", "color:blue"),
+    ])
+    assert [item["id"] for item in either_color["items"]] == [101]
+    assert counts(either_color, "color") == {"blue": 1, "red": 1}
+    assert counts(either_color, "finish") == {"matte": 1}
+
+    conflicting_groups, _ = await get(http, CATALOG, params=[
+        ("attribute", "color:red"), ("attribute", "finish:gloss"),
+    ])
+    assert conflicting_groups["total"] == 0
+    assert conflicting_groups["items"] == []
+    assert counts(conflicting_groups, "color") == {"red": 0}
+    assert counts(conflicting_groups, "finish") == {"gloss": 0, "matte": 1}
+
+    unknown, _ = await get(http, CATALOG, params={"attribute": "unknown:value"})
+    assert unknown["total"] == 0 and unknown["items"] == []
 
 
 @pytest.mark.anyio

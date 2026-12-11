@@ -5,7 +5,7 @@ import httpx
 import pytest
 from fastapi import FastAPI,HTTPException
 from sqlalchemy import select,func,text
-from app.api.v1.routes import products,inventory,pos
+from app.api.v1.routes import catalog_attributes,products,inventory,pos
 from app.core.database import get_db_session
 from app.core.security import create_scoped_access_token
 from app.models.admin_user import AdminUser
@@ -24,6 +24,7 @@ async def catalog(database):
         await s.flush();s.add(ProductImageVariant(product_id=1,source_key='legacy:synthetic',source_url='/media/original.webp',source_fingerprint='a'*64,preset='studio_light',recipe_version='test-only',status='succeeded',output_url='/media/processed.webp',is_preferred=True));await s.commit()
     app=FastAPI();app.include_router(products.backoffice_router,prefix='/api/v1/backoffice/products');app.include_router(inventory.backoffice_router,prefix='/api/v1/backoffice/inventory')
     app.include_router(products.public_router, prefix="/api/v1/public/products")
+    app.include_router(catalog_attributes.backoffice_router, prefix="/api/v1/backoffice/catalog-attributes")
     app.include_router(pos.router, prefix="/api/v1/backoffice")
     async def db():
         async with database() as s:yield s
@@ -83,6 +84,66 @@ async def test_manager_crud_preserves_original_photo_and_processed_display(catal
     r=await catalog.post('/api/v1/backoffice/products',json={'name':'Manager new','slug':'manager-new','price':11},headers=auth(3));assert r.status_code==201,r.text
     pid=r.json()['id'];r=await catalog.delete(f'/api/v1/backoffice/products/{pid}',headers=auth(3));assert r.status_code==204,r.text
     assert (await catalog.get(f'/api/v1/backoffice/products/{pid}',headers=auth(3))).status_code==404
+
+
+@pytest.mark.anyio
+async def test_catalog_attribute_permissions_and_product_assignments(catalog):
+    base = "/api/v1/backoffice/catalog-attributes"
+    attribute_payload = {"name": "Фініш", "is_filterable": True}
+    for headers, expected in (({}, 401), (auth(2, "customer"), 401), (auth(2), 403)):
+        assert (await catalog.post(base, json=attribute_payload, headers=headers)).status_code == expected
+
+    manager = auth(3)
+    created = await catalog.post(base, json=attribute_payload, headers=manager)
+    assert created.status_code == 201, created.text
+    attribute = created.json()
+    value_route = f"{base}/{attribute['id']}/values"
+    assert (await catalog.post(value_route, json={"name": "Матовий"}, headers=auth(2))).status_code == 403
+    value_response = await catalog.post(value_route, json={"name": "Матовий"}, headers=manager)
+    assert value_response.status_code == 201, value_response.text
+    value_id = value_response.json()["id"]
+
+    item = "/api/v1/backoffice/products/1"
+    assigned = await catalog.put(item, json={"attribute_value_ids": [value_id]}, headers=manager)
+    assert assigned.status_code == 200 and assigned.json()["attribute_value_ids"] == [value_id]
+    invalid = await catalog.put(item, json={"attribute_value_ids": [2147483647], "name": "Ignored"}, headers=manager)
+    assert invalid.status_code == 400
+    assert (await catalog.get(item, headers=manager)).json()["name"] == "Synthetic pomade"
+    edited = await catalog.put(item, json={"name": "Renamed"}, headers=manager)
+    assert edited.json()["attribute_value_ids"] == [value_id]
+    assert (await catalog.put(item, json={"attribute_value_ids": []}, headers=manager)).json()["attribute_value_ids"] == []
+
+
+@pytest.mark.anyio
+async def test_catalog_attribute_creation_persists_initial_value_atomically(catalog):
+    base = "/api/v1/backoffice/catalog-attributes"
+    manager = auth(3)
+    payload = {"name": "Покриття корпусу", "is_filterable": False}
+
+    invalid = await catalog.post(base, json={**payload, "initial_value": {"name": "!!!"}}, headers=manager)
+    assert invalid.status_code == 400
+    attributes = (await catalog.get(base, headers=manager)).json()
+    assert not any(attribute["name"] == payload["name"] for attribute in attributes)
+
+    created = await catalog.post(
+        base,
+        json={**payload, "initial_value": {"name": "Матове покриття"}},
+        headers=manager,
+    )
+    assert created.status_code == 201, created.text
+    attribute = created.json()
+    (value,) = attribute["values"]
+    assert value["attribute_id"] == attribute["id"]
+    assert value["name"] == "Матове покриття"
+
+    assigned = await catalog.put(
+        "/api/v1/backoffice/products/1",
+        json={"attribute_value_ids": [value["id"]]},
+        headers=manager,
+    )
+    assert assigned.status_code == 200
+    assert assigned.json()["attribute_value_ids"] == [value["id"]]
+
 
 @pytest.mark.anyio
 async def test_new_master_link_takes_effect_on_next_request(catalog,database):

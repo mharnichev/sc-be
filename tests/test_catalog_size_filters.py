@@ -1,48 +1,34 @@
-from types import SimpleNamespace
-
-from app.api.v1.routes.categories import (
-    _facet_response,
-    _filter_group_slug,
-    _matches_selected_filters,
+from app.services.catalog_attribute_query import (
+    facet_value_sort_key,
+    filter_group_slug,
+    size_filter_value,
 )
 
 
-def product(values):
-    return SimpleNamespace(brand=None, attributes_json={"Розмір": values})
+def test_size_values_keep_existing_unit_normalization_and_numeric_order():
+    group = filter_group_slug("Розмір")
+    normalized = [
+        size_filter_value(group, value)
+        for value in ("100 мл", "1000 мл", "125 мл", "0,5 l", "500 мл", "2.5 мл")
+    ]
+    assert [value[:2] for value in normalized] == [
+        ("100-ml", "100 мл"),
+        ("1000-ml", "1000 мл"),
+        ("125-ml", "125 мл"),
+        ("500-ml", "500 мл"),
+        ("500-ml", "500 мл"),
+        ("2-5-ml", "2.5 мл"),
+    ]
+    assert sorted(
+        ("100 мл", "125 мл", "500 мл", "1000 мл"),
+        key=lambda name: facet_value_sort_key(group, name),
+    ) == ["100 мл", "125 мл", "500 мл", "1000 мл"]
 
 
-def test_size_facets_merge_equivalent_values_count_products_and_sort_numerically():
-    products = [
-        product([{"name": "100 мл", "slug": "legacy-100"}, "100ml"]),
-        product(" 100\u00a0мл "),
-        product("1000 мл"),
-        product("125 мл"),
-        product("0,5 l"),
-        product("500 мл"),
-        product("2.5 мл"),
-        product("XL"),
+def test_size_sort_keeps_mass_and_volume_units_separate():
+    group = filter_group_slug("Розмір")
+    values = ("1000 мл", "50 г", "1000 г", "500 мл")
+    assert sorted(values, key=lambda name: facet_value_sort_key(group, name)) == [
+        "50 г", "1000 г", "500 мл", "1000 мл",
     ]
-    group = _filter_group_slug("Розмір")
-    values = _facet_response(products)[group].values
-    assert [(v.name, v.count) for v in values] == [
-        ("2.5 мл", 1), ("100 мл", 2), ("125 мл", 1),
-        ("500 мл", 2), ("1000 мл", 1), ("XL", 1),
-    ]
-    selected = next(v.slug for v in values if v.name == "100 мл")
-    assert [_matches_selected_filters(p, {group: {selected}}) for p in products] == [
-        True, True, False, False, False, False, False, False,
-    ]
-    assert _matches_selected_filters(products[0], {group: {"legacy-100"}})
-    assert _matches_selected_filters(products[0], {group: {"100ml"}})
-
-
-def test_size_facets_keep_mass_and_volume_separate_and_other_groups_unchanged():
-    p = SimpleNamespace(brand=None, attributes_json={
-        "Розмір": ["1 kg", "1000 г", "1000 мл", "50 г"],
-        "Model": ["100 мл", "100ml"],
-    })
-    facets = _facet_response([p])
-    assert [(v.name, v.count) for v in facets[_filter_group_slug("Розмір")].values] == [
-        ("50 г", 1), ("1000 г", 1), ("1000 мл", 1),
-    ]
-    assert len(facets["model"].values) == 2
+    assert size_filter_value(filter_group_slug("Model"), "100 мл") is None

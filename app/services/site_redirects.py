@@ -3,16 +3,22 @@ from __future__ import annotations
 import unicodedata
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal
 from urllib.parse import quote, unquote_to_bytes
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 from sqlalchemy import Integer, String, column, func, or_, select, table, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.brand import Brand
+from app.models.blog_editorial import BlogEditorialPost
 from app.models.category import Category
+from app.models.local_editorial import LocalEditorialLocation
 from app.models.product import Product
+from app.models.shop_editorial_page import ShopEditorialPage
 from app.models.site_redirect import SiteRedirect
 from app.schemas.site_redirect import (
     RedirectSection,
@@ -22,6 +28,7 @@ from app.schemas.site_redirect import (
     SiteRedirectResponse,
     SiteRedirectUpdate,
 )
+from app.services.catalog_visibility import CatalogVisibility
 
 
 PUBLIC_STATIC_SHOP_PATHS = frozenset(
@@ -242,6 +249,32 @@ def _is_public_barbershop_dynamic_path(path: str) -> bool:
     )
 
 
+def _is_public_location_path(path: str) -> bool:
+    normalized = _barbershop_path_without_locale(path)
+    segments = normalized.strip("/").split("/")
+    return (
+        normalized == "/barbershop-odesa"
+        or (
+            len(segments) == 2
+            and segments[0] == "locations"
+            and _PUBLIC_SLUG_PATTERN.fullmatch(segments[1]) is not None
+        )
+    )
+
+
+async def _location_target_by_path(session: AsyncSession, path: str) -> SiteRedirectTarget | None:
+    requested_path = _barbershop_path_without_locale(path)
+    location = await session.scalar(
+        select(LocalEditorialLocation).where(
+            LocalEditorialLocation.public_path == requested_path,
+            LocalEditorialLocation.is_published.is_(True),
+        )
+    )
+    if location is None:
+        return None
+    return SiteRedirectTarget("static", None, location.public_path, location.public_path, is_verified_canonical=False)
+
+
 def _is_public_static_path(path: str) -> bool:
     return (
         path in PUBLIC_STATIC_SHOP_PATHS
@@ -253,7 +286,7 @@ def _is_public_static_path(path: str) -> bool:
 def _is_public_static_or_dynamic_target(path: str) -> bool:
     if _is_reserved_path(path):
         return False
-    if _is_public_static_path(path) or _is_public_barbershop_dynamic_path(path):
+    if _is_public_static_path(path) or _is_public_barbershop_dynamic_path(path) or _is_public_location_path(path) or _is_public_shop_editorial_path(path):
         return True
     return _is_public_blog_article_path(path)
 
@@ -267,6 +300,76 @@ def _is_public_blog_article_path(path: str) -> bool:
         and segments[:2] == ["blog", "posts"]
         and _PUBLIC_SLUG_PATTERN.fullmatch(segments[2]) is not None
     )
+
+
+def _is_public_shop_editorial_path(path: str) -> bool:
+    segments = path.strip("/").split("/")
+    return (
+        len(segments) == 3
+        and segments[0] == "shop"
+        and segments[1] in {"brands", "editorial"}
+        and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", segments[2]) is not None
+    )
+
+
+async def _shop_editorial_target_by_path(
+    session: AsyncSession,
+    path: str,
+) -> SiteRedirectTarget | None:
+    segments = path.strip("/").split("/")
+    if len(segments) != 3 or segments[0] != "shop":
+        return None
+
+    slug = segments[2]
+    if segments[1] == "brands":
+        visibility = await CatalogVisibility.load(session)
+        brand_id = await session.scalar(
+            select(Brand.id).where(
+                Brand.slug == slug,
+                Brand.is_active.is_(True),
+                Brand.products.any(visibility.visible_product_clause()),
+            )
+        )
+        if brand_id is None:
+            return None
+        return SiteRedirectTarget("static", None, path, path, is_verified_canonical=False)
+
+    if segments[1] == "editorial":
+        today = datetime.now(ZoneInfo("Europe/Kyiv")).date()
+        page_id = await session.scalar(
+            select(ShopEditorialPage.id).where(
+                ShopEditorialPage.slug == slug,
+                ShopEditorialPage.publication_status == "published",
+                (ShopEditorialPage.publish_on.is_(None)) | (ShopEditorialPage.publish_on <= today),
+                (ShopEditorialPage.starts_on.is_(None)) | (ShopEditorialPage.starts_on <= today),
+                (ShopEditorialPage.ends_on.is_(None))
+                | (ShopEditorialPage.ends_on >= today)
+                | ShopEditorialPage.keep_after_end.is_(True),
+            )
+        )
+        if page_id is None:
+            return None
+        return SiteRedirectTarget("static", None, path, path, is_verified_canonical=False)
+
+    return None
+
+
+async def _blog_article_target_by_path(
+    session: AsyncSession,
+    path: str,
+) -> SiteRedirectTarget | None:
+    if not _is_public_blog_article_path(path):
+        return None
+    slug = path.rsplit("/", 1)[-1]
+    post_id = await session.scalar(
+        select(BlogEditorialPost.id).where(
+            BlogEditorialPost.slug == slug,
+            BlogEditorialPost.status == "published",
+        )
+    )
+    if post_id is None:
+        return None
+    return SiteRedirectTarget("static", None, path, path, is_verified_canonical=False)
 
 
 def _validated_path(raw_path: str) -> str:
@@ -368,6 +471,8 @@ async def _product_by_canonical_path(
 async def _shop_target_by_path(session: AsyncSession, path: str) -> SiteRedirectTarget | None:
     if path in PUBLIC_STATIC_SHOP_PATHS:
         return SiteRedirectTarget("static", None, path, path)
+    if _is_public_shop_editorial_path(path):
+        return await _shop_editorial_target_by_path(session, path)
     product = await _product_by_canonical_path(session, path)
     if product is not None:
         return product
@@ -377,9 +482,15 @@ async def _shop_target_by_path(session: AsyncSession, path: str) -> SiteRedirect
 async def _target_by_path(session: AsyncSession, path: str) -> SiteRedirectTarget | None:
     if _is_reserved_path(path):
         return None
+    if _is_public_location_path(path):
+        return await _location_target_by_path(session, path)
     if _is_public_static_path(path):
         return SiteRedirectTarget("static", None, path, path)
-    if _is_public_barbershop_dynamic_path(path) or _is_public_blog_article_path(path):
+    if _is_public_shop_editorial_path(path):
+        return await _shop_editorial_target_by_path(session, path)
+    if _is_public_blog_article_path(path):
+        return await _blog_article_target_by_path(session, path)
+    if _is_public_barbershop_dynamic_path(path):
         return SiteRedirectTarget("static", None, path, path, is_verified_canonical=False)
     if _section_for_path(path) == "shop":
         return await _shop_target_by_path(session, path)
@@ -392,6 +503,10 @@ async def _current_page_target(
     *,
     include_route_variants: bool,
 ) -> SiteRedirectTarget | None:
+    if _is_public_location_path(path):
+        return await _location_target_by_path(session, path)
+    if _is_public_blog_article_path(path):
+        return await _blog_article_target_by_path(session, path)
     if _section_for_path(path) != "shop":
         if _is_public_static_path(path):
             return SiteRedirectTarget("static", None, path, path)
@@ -430,6 +545,12 @@ async def _target_by_reference(
 ) -> SiteRedirectTarget | None:
     if redirect.target_kind == "static":
         path = redirect.static_target_path
+        if path and _is_public_shop_editorial_path(path):
+            return await _shop_editorial_target_by_path(session, path)
+        if path and _is_public_location_path(path):
+            return await _location_target_by_path(session, path)
+        if path and _is_public_blog_article_path(path):
+            return await _blog_article_target_by_path(session, path)
         if path and _is_public_static_or_dynamic_target(path):
             return SiteRedirectTarget(
                 "static",
@@ -526,6 +647,70 @@ async def _lock_redirect_graph(session: AsyncSession) -> None:
         text("SELECT pg_advisory_xact_lock(:lock_key)"),
         {"lock_key": _SITE_REDIRECT_GRAPH_LOCK_KEY},
     )
+
+
+async def register_automatic_editorial_redirect(
+    session: AsyncSession,
+    *,
+    source_path: str,
+    target_path: str,
+) -> SiteRedirect:
+    """Record an automatic redirect within the caller's page-update transaction."""
+    await _lock_redirect_graph(session)
+    source = _validated_path(source_path)
+    destination = _validated_path(target_path)
+    shop_paths = _is_public_shop_editorial_path(source) and _is_public_shop_editorial_path(destination)
+    blog_paths = _is_public_blog_article_path(source) and _is_public_blog_article_path(destination)
+    if not shop_paths and not blog_paths:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Use valid editorial paths from one site section")
+    if source == destination:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "A redirect cannot point to itself")
+    if await _current_page_target(session, source, include_route_variants=True) is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "The source path is already a live public page")
+
+    target = await _target_by_path(session, destination)
+    if target is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "The target must be a live editorial page")
+
+    redirect = await session.scalar(select(SiteRedirect).where(SiteRedirect.source_path == source))
+    if redirect is not None and redirect.origin != "automatic":
+        raise HTTPException(status.HTTP_409_CONFLICT, "A manual redirect already uses this source path")
+
+    target_alias = await session.scalar(
+        select(SiteRedirect).where(SiteRedirect.source_path == destination, SiteRedirect.is_active.is_(True))
+    )
+    if target_alias is not None and target_alias.origin == "automatic":
+        target_alias.is_active = False
+
+    incoming_redirects = list((await session.scalars(
+        select(SiteRedirect).where(
+            SiteRedirect.is_active.is_(True),
+            or_(SiteRedirect.last_target_path == source, SiteRedirect.static_target_path == source),
+        )
+    )).all())
+    for incoming in incoming_redirects:
+        _set_target(incoming, target)
+
+    if redirect is None:
+        redirect = SiteRedirect(
+            section="shop" if shop_paths else "blog",
+            source_path=source,
+            origin="automatic",
+            is_active=True,
+        )
+        session.add(redirect)
+    else:
+        redirect.is_active = True
+
+    _set_target(redirect, target)
+    await _ensure_redirect_graph_is_flat(
+        session,
+        source,
+        target,
+        excluding_id=redirect.id,
+    )
+    await session.flush()
+    return redirect
 
 
 async def list_site_redirects(

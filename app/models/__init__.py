@@ -17,6 +17,8 @@ from app.models.admin_mfa_recovery_code import AdminMfaRecoveryCode
 from app.models.account_session import AccountSession
 from app.models.analytics import AnalyticsTrackingMarker
 from app.models.blog import BlogBrevoSyncJob, BlogSubscription, BlogSubscriptionEvent
+from app.models.blog_editorial import BlogEditorialPost
+from app.models.local_editorial import LocalEditorialLocation, LocalEditorialSeoOverride
 from app.models.booking import (
     BarberService,
     BaseService,
@@ -103,6 +105,9 @@ all_models = [
     BlogSubscription,
     BlogSubscriptionEvent,
     BlogBrevoSyncJob,
+    BlogEditorialPost,
+    LocalEditorialLocation,
+    LocalEditorialSeoOverride,
     Master,
     BaseService,
     BarberService,
@@ -212,3 +217,9 @@ all_models.append(ShopBalanceEntry)
 from app.models.master_mono_refund import MasterMonoRefund
 
 from app.models.master_registration import MasterRegistration
+
+from app.models.shop_editorial_page import ShopEditorialPage
+all_models.append(ShopEditorialPage)
+
+from app.models.catalog_attribute import CatalogAttribute, CatalogAttributeValue, ProductCatalogAttributeValue
+all_models.extend([CatalogAttribute, CatalogAttributeValue, ProductCatalogAttributeValue])

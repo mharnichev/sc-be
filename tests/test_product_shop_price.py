@@ -3,6 +3,7 @@ from decimal import Decimal
 import importlib.util
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -121,6 +122,13 @@ async def test_create_default_and_update_independence(rrp, explicit, expected):
     service._validate_uniqueness = AsyncMock()
     session = AsyncMock()
     session.add = MagicMock()
+
+    async def flush_product_id():
+        session.add.call_args.args[0].id = 1
+
+    session.flush.side_effect = flush_product_id
+    session.scalar.return_value = 1
+    session.scalars.return_value = MagicMock(all=MagicMock(return_value=[]))
     data = dict(name="Shampoo", slug="shampoo", price=Decimal("100"),
         recommended_retail_price=Decimal(rrp) if rrp else None,
         shop_price=Decimal(explicit) if explicit else None)
@@ -149,11 +157,25 @@ async def test_category_filter_sort_and_range_use_shop_prices(monkeypatch):
     visibility = CatalogVisibility.from_categories([])
     monkeypatch.setattr(categories, "_category_products_stmt", AsyncMock(return_value=(select(Product), [], visibility)))
     monkeypatch.setattr(categories, "_review_stats", AsyncMock(return_value={}))
+    monkeypatch.setattr(categories, "_indexed_catalog_facets", AsyncMock(return_value={}))
     prices = {item.id: ShopPromotionService.calculate_product_price(item, [], category_parents={}) for item in items}
-    monkeypatch.setattr(categories.shop_promotion_service, "price_products", AsyncMock(return_value=prices))
+    monkeypatch.setattr(categories.shop_promotion_service, "price_catalog", AsyncMock(return_value=prices))
+    candidates = [
+        SimpleNamespace(
+            id=item.id,
+            category_id=item.category_id,
+            brand_id=item.brand_id,
+            base_price=item.shop_price if item.shop_price is not None else item.price,
+            out_of_stock=item.stock_quantity - (item.reserved_quantity or 0) <= 0,
+        )
+        for item in items
+    ]
+    candidate_result = MagicMock()
+    candidate_result.all.return_value = candidates
+    hydration_result = MagicMock()
+    hydration_result.scalars.return_value = items
     session = AsyncMock()
-    session.execute.return_value = MagicMock()
-    session.execute.return_value.scalars.return_value.all.return_value = items
+    session.execute.side_effect = [candidate_result, hydration_result, candidate_result, hydration_result, candidate_result]
     request = Request({"type": "http", "query_string": b""})
     result = await categories.list_category_products("all", request, PaginationParams(),
         sort="price_asc", ordering=None, price_min=Decimal("140"), price_max=Decimal("190"),

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -55,6 +55,7 @@ class ProductBase(_SanitizedProductDescriptions):
     external_url: str | None = Field(default=None, max_length=500)
     availability_status: str | None = Field(default=None, max_length=32, description="Supplier availability; independent of local inventory.")
     attributes_json: dict | None = None
+    attribute_value_ids: list[int] = Field(default_factory=list)
     variant_group_key: str | None = Field(default=None, max_length=64)
     volume_ml: int | None = Field(default=None, gt=0)
     brand_id: int | None = None
@@ -95,6 +96,7 @@ class ProductUpdate(_SanitizedProductDescriptions):
     external_url: str | None = Field(default=None, max_length=500)
     availability_status: str | None = Field(default=None, max_length=32, description="Supplier availability; independent of local inventory.")
     attributes_json: dict | None = None
+    attribute_value_ids: list[int] = Field(default_factory=list)
     variant_group_key: str | None = Field(default=None, max_length=64)
     volume_ml: int | None = Field(default=None, gt=0)
     brand_id: int | None = None
@@ -224,6 +226,7 @@ class ProductImageVariantResponse(TimestampedResponse):
 
 
 class BackofficeProductResponse(ProductResponse):
+    attribute_value_ids: list[int] = Field(default_factory=list)
     barbershop_price_override: Decimal | None = None
     barbershop_price: Decimal | None = None
     effective_shop_price: Decimal | None = None
@@ -323,6 +326,13 @@ class ShopProductCardResponse(BaseModel):
     is_top: bool
     average_rating: Decimal | None
     reviews_count: int
+
+
+class ShopProductDetailResponse(ShopProductResponse):
+    offer_availability: Literal["InStock", "OutOfStock", "BackOrder"]
+    gtin: str | None
+    image_alts: dict[str, str]
+    volume_variant_cards: list[ShopProductCardResponse]
 
 
 class ProductViewResponse(BaseModel):
