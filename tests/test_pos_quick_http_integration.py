@@ -71,6 +71,7 @@ async def test_search_brand_sku_barcode_literal_and_server_price(client,database
         item=result.json()['items'][0]
         assert item['amount_minor']==10000 and item['barcode']=='0000000170001' and item['variant_label']=='100 ml'
         assert item['image_url'] and item['effective_shop_price'] is None
+        assert item['display_image_urls'] == [item['image_url']]
     wildcard=await client.get(BASE+'/products',params={'q':'%'},headers=auth())
     assert wildcard.json()['total']==0
 
@@ -305,6 +306,18 @@ async def test_unknown_sale_remains_discoverable_during_another_explicit_sale(
     assert [front["items"][0]["checkout_id"], back["items"][0]["checkout_id"]] == [
         other["checkout_id"], parked["checkout_id"],
     ]
+    first = await read("/checkouts/active", sort="priority", page_size=1)
+    second = await read("/checkouts/active", sort="priority", page=2, page_size=1)
+    assert first["items"] == [parked] and second["items"] == [other]
+    assert first["total"] == second["total"] == 2
+    assert (await read("/checkouts/active", product_id=[product.id + 999, product.id]))["total"] == 2
+    private = await client.get(BASE + "/checkouts/active", headers=auth(3),
+                               params={"sort": "priority", "product_id": product.id})
+    assert private.status_code == 200 and private.json()["total"] == 0
+    for params in ({"sort": "bad"}, {"product_id": 0}, {"product_id": list(range(1, 22))}):
+        invalid = await client.get(BASE + "/checkouts/active", headers=auth(actor), params=params)
+        assert invalid.status_code == 422
+    assert (await read("/checkouts/active", product_id=product.id + 999))["total"] == 0
     assert await read(parked_path) == await read(intent_path) == parked
     assert (await client.get(BASE + parked_path, headers=auth(3))).status_code == 404
     replay = await create(original_body, original_key)
@@ -320,6 +333,7 @@ async def test_unknown_sale_remains_discoverable_during_another_explicit_sale(
     mock_provider.update(status="success", checks=[receipt()])
     paid = await command("refresh", other["revision"])
     assert paid.status_code == 200 and paid.json()["actions"]["can_handover"]
+    assert (await read("/checkouts/active", sort="priority", page_size=1))["items"] == [paid.json()]
     completed = await command("handover", paid.json()["revision"])
     assert completed.status_code == 200 and completed.json()["actions"]["can_start_new"]
     assert (await read("/checkouts/active"))["items"] == [parked]
@@ -514,6 +528,7 @@ async def test_my_sales_is_paginated_private_history_and_reopens_only_existing_c
         assert denied.status_code == 404
     closed_state = (await client.get(BASE + f'/checkouts/{closing["checkout_id"]}', headers=auth(2))).json()
     assert closed_state["actions"] == {
+        "can_close": False,
         "can_resume": False, "can_refresh": False, "can_handover": False, "can_verify_invoice": False,
         "can_recover_invoice": False, "can_start_new": True,
     }

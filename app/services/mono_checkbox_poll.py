@@ -4,19 +4,22 @@ The scheduler uses the original operator's current permissions. Provider request
 are GET-only; existing ledgers own locking, provenance and idempotency.
 """
 from app.core import error_reporting
+from app.models.pos import POSCheckoutIntent
+from app.schemas.pos import RevisionCommand
+from app.services import monobank_provider
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from app.core.config import settings
 from app.schemas.shop_mono_checkbox import RefreshReceiptCommand
 from app.schemas.shop_payments import VerifyInvoiceCommand
 from app.services import shop_payments as payments, shop_sales as sales, shop_mono_checkbox as direct, master_mono, sales_access
-from app.services import master_mono_refunds, order_archive_payments
+from app.services import master_mono_refunds, order_archive_payments, pos
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +97,16 @@ async def poll_once(session_factory):
                             checked += 1
                             continue
                         from app.schemas.master_mono import MasterMonoCommand
-                        await master_mono.refresh(session, actor, order.id,
+                        refreshed = await master_mono.refresh(session, actor, order.id,
                             MasterMonoCommand(expected_revision=order.revision), str(uuid4()))
+                        if refreshed.status == "expired":
+                            root = await session.scalar(select(POSCheckoutIntent).where(
+                                POSCheckoutIntent.order_id == row["order_id"],
+                                POSCheckoutIntent.created_at <= now - timedelta(seconds=monobank_provider.MASTER_INVOICE_VALIDITY),
+                            ))
+                            if root:
+                                await pos.close_checkout(session, actor, root.id,
+                                    RevisionCommand(expected_revision=refreshed.revision), str(uuid4()))
                     else:
                         order = await sales.load_order(session, row['order_id'])
                         if order.status.value == "cancelled":
