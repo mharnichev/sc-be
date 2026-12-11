@@ -238,14 +238,15 @@ async def test_sale_facet_counts_empty_ranges_and_base_subset_semantics(sale):
     ('/categories/catalog/products', {101, 102, 103, 107}),
 ])
 async def test_sale_prices_the_candidate_set_once_before_slicing(sale, monkeypatch, path, candidates):
-    original = shop_promotion_service.price_products
+    original = shop_promotion_service.price_catalog
     calls = []
 
     async def price_once(session, products, **kwargs):
-        calls.append({product.id for product in products})
+        products = list(products)
+        calls.append({product[0] for product in products})
         return await original(session, products, **kwargs)
 
-    monkeypatch.setattr(shop_promotion_service, 'price_products', price_once)
+    monkeypatch.setattr(shop_promotion_service, 'price_catalog', price_once)
     body, _ = await get(sale, path + '?has_discount=true&limit=1&offset=1')
     assert body['total'] == 2 and body['items'][0]['id'] == 102
     assert calls == [candidates]
