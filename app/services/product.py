@@ -10,6 +10,23 @@ from app.models.category import Category
 from app.models.inventory import InventoryCountItem, InventoryMovement, InventoryReceiptItem
 from app.models.order import OrderItem
 from app.models.product import Product
+from app.services.catalog_attributes import assign_product_attribute_values
+
+
+def _strip_nested_filters(attributes_json: dict | None) -> dict | None:
+    if not isinstance(attributes_json, dict):
+        return attributes_json
+    result = dict(attributes_json)
+    result.pop("filters", None)
+    return result
+
+
+def _preserve_nested_filters(existing: dict | None, incoming: dict | None) -> dict | None:
+    if isinstance(existing, dict) and isinstance(existing.get("filters"), dict):
+        result = dict(incoming) if isinstance(incoming, dict) else {}
+        result["filters"] = existing["filters"]
+        return result
+    return _strip_nested_filters(incoming)
 
 
 class ProductService:
@@ -18,16 +35,22 @@ class ProductService:
         await self._validate_uniqueness(session, slug=data["slug"], sku=data.get("sku"))
 
         data = dict(data)
+        attribute_value_ids = data.pop("attribute_value_ids", [])
+        data["attributes_json"] = _strip_nested_filters(data.get("attributes_json"))
         if data.get("shop_price") is None:
             data["shop_price"] = data.get("recommended_retail_price") or data["price"]
         product = Product(**data)
         product.created_by_user_id = admin_user_id
         session.add(product)
+        await session.flush()
+        await assign_product_attribute_values(session, product.id, attribute_value_ids)
         await session.commit()
         await session.refresh(product)
         return product
 
     async def update_product(self, session: AsyncSession, product: Product, data: dict) -> Product:
+        data = dict(data)
+        attribute_value_ids = data.pop("attribute_value_ids", None)
         await self._validate_brand_and_category(session, data)
         await self._validate_uniqueness(
             session,
@@ -36,9 +59,13 @@ class ProductService:
             exclude_id=product.id,
         )
 
+        if "attributes_json" in data:
+            data["attributes_json"] = _preserve_nested_filters(product.attributes_json, data["attributes_json"])
         for key, value in data.items():
             setattr(product, key, value)
 
+        if attribute_value_ids is not None:
+            await assign_product_attribute_values(session, product.id, attribute_value_ids)
         await session.commit()
         await session.refresh(product)
         return product

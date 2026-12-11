@@ -8,13 +8,16 @@ from app.api.v1.routes import (
     auth,
     admin_users,
     blog,
+    blog_editorial,
     booking_recovery,
     bookings,
     master_registration,
     brands,
+    catalog_attributes,
     categories,
     customers,
     inventory,
+    local_editorial,
     messaging,
     segments,
     campaign_runs,
@@ -26,6 +29,7 @@ from app.api.v1.routes import (
     reviews,
     repeat_booking,
     shop_balance,
+    shop_editorial,
     shop_promotions,
     site_redirects,
     statistics,
@@ -49,6 +53,7 @@ router.include_router(shop_checkbox.backoffice_router, tags=["backoffice:shop-ch
 router.include_router(auth.backoffice_router, prefix="/auth", tags=["backoffice:auth"])
 router.include_router(admin_users.backoffice_router, prefix="/admin-users", tags=["backoffice:admin-users"])
 router.include_router(products.backoffice_router, prefix="/products", tags=["backoffice:products"])
+router.include_router(catalog_attributes.backoffice_router, prefix="/catalog-attributes", tags=["backoffice:catalog-attributes"])
 router.include_router(site_redirects.backoffice_router, tags=["backoffice:seo-redirects"])
 router.include_router(promotions.backoffice_router, prefix="/promotions", tags=["backoffice:promotions"])
 router.include_router(
@@ -58,6 +63,7 @@ router.include_router(
 )
 router.include_router(categories.backoffice_router, prefix="/categories", tags=["backoffice:categories"])
 router.include_router(brands.backoffice_router, prefix="/brands", tags=["backoffice:brands"])
+router.include_router(shop_editorial.backoffice_router, prefix="/shop-editorial", tags=["backoffice:shop-editorial"])
 router.include_router(customers.backoffice_router, prefix="/customers", tags=["backoffice:customers"])
 router.include_router(inventory.backoffice_router, prefix="/inventory", tags=["backoffice:inventory"])
 router.include_router(messaging.backoffice_router, prefix="/messaging", tags=["backoffice:messaging"])
@@ -69,6 +75,8 @@ router.include_router(statistics.backoffice_router, tags=["backoffice:statistics
 router.include_router(booking_recovery.backoffice_router, tags=["backoffice:booking-recovery"])
 router.include_router(repeat_booking.backoffice_router, tags=["backoffice:repeat-booking"])
 router.include_router(blog.backoffice_router, prefix="/blog", tags=["backoffice:blog"])
+router.include_router(blog_editorial.backoffice_router, prefix="/blog-editorial", tags=["backoffice:blog-editorial"])
+router.include_router(local_editorial.backoffice_router, prefix="/local-editorial", tags=["backoffice:local-editorial"])
 
 router.include_router(segments.backoffice_router, prefix="/segments", tags=["backoffice:segments"])
 router.include_router(campaign_runs.backoffice_router, prefix="/messaging", tags=["backoffice:campaign-runs"])

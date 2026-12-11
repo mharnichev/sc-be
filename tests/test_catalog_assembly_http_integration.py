@@ -21,6 +21,7 @@ from app.api.v1.routes import categories, customers, products
 from app.core.database import get_db_session
 from app.dependencies.auth import get_current_customer
 from app.models.brand import Brand
+from app.models.catalog_attribute import CatalogAttribute, CatalogAttributeValue, ProductCatalogAttributeValue
 from app.models.category import Category
 from app.models.customer import Customer
 from app.models.product import Product
@@ -113,6 +114,9 @@ def product_golden(product_id, *, catalog=False):
 
 def detail_golden(product_id):
     result = product_golden(product_id)
+    result["offer_availability"] = "InStock" if result["is_available_for_purchase"] else "OutOfStock"
+    result["gtin"] = "5901234123457" if product_id == 101 else None
+    result["image_alts"] = {GALLERY[0]: "Alpha front label"} if product_id == 101 else {}
     if product_id in (101, 102):
         result["volume_variants"] = [
             dict(id=pid, name=PRODUCT_INPUTS[pid].get("model_name", PRODUCT_INPUTS[pid]["name"]), name_en=None,
@@ -149,18 +153,26 @@ async def catalog(database):
             if "top_score" in values:
                 values["top_score"] = Decimal(values["top_score"])
             product = Product(id=pid, sku=f"CAT-{pid}", brand_id=31,
+                              barcode="5901234123457" if pid == 101 else None,
                               content_updated_at=AT, created_at=AT, updated_at=AT, **values)
             seeded_products[pid] = product
             session.add(product)
         await session.flush()
+        session.add_all([
+            CatalogAttribute(id=41, slug="color", name="Color"),
+            CatalogAttributeValue(id=411, attribute_id=41, slug="red", name="Red"),
+            CatalogAttributeValue(id=412, attribute_id=41, slug="blue", name="Blue"),
+            ProductCatalogAttributeValue(product_id=101, value_id=411, source="legacy"),
+            ProductCatalogAttributeValue(product_id=101, value_id=412, source="legacy"),
+        ])
         # Deliberately unordered insertion, duplicate active source, and inactive source.
         session.add_all([
             ProductImage(id=201, product_id=101, image_url="/media/alpha-d.png", sort_order=4),
-            ProductImage(id=202, product_id=101, image_url="/media/alpha-a.png", sort_order=0),
+            ProductImage(id=202, product_id=101, image_url="/media/alpha-a.png", alt="Alpha front label", sort_order=0),
             ProductImage(id=203, product_id=101, image_url="/media/alpha-b.png", sort_order=1),
             ProductImage(id=204, product_id=101, image_url="/media/alpha-c.png", sort_order=3),
             ProductImage(id=205, product_id=101, image_url="/media/alpha-b.png", sort_order=2),
-            ProductImage(id=206, product_id=101, image_url="/media/inactive.png", sort_order=-1, is_active=False),
+            ProductImage(id=206, product_id=101, image_url="/media/inactive.png", alt="Hidden label", sort_order=-1, is_active=False),
             ProductImage(id=207, product_id=103, image_url="/media/gamma-inactive.png", sort_order=0, is_active=False),
         ])
         await session.flush()
@@ -304,6 +316,10 @@ async def test_detail_slug_id_volume_variants_and_gallery_wire_goldens(http, rec
     for pid in (101, 102, 103, 106, 107):
         by_id, count = await get(http, f"/products/{pid}")
         by_slug, slug_count = await get(http, f"/products/by-slug/{PRODUCT_INPUTS[pid]['slug']}")
+        assert by_id["volume_variant_cards"] == by_slug.pop("volume_variant_cards")
+        cards = by_id.pop("volume_variant_cards")
+        expected_cards = [(101, GALLERY[0], True), (102, "/media/beta-a.png", False)] if pid in (101, 102) else []
+        assert [(card["id"], card["image_url"], card["is_available_for_purchase"]) for card in cards] == expected_cards
         assert by_id == by_slug == detail_golden(pid)
         assert count == slug_count
         counts[str(pid)] = count
@@ -368,10 +384,11 @@ async def test_customer_collections_keep_full_cards_hidden_rows_order_and_pagina
     assert first_count == count
     last, _ = await get(http, f"/customers/{collection}", params={"page": 2, "page_size": 2})
     assert last == dict(total=4, page=2, page_size=2, items=expected[2:])
-    # Detail-only volume variants are omitted from customer cards; every other
-    # serialized field, including full gallery/pricing/review stats, is identical.
+    # Customer collections retain the full gallery, pricing and review stats.
     detail, _ = await get(http, "/products/101")
     normalized = deepcopy(detail)
+    for field in ("volume_variant_cards", "offer_availability", "gtin", "image_alts"):
+        normalized.pop(field)
     normalized["volume_variants"] = []
     assert first["items"][0]["product"] == normalized
     record_property(f"{collection}_select_count", count)
@@ -471,6 +488,23 @@ async def test_postgres_null_reserved_expression_without_weakening_schema(databa
 
 
 @pytest.mark.anyio
+async def test_category_filters_use_indexed_attributes_not_import_metadata_json(http, database):
+    async with database() as session:
+        await session.execute(update(Product).where(Product.id == 101).values(attributes_json={
+            "Color": ["Red", "Blue"],
+            "source_url": "https://example.com/clipper",
+            "parent_sku": "PARENT-1",
+            "mpn": "MPN-1",
+            "extra_category_paths": ["Tools/Clippers"],
+            "source_added_at": "2026-07-09",
+        }))
+        await session.commit()
+
+    body, _ = await get(http, "/categories/catalog/filters")
+    assert set(body["filters"]) == {"brand", "color"}
+
+
+@pytest.mark.anyio
 async def test_size_facets_normalize_sort_and_select_all_equivalent_products(http, database):
     sizes = {
         101: [{"name": "100 мл", "slug": "legacy-100"}, "100ml"],
@@ -483,6 +517,21 @@ async def test_size_facets_normalize_sort_and_select_all_equivalent_products(htt
             await session.execute(update(Product).where(Product.id == product_id).values(
                 attributes_json={"filters": {"size": size}},
             ))
+        session.add_all([
+            CatalogAttribute(id=42, slug="size", name="Size"),
+            CatalogAttributeValue(id=421, attribute_id=42, slug="100-ml", name="100 мл"),
+            CatalogAttributeValue(id=422, attribute_id=42, slug="1000-ml", name="1000 мл"),
+            CatalogAttributeValue(id=423, attribute_id=42, slug="125-ml", name="125 мл"),
+        ])
+        await session.flush()
+        session.add_all([
+            ProductCatalogAttributeValue(
+                product_id=101, value_id=421, aliases=["legacy-100", "100ml"], source="legacy",
+            ),
+            ProductCatalogAttributeValue(product_id=102, value_id=421, source="legacy"),
+            ProductCatalogAttributeValue(product_id=103, value_id=422, source="legacy"),
+            ProductCatalogAttributeValue(product_id=107, value_id=423, source="legacy"),
+        ])
         await session.commit()
 
     body, _ = await get(http, "/categories/catalog/filters")
@@ -497,3 +546,5 @@ async def test_size_facets_normalize_sort_and_select_all_equivalent_products(htt
     assert {item["id"] for item in filtered["items"]} == {101, 102}
     legacy, _ = await get(http, "/categories/catalog/products", params={"size": "legacy-100"})
     assert [item["id"] for item in legacy["items"]] == [101]
+    variant_alias, _ = await get(http, "/categories/catalog/products", params={"size": "100ml"})
+    assert [item["id"] for item in variant_alias["items"]] == [101]

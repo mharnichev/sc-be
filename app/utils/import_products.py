@@ -15,6 +15,7 @@ from app.core.database import AsyncSessionLocal
 from app.models.brand import Brand
 from app.models.category import Category
 from app.models.product import Product
+from app.services.catalog_attributes import sync_imported_product_attributes
 from app.utils.product_ingredients import extract_product_ingredients
 from app.utils.product_name_parts import split_product_name
 from app.utils.product_variants import ProductVolumeMetadata, build_product_volume_metadata
@@ -73,6 +74,12 @@ def apply_product_import_payload(product: Product, payload: dict[str, object]) -
     for key, value in payload.items():
         if key in {"stock_quantity", "reserved_quantity", "is_active", "shop_price"}:
             continue
+        if key == "attributes_json" and isinstance(product.attributes_json, dict):
+            legacy_filters = product.attributes_json.get("filters")
+            if isinstance(legacy_filters, dict):
+                imported_attributes = dict(value) if isinstance(value, dict) else {}
+                imported_attributes["filters"] = legacy_filters
+                value = imported_attributes
         setattr(product, key, value)
 
 
@@ -176,6 +183,7 @@ async def import_products(file_path: Path) -> ImportStats:
     rows = parse_xlsx(file_path)
     stats = ImportStats()
     category_cache: dict[str, Category] = {}
+    imported_products: list[Product] = []
     volume_metadata = build_product_volume_metadata(rows)
     stats.variant_groups_linked = len(
         {
@@ -268,13 +276,18 @@ async def import_products(file_path: Path) -> ImportStats:
                     if getattr(product, field) is not None:
                         payload.pop(field)
                 apply_product_import_payload(product, payload)
+                imported_products.append(product)
                 stats.products_updated += 1
             else:
                 payload["ingredients"] = extract_product_ingredients(description, product_name=name)
                 payload["shop_price"] = recommended_retail_price if recommended_retail_price is not None else payload["price"]
-                session.add(Product(**payload, is_active=is_active))
+                product = Product(**payload, is_active=is_active)
+                session.add(product)
+                imported_products.append(product)
                 stats.products_created += 1
 
+        await session.flush()
+        await sync_imported_product_attributes(session, imported_products)
         await session.commit()
 
     return stats

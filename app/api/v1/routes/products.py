@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import re
 from typing import Annotated, Literal
 
 from decimal import Decimal
@@ -18,9 +19,10 @@ from fastapi import (
     status,
 )
 from pydantic import Field
-from sqlalchemy import Select, func, or_, select
+from sqlalchemy import Select, and_, false, func, inspect as sa_inspect, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only, selectinload
+from sqlalchemy.orm import joinedload, load_only, selectinload
+from sqlalchemy.orm.attributes import NO_VALUE
 
 from app.core.config import settings
 from app.core.database import get_db_session
@@ -69,6 +71,7 @@ from app.schemas.product import (
     ProductUpdate,
     ProductViewResponse,
     ShopProductCardResponse,
+    ShopProductDetailResponse,
     ShopProductResponse,
 )
 # Compatibility reexports preserve existing helper imports and route-local patches.
@@ -83,14 +86,25 @@ from app.services.catalog_assembly import (
     build_shop_product_response,
     is_new_product as _is_new_product,
     loaded_relationship as _loaded_relationship,
+    product_image_alts,
     product_image_urls,
     product_order_clauses as _product_order_clauses,
     review_stats as _review_stats,
     volume_variant_responses as _volume_variant_responses,
 )
 from app.services.catalog_visibility import CatalogVisibility
+from app.services.catalog_attribute_query import (
+    CatalogAttributeDimension,
+    aggregate_catalog_attribute_facets,
+    facet_value_sort_key,
+    filter_group_slug,
+    load_filterable_attribute_dimensions,
+    product_attribute_selection_clause,
+)
 from app.services.product import ProductService
 from app.services.product_images import product_image_service
+from app.services.product_search import product_listing_search_clause, product_search_clause
+from app.services.catalog_attribute_selection import products_match_attribute_values
 from app.services.product_popularity import (
     build_visitor_hash,
     product_popularity_service,
@@ -152,7 +166,7 @@ async def _volume_variant_products(
         (
             await session.execute(
                 select(Product)
-                .options(selectinload(Product.images), selectinload(Product.image_variants))
+                .options(joinedload(Product.brand), selectinload(Product.images), selectinload(Product.image_variants))
                 .where(
                     Product.variant_group_key == product.variant_group_key,
                     Product.volume_ml.is_not(None),
@@ -206,7 +220,7 @@ def _customer_display_name(customer: Customer | None) -> str | None:
     if customer is None:
         return None
     value = " ".join(part for part in (customer.name, customer.surname) if part).strip()
-    return value or customer.phone
+    return value or None
 
 
 def _review_response(review: ProductReview, *, comments_count: int | None = None) -> ProductReviewResponse:
@@ -263,19 +277,7 @@ async def search_products(
         .options(selectinload(Product.brand), selectinload(Product.category), selectinload(Product.images), selectinload(Product.image_variants))
         .where(
             visibility.visible_product_clause(),
-            or_(
-                Product.name.ilike(pattern),
-                Product.name_en.ilike(pattern),
-                Product.old_name.ilike(pattern),
-                Product.model_name.ilike(pattern),
-                Product.product_type.ilike(pattern),
-                Product.product_type_en.ilike(pattern),
-                Product.description.ilike(pattern),
-                Product.description_en.ilike(pattern),
-                Product.short_description.ilike(pattern),
-                Product.short_description_en.ilike(pattern),
-                Product.sku.ilike(pattern),
-            ),
+            product_search_clause(q.strip()),
         )
         .order_by(*_product_order_clauses("name", None))
         .limit(limit)
@@ -315,28 +317,36 @@ async def search_products(
     )
 
 
-@public_router.get("/by-slug/{slug}", response_model=ShopProductResponse)
-async def get_product_by_slug(slug: str, session: AsyncSession = Depends(get_db_session)) -> ShopProductResponse:
+def _public_gtin(barcode: str | None) -> str | None:
+    if not barcode or len(barcode) not in (8, 12, 13, 14) or not barcode.isascii() or not barcode.isdecimal():
+        return None
+    checksum = sum(int(digit) * (3 if index % 2 == 0 else 1) for index, digit in enumerate(reversed(barcode[:-1])))
+    return barcode if (-checksum) % 10 == int(barcode[-1]) else None
+
+
+async def _public_product_detail(
+    session: AsyncSession, *, slug: str | None = None, product_id: int | None = None,
+) -> ShopProductDetailResponse:
     visibility = await CatalogVisibility.load(session)
     stmt = (
         select(Product)
-        .options(selectinload(Product.brand), selectinload(Product.category), selectinload(Product.images), selectinload(Product.image_variants))
-        .where(Product.slug == slug, visibility.visible_product_clause())
+        .options(joinedload(Product.brand), joinedload(Product.category), selectinload(Product.images), selectinload(Product.image_variants))
+        .where(Product.slug == slug if slug is not None else Product.id == product_id, visibility.visible_product_clause())
     )
     product = (await session.execute(stmt)).scalar_one_or_none()
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
     categories = visibility.categories_by_id
-    stats = await _review_stats(session, [product.id])
     variant_products = await _volume_variant_products(session, product, visibility)
     price_products = variant_products or [product]
+    stats = await _review_stats(session, [item.id for item in price_products])
     prices = await shop_promotion_service.price_products(
         session,
         price_products,
         category_parents=visibility.category_parents(),
     )
     volume_variants = _volume_variant_responses(variant_products, prices, visibility)
-    return build_shop_product_response(
+    response = build_shop_product_response(
         product,
         categories=categories,
         stats=stats,
@@ -345,6 +355,33 @@ async def get_product_by_slug(slug: str, session: AsyncSession = Depends(get_db_
         is_available_for_purchase=visibility.is_available_for_purchase(product),
         volume_variants=volume_variants,
     )
+    dates = [date for date in (product.content_updated_at, product.public_state_updated_at) if date is not None]
+    for category in response.category_tree:
+        changed_at = categories[category.id].content_updated_at
+        if changed_at is not None:
+            dates.append(changed_at)
+    for variant in variant_products:
+        if variant.public_state_updated_at is not None:
+            dates.append(variant.public_state_updated_at)
+    availability: Literal["InStock", "OutOfStock", "BackOrder"] = "OutOfStock"
+    if response.is_available_for_purchase:
+        availability = "InStock" if product.available_quantity > 0 else "BackOrder"
+    return ShopProductDetailResponse(
+        **response.model_dump(exclude={"content_updated_at"}),
+        content_updated_at=max(dates, default=None),
+        offer_availability=availability,
+        gtin=_public_gtin(product.barcode),
+        image_alts=product_image_alts(product),
+        volume_variant_cards=[
+            build_shop_product_card(item, visibility=visibility, stats=stats, pricing=prices[item.id])
+            for item in variant_products
+        ],
+    )
+
+
+@public_router.get("/by-slug/{slug}", response_model=ShopProductDetailResponse)
+async def get_product_by_slug(slug: str, session: AsyncSession = Depends(get_db_session)) -> ShopProductDetailResponse:
+    return await _public_product_detail(session, slug=slug)
 
 
 def _normalized_product_type(value: str | None) -> str:
@@ -373,26 +410,33 @@ async def get_product_recommendations(
         return ProductRecommendationsResponse(items=[])
 
     source_type = _normalized_product_type(source.product_type)
-    category_ids = {category.id}
-    if source_type and category.parent_id in categories:
-        category_ids.update(node.id for node in categories.values() if node.parent_id == category.parent_id)
+    limit = 8
+    available_stock = Product.stock_quantity - func.coalesce(Product.reserved_quantity, 0)
+    candidate_stmt = ranking_stmt.where(
+        Product.id != source.id,
+        or_(available_stock > 0, Product.allow_backorder.is_(True)),
+    )
+    if source.variant_group_key is not None:
+        candidate_stmt = candidate_stmt.where(Product.variant_group_key.is_distinct_from(source.variant_group_key))
 
-    # Rank the scoped catalog using narrow rows so discounts and variant families
-    # cannot hide better matches behind a pre-pricing limit.
-    products = (await session.scalars(ranking_stmt.where(
-        Product.category_id.in_(category_ids), Product.id != source.id,
-    ))).all()
-    candidates: list[tuple[int, Product]] = []
-    for product in products:
-        if source.variant_group_key is not None and product.variant_group_key == source.variant_group_key:
-            continue
-        if not visibility.is_available_for_purchase(product):
-            continue
-        same_type = bool(source_type) and _normalized_product_type(product.product_type) == source_type
-        if product.category_id == category.id:
-            candidates.append((0 if same_type else 1, product))
-        elif same_type:
-            candidates.append((2, product))
+    local_products = (await session.scalars(candidate_stmt.where(Product.category_id == category.id))).all()
+    candidates = [
+        (0 if source_type and _normalized_product_type(product.product_type) == source_type else 1, product)
+        for product in local_products
+    ]
+    family_count = len({
+        product.variant_group_key if product.variant_group_key is not None else product.id
+        for product in local_products
+    })
+    # Sibling candidates always rank below the source category, regardless of price.
+    if family_count < limit and source_type and category.parent_id in categories:
+        sibling_ids = [
+            node.id for node in categories.values()
+            if node.id != category.id and node.parent_id == category.parent_id
+        ]
+        if sibling_ids:
+            siblings = await session.scalars(candidate_stmt.where(Product.category_id.in_(sibling_ids)))
+            candidates.extend((2, product) for product in siblings if _normalized_product_type(product.product_type) == source_type)
     if not candidates:
         return ProductRecommendationsResponse(items=[])
 
@@ -418,7 +462,7 @@ async def get_product_recommendations(
                 continue
             seen_families.add(family)
         selected_ids.append(product.id)
-        if len(selected_ids) == 8:
+        if len(selected_ids) == limit:
             break
 
     selected = await session.scalars(_active_product_stmt(visibility).where(Product.id.in_(selected_ids)))
@@ -441,16 +485,7 @@ async def get_product_recommendations(
 def _apply_listing_search(stmt: Select, term: str | None) -> Select:
     if not (term := (term or "").strip()):
         return stmt
-    pattern = f"%{term}%"
-    return stmt.where(or_(
-        Product.name.ilike(pattern),
-        Product.old_name.ilike(pattern),
-        Product.model_name.ilike(pattern),
-        Product.product_type.ilike(pattern),
-        Product.description.ilike(pattern),
-        Product.short_description.ilike(pattern),
-        Product.sku.ilike(pattern),
-    ))
+    return stmt.where(product_listing_search_clause(term))
 
 
 def _price_sort_direction(ordering: str) -> int:
@@ -459,6 +494,64 @@ def _price_sort_direction(ordering: str) -> int:
     if ordering in {"price_desc", "-price", "expensive"}:
         return -1
     return 0
+
+
+_PUBLIC_RESERVED_FILTER_GROUP_SLUGS = {
+    filter_group_slug(key)
+    for key in (
+        "category", "attribute", "type", "brand", "q", "search", "in_stock", "is_top",
+        "has_discount", "priceMin", "priceMax", "price_min", "price_max", "ordering", "sort",
+        "page", "page_size", "limit", "offset", "view",
+    )
+}
+_ATTRIBUTE_SELECTOR_RE = re.compile(r"([a-z0-9]+(?:-[a-z0-9]+)*):([a-z0-9]+(?:-[a-z0-9]+)*)")
+_MAX_ATTRIBUTE_SELECTORS = 32
+_MAX_ATTRIBUTE_GROUPS = 12
+
+
+def _parse_catalog_attribute_params(selectors: list[str] | None) -> dict[str, set[str]]:
+    selected: dict[str, set[str]] = {}
+    selectors = selectors or []
+    if len(selectors) > _MAX_ATTRIBUTE_SELECTORS:
+        raise HTTPException(status_code=422, detail="Too many attribute filters")
+    for selector in selectors:
+        if len(selector) > 511 or (match := _ATTRIBUTE_SELECTOR_RE.fullmatch(selector)) is None:
+            raise HTTPException(status_code=422, detail="Attribute filters must use attribute-slug:value-slug")
+        group_slug, value_slug = match.groups()
+        selected.setdefault(group_slug, set()).add(value_slug)
+    if len(selected) > _MAX_ATTRIBUTE_GROUPS:
+        raise HTTPException(status_code=422, detail="Too many attribute filter groups")
+    return selected
+
+
+def _catalog_attribute_selection_clauses(
+    selected: dict[str, set[str]],
+    dimensions: list[CatalogAttributeDimension],
+) -> dict[str, Any]:
+    dimensions_by_slug: dict[str, dict[int, list[CatalogAttributeDimension]]] = {}
+    for dimension in dimensions:
+        dimensions_by_slug.setdefault(dimension.attribute_slug, {}).setdefault(
+            dimension.attribute_id,
+            [],
+        ).append(dimension)
+
+    clauses: dict[str, Any] = {}
+    for group_slug, value_slugs in selected.items():
+        if filter_group_slug(group_slug) in _PUBLIC_RESERVED_FILTER_GROUP_SLUGS:
+            clauses[group_slug] = false()
+            continue
+        attributes = dimensions_by_slug.get(group_slug, {})
+        if not attributes:
+            clauses[group_slug] = false()
+            continue
+        attribute_clauses = []
+        for attribute_id, values in attributes.items():
+            value_ids = {value.value_id for value in values if value.value_slug in value_slugs}
+            attribute_clauses.append(
+                product_attribute_selection_clause(attribute_id, value_ids, set())
+            )
+        clauses[group_slug] = or_(*attribute_clauses)
+    return clauses
 
 
 def _matches_effective_price(price: Decimal, minimum: Decimal | None, maximum: Decimal | None) -> bool:
@@ -471,6 +564,7 @@ async def list_catalog(
     category: str | None = Query(default=None, max_length=255),
     types: list[str] | None = Query(default=None, alias="type"),
     brands: list[str] | None = Query(default=None, alias="brand"),
+    attributes: list[str] | None = Query(default=None, alias="attribute", max_length=32),
     q: Annotated[SearchText | None, Query(max_length=120)] = None,
     in_stock: bool | None = Query(default=None),
     is_top: bool | None = Query(default=None),
@@ -499,6 +593,25 @@ async def list_catalog(
             raise HTTPException(status_code=404, detail="Category not found")
         scope_ids = visible_ids & visibility.descendant_ids(root_id)
 
+    selected_types, selected_brands = set(types or ()), set(brands or ())
+    selected_attributes = _parse_catalog_attribute_params(attributes)
+    attribute_dimensions = (
+        await load_filterable_attribute_dimensions(session, set(selected_attributes))
+        if selected_attributes
+        else []
+    )
+    attribute_clauses = _catalog_attribute_selection_clauses(selected_attributes, attribute_dimensions)
+    attribute_match_labels = {
+        group_slug: f"attribute_match_{index}"
+        for index, group_slug in enumerate(attribute_clauses)
+    }
+    attribute_id_by_slug = {
+        dimension.attribute_slug: dimension.attribute_id
+        for dimension in attribute_dimensions
+        if filter_group_slug(dimension.attribute_slug) not in _PUBLIC_RESERVED_FILTER_GROUP_SLUGS
+    }
+    known_attribute_slugs = set(attribute_id_by_slug)
+
     price_direction = _price_sort_direction((ordering or "newest").strip())
     stock = Product.stock_quantity - func.coalesce(Product.reserved_quantity, 0)
     stmt = (
@@ -518,6 +631,32 @@ async def list_catalog(
     if in_stock is not None:
         stmt = stmt.where(stock > 0 if in_stock else stock <= 0)
     stmt = _apply_listing_search(stmt, q)
+    if attribute_clauses:
+        candidate_selection_clauses = {
+            group_slug: clause
+            for group_slug, clause in attribute_clauses.items()
+            if group_slug in known_attribute_slugs
+        }
+        candidate_scope = (
+            or_(
+                *(
+                    and_(*(
+                        clause
+                        for group_slug, clause in candidate_selection_clauses.items()
+                        if group_slug != excluded_group
+                    ))
+                    if len(candidate_selection_clauses) > 1
+                    else true()
+                    for excluded_group in candidate_selection_clauses
+                )
+            )
+            if candidate_selection_clauses
+            else true()
+        )
+        stmt = stmt.where(candidate_scope).add_columns(*(
+            clause.label(attribute_match_labels[group_slug])
+            for group_slug, clause in attribute_clauses.items()
+        ))
     if not price_direction:
         stmt = stmt.order_by(*order_clauses)
     candidates = (await session.execute(stmt)).all()
@@ -528,17 +667,32 @@ async def list_catalog(
     )
 
     type_names = {categories[cid].slug: categories[cid].name for cid in scope_ids if cid != root_id}
-    selected_types, selected_brands = set(types or ()), set(brands or ())
     category_facets: dict[int | None, tuple[set[str], bool]] = {}
     category_counts: Counter[int | None] = Counter()
     counts: dict[str, Counter[str]] = {"type": Counter(), "brand": Counter()}
     brand_names: dict[str, str] = {}
+    base_product_ids: set[int] = set()
+    exception_product_ids_by_attribute = {
+        attribute_id: set()
+        for attribute_id in attribute_id_by_slug.values()
+    }
     matches = []
     min_available = max_available = None
     for product in candidates:
         pricing = prices[product.id]
         if has_discount is not None and (pricing.price < pricing.base_price) != has_discount:
             continue
+        attribute_matches = {
+            group_slug: bool(getattr(product, attribute_match_labels[group_slug]))
+            for group_slug in attribute_clauses
+        }
+        all_attributes_match = all(attribute_matches.values())
+        failed_known_attributes = [
+            group_slug
+            for group_slug, matches_group in attribute_matches.items()
+            if group_slug in known_attribute_slugs and not matches_group
+        ]
+        known_attributes_match = not failed_known_attributes
         if product.category_id not in category_facets:
             path: set[str] = set()
             cid = product.category_id
@@ -551,20 +705,65 @@ async def list_catalog(
         brand_matches = not selected_brands or product.brand_slug in selected_brands
         price_matches = _matches_effective_price(pricing.price, price_min, price_max)
 
-        if price_matches and brand_matches:
-            category_counts[product.category_id] += 1
-        if price_matches and type_matches and product.brand_slug is not None:
-            counts["brand"][product.brand_slug] += 1
-            brand_names[product.brand_slug] = product.brand_name
-        if type_matches and brand_matches:
-            min_available = pricing.price if min_available is None else min(min_available, pricing.price)
-            max_available = pricing.price if max_available is None else max(max_available, pricing.price)
-            if price_matches:
-                matches.append(product)
+        if type_matches and brand_matches and price_matches:
+            if not failed_known_attributes:
+                base_product_ids.add(product.id)
+            elif len(failed_known_attributes) == 1:
+                exception_attribute_id = attribute_id_by_slug[failed_known_attributes[0]]
+                exception_product_ids_by_attribute[exception_attribute_id].add(product.id)
+
+        if known_attributes_match:
+            if price_matches and brand_matches:
+                category_counts[product.category_id] += 1
+            if price_matches and type_matches and product.brand_slug is not None:
+                counts["brand"][product.brand_slug] += 1
+                brand_names[product.brand_slug] = product.brand_name
+            if type_matches and brand_matches:
+                min_available = pricing.price if min_available is None else min(min_available, pricing.price)
+                max_available = pricing.price if max_available is None else max(max_available, pricing.price)
+        if all_attributes_match and type_matches and brand_matches and price_matches:
+            matches.append(product)
 
     for category_id, count in category_counts.items():
         for slug in category_facets[category_id][0]:
             counts["type"][slug] += count
+    indexed_facet_counts = await aggregate_catalog_attribute_facets(
+        session,
+        base_product_ids,
+        exception_product_ids_by_attribute,
+        _PUBLIC_RESERVED_FILTER_GROUP_SLUGS,
+    )
+    custom_groups: dict[str, dict[str, Any]] = {}
+    for facet in indexed_facet_counts:
+        group = custom_groups.setdefault(
+            facet.group_slug,
+            {"name": facet.group_name, "values": {}},
+        )
+        group["values"][facet.value_slug] = {"name": facet.value_name, "count": facet.count}
+    selected_custom_values: dict[str, set[str]] = {}
+    for group_slug, selected_values in selected_attributes.items():
+        if filter_group_slug(group_slug) in _PUBLIC_RESERVED_FILTER_GROUP_SLUGS:
+            continue
+        matching_dimensions = [
+            dimension
+            for dimension in attribute_dimensions
+            if dimension.attribute_slug == group_slug
+        ]
+        if not matching_dimensions:
+            continue
+        response_group_slug = matching_dimensions[0].attribute_slug
+        group = custom_groups.setdefault(
+            response_group_slug,
+            {"name": matching_dimensions[0].attribute_name, "values": {}},
+        )
+        selected_custom_values.setdefault(response_group_slug, set())
+        for dimension in matching_dimensions:
+            if dimension.value_slug in selected_values:
+                selected_custom_values[response_group_slug].add(dimension.value_slug)
+                group["values"].setdefault(
+                    dimension.value_slug,
+                    {"name": dimension.value_name, "count": 0},
+                )
     if price_direction:
         matches.sort(key=lambda item: (item.out_of_stock, price_direction * prices[item.id].price, item.id))
     page_ids = [item.id for item in matches[page_offset : page_offset + page_size]]
@@ -586,6 +785,22 @@ async def list_catalog(
         for group, label, names in (("type", "Тип", type_names), ("brand", "Бренд", brand_names))
         if counts[group]
     }
+    for group_slug, group in custom_groups.items():
+        filters[group_slug] = FilterGroupResponse(
+            slug=group_slug,
+            name=group["name"],
+            values=[
+                FilterValueResponse(slug=value_slug, name=value["name"], count=value["count"])
+                for value_slug, value in sorted(
+                    group["values"].items(),
+                    key=lambda item: facet_value_sort_key(
+                        filter_group_slug(group["name"]),
+                        item[1]["name"],
+                    ),
+                )
+                if value["count"] > 0 or value_slug in selected_custom_values.get(group_slug, set())
+            ],
+        )
     metadata = dict(
         total=len(matches),
         page=page,
@@ -623,6 +838,7 @@ async def list_catalog(
 async def list_products(
     pagination: PaginationDep,
     ids: list[Annotated[int, Field(gt=0, le=2_147_483_647)]] | None = Query(default=None, min_length=1, max_length=100),
+    attribute_value_ids: list[Annotated[int, Field(gt=0, le=2_147_483_647)]] | None = Query(default=None, min_length=1, max_length=40),
     category_id: int | None = Query(default=None),
     brand_id: int | None = Query(default=None),
     category_slug: str | None = Query(default=None),
@@ -647,10 +863,16 @@ async def list_products(
     max_price = price_max if price_max is not None else price_max_snake
     if min_price is not None and max_price is not None and min_price > max_price:
         raise HTTPException(status_code=422, detail="Minimum price cannot exceed maximum price")
+    price_direction = _price_sort_direction((sort or ordering or "newest").strip())
+    uses_effective_price = has_discount is not None or min_price is not None or max_price is not None or price_direction != 0
+    if uses_effective_price:
+        await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
     visibility = await CatalogVisibility.load(session)
     stmt = _product_card_stmt(visibility) if view == "card" else _active_product_stmt(visibility)
     if ids is not None:
         stmt = stmt.where(Product.id.in_(ids))
+    if attribute_value_ids:
+        stmt = stmt.where(products_match_attribute_values(attribute_value_ids))
     if category_slug:
         category = (
             await session.execute(
@@ -666,65 +888,53 @@ async def list_products(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Brand not found")
         brand_id = brand.id
     if category_id:
-        stmt = stmt.where(Product.category_id == category_id)
+        if attribute_value_ids and category_slug:
+            stmt = stmt.where(Product.category_id.in_(visibility.descendant_ids(category_id)))
+        else:
+            stmt = stmt.where(Product.category_id == category_id)
     if brand_id:
         stmt = stmt.where(Product.brand_id == brand_id)
     if is_top is not None:
         stmt = stmt.where(Product.is_top.is_(is_top))
+    available_stock = Product.stock_quantity - func.coalesce(Product.reserved_quantity, 0)
     if in_stock is not None:
-        available_stock = Product.stock_quantity - func.coalesce(Product.reserved_quantity, 0)
         stmt = stmt.where(available_stock > 0 if in_stock else available_stock <= 0)
     term = (q or search or "").strip()
     if term:
-        pattern = f"%{term}%"
-        stmt = stmt.where(
-            or_(
-                Product.name.ilike(pattern),
-                Product.name_en.ilike(pattern),
-                Product.old_name.ilike(pattern),
-                Product.model_name.ilike(pattern),
-                Product.product_type.ilike(pattern),
-                Product.product_type_en.ilike(pattern),
-                Product.description.ilike(pattern),
-                Product.description_en.ilike(pattern),
-                Product.short_description.ilike(pattern),
-                Product.short_description_en.ilike(pattern),
-                Product.sku.ilike(pattern),
-            )
-        )
-    sort_value = (sort or ordering or "newest").strip()
+        stmt = stmt.where(product_search_clause(term))
     stmt = stmt.order_by(*_product_order_clauses(sort, ordering))
     page_size, page_offset, page, response_page_size = _pagination_from_aliases(
         pagination,
         limit=limit,
         offset=offset,
     )
-    price_sort_ascending = {"price_asc", "price", "cheap", "cheaper"}
-    price_sort_descending = {"price_desc", "-price", "expensive"}
-    if has_discount is not None or min_price is not None or max_price is not None or sort_value in price_sort_ascending | price_sort_descending:
-        all_items = list((await session.execute(stmt)).scalars().all())
-        all_prices = await shop_promotion_service.price_products(
+    if uses_effective_price:
+        candidates = await session.execute((stmt.order_by(None) if price_direction else stmt).with_only_columns(
+            Product.id, Product.category_id, Product.brand_id,
+            func.coalesce(Product.shop_price, Product.price).label("base_price"),
+            (available_stock <= 0).label("out_of_stock"),
+        ))
+        rows = candidates.all()
+        prices = await shop_promotion_service.price_catalog(
             session,
-            all_items,
+            ((row.id, row.category_id, row.brand_id, row.base_price) for row in rows),
             category_parents=visibility.category_parents(),
         )
-        if min_price is not None:
-            all_items = [item for item in all_items if all_prices[item.id].price >= min_price]
-        if max_price is not None:
-            all_items = [item for item in all_items if all_prices[item.id].price <= max_price]
-        if has_discount is not None:
-            all_items = [item for item in all_items if (all_prices[item.id].price < all_prices[item.id].base_price) == has_discount]
-        if sort_value in price_sort_ascending | price_sort_descending:
-            all_items.sort(
-                key=lambda item: (
-                    product_stock_sort_key(item),
-                    -all_prices[item.id].price if sort_value in price_sort_descending else all_prices[item.id].price,
-                    item.id,
-                )
-            )
-        total = len(all_items)
-        items = all_items[page_offset : page_offset + page_size]
-        prices = {item.id: all_prices[item.id] for item in items}
+        matches = [
+            row for row in rows
+            if _matches_effective_price(prices[row.id].price, min_price, max_price)
+            and (has_discount is None or (prices[row.id].price < prices[row.id].base_price) == has_discount)
+        ]
+        if price_direction:
+            matches.sort(key=lambda row: (row.out_of_stock, price_direction * prices[row.id].price, row.id))
+        total = len(matches)
+        page_ids = [row.id for row in matches[page_offset : page_offset + page_size]]
+        items = []
+        if page_ids:
+            page_stmt = _product_card_stmt(visibility) if view == "card" else _active_product_stmt(visibility)
+            hydrated = await session.scalars(page_stmt.where(Product.id.in_(page_ids)))
+            items_by_id = {item.id: item for item in hydrated}
+            items = [items_by_id[item_id] for item_id in page_ids]
     else:
         items, total = await _paginate(session, stmt, limit=page_size, offset=page_offset)
         prices = await shop_promotion_service.price_products(
@@ -771,16 +981,14 @@ async def list_product_reviews(
     session: AsyncSession = Depends(get_db_session),
 ) -> ProductReviewListResponse:
     visibility = await CatalogVisibility.load(session)
-    product = (
-        await session.execute(
-            select(Product).where(Product.id == product_id, visibility.visible_product_clause())
-        )
-    ).scalar_one_or_none()
-    if not product:
+    visible_product_id = await session.scalar(
+        select(Product.id).where(Product.id == product_id, visibility.visible_product_clause())
+    )
+    if visible_product_id is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
     reviews_stmt = (
         select(ProductReview)
-        .options(selectinload(ProductReview.customer))
+        .options(joinedload(ProductReview.customer).load_only(Customer.name, Customer.surname))
         .where(ProductReview.product_id == product_id)
         .order_by(ProductReview.created_at.desc(), ProductReview.id.desc())
         .offset(offset)
@@ -994,37 +1202,9 @@ async def record_product_view(
     return ProductViewResponse(recorded=result.recorded, viewed_on=result.viewed_on)
 
 
-@public_router.get("/{product_id}", response_model=ShopProductResponse)
-async def get_product(product_id: int, session: AsyncSession = Depends(get_db_session)) -> ShopProductResponse:
-    visibility = await CatalogVisibility.load(session)
-    stmt = (
-        select(Product)
-        .options(selectinload(Product.brand), selectinload(Product.category), selectinload(Product.images), selectinload(Product.image_variants))
-        .where(Product.id == product_id, visibility.visible_product_clause())
-    )
-    result = await session.execute(stmt)
-    product = result.scalar_one_or_none()
-    if not product:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
-    categories = visibility.categories_by_id
-    stats = await _review_stats(session, [product.id])
-    variant_products = await _volume_variant_products(session, product, visibility)
-    price_products = variant_products or [product]
-    prices = await shop_promotion_service.price_products(
-        session,
-        price_products,
-        category_parents=visibility.category_parents(),
-    )
-    volume_variants = _volume_variant_responses(variant_products, prices, visibility)
-    return build_shop_product_response(
-        product,
-        categories=categories,
-        stats=stats,
-        pricing=prices[product.id],
-        visibility_state=visibility.product_state(product),
-        is_available_for_purchase=visibility.is_available_for_purchase(product),
-        volume_variants=volume_variants,
-    )
+@public_router.get("/{product_id}", response_model=ShopProductDetailResponse)
+async def get_product(product_id: int, session: AsyncSession = Depends(get_db_session)) -> ShopProductDetailResponse:
+    return await _public_product_detail(session, product_id=product_id)
 
 
 def _backoffice_product_response(
@@ -1037,6 +1217,8 @@ def _backoffice_product_response(
     ]
     display_urls = product_image_urls(product)
     data = ProductResponse.model_validate(product).model_dump()
+    assignments = sa_inspect(product).attrs.catalog_attribute_values.loaded_value
+    attribute_value_ids = [] if assignments is NO_VALUE else sorted(link.value_id for link in assignments)
     data["purchase_unit_cost"] = product.current_purchase_unit_cost
     barbershop_price = product.barbershop_price if show_shop_price or master else None
     if not show_shop_price:
@@ -1053,6 +1235,7 @@ def _backoffice_product_response(
         is_effectively_visible=state.is_effectively_visible,
         hidden_reason=state.hidden_reason,
         images=images,
+        attribute_value_ids=attribute_value_ids,
     )
 
 
@@ -1172,7 +1355,13 @@ async def backoffice_list_products(
     parsed_brand_id = parse_optional_int_query(brand_id, "brand_id")
     stmt = (
         select(Product)
-        .options(selectinload(Product.brand), selectinload(Product.category), selectinload(Product.images), selectinload(Product.image_variants))
+        .options(
+            selectinload(Product.brand),
+            selectinload(Product.category),
+            selectinload(Product.images),
+            selectinload(Product.image_variants),
+            selectinload(Product.catalog_attribute_values),
+        )
         .order_by(Product.created_at.desc())
     )
     if parsed_is_active is not None:
@@ -1211,7 +1400,13 @@ async def backoffice_get_product(
     visibility = await CatalogVisibility.load(session)
     stmt = (
         select(Product)
-        .options(selectinload(Product.brand), selectinload(Product.category), selectinload(Product.images), selectinload(Product.image_variants))
+        .options(
+            selectinload(Product.brand),
+            selectinload(Product.category),
+            selectinload(Product.images),
+            selectinload(Product.image_variants),
+            selectinload(Product.catalog_attribute_values),
+        )
         .where(Product.id == product_id)
     )
     result = await session.execute(stmt)
@@ -1232,7 +1427,13 @@ async def create_product(
     product = (
         await session.execute(
             select(Product)
-        .options(selectinload(Product.brand), selectinload(Product.category), selectinload(Product.images), selectinload(Product.image_variants))
+            .options(
+                selectinload(Product.brand),
+                selectinload(Product.category),
+                selectinload(Product.images),
+                selectinload(Product.image_variants),
+                selectinload(Product.catalog_attribute_values),
+            )
             .where(Product.id == product.id)
         )
     ).scalar_one()
@@ -1259,7 +1460,13 @@ async def update_product(
     updated = (
         await session.execute(
             select(Product)
-            .options(selectinload(Product.brand), selectinload(Product.category), selectinload(Product.images), selectinload(Product.image_variants))
+            .options(
+                selectinload(Product.brand),
+                selectinload(Product.category),
+                selectinload(Product.images),
+                selectinload(Product.image_variants),
+                selectinload(Product.catalog_attribute_values),
+            )
             .where(Product.id == updated.id)
         )
     ).scalar_one()

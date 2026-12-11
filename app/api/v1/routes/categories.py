@@ -4,11 +4,10 @@ from collections import defaultdict
 from decimal import Decimal
 from hashlib import sha256
 import json
-import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from sqlalchemy import Select, or_, select
+from sqlalchemy import Select, exists, false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from slugify import slugify
@@ -16,6 +15,7 @@ from slugify import slugify
 from app.core.database import get_db_session
 from app.dependencies.auth import get_catalog_manager
 from app.dependencies.common import PaginationDep, parse_optional_bool_query, parse_optional_int_query
+from app.models.brand import Brand
 from app.models.category import Category
 from app.models.product import Product
 from app.repositories.base import BaseRepository
@@ -39,12 +39,22 @@ from app.services.shop_promotion import shop_promotion_service
 from app.services.category import CategoryService
 from app.services.catalog_assembly import (
     CATALOG_IMAGE_LIMIT,
-    product_stock_sort_key,
     build_shop_product_response,
     product_order_clauses as _product_order_clauses,
     review_stats as _review_stats,
 )
 from app.services.catalog_visibility import CatalogVisibility
+from app.services.catalog_attribute_query import (
+    CatalogAttributeDimension,
+    aggregate_catalog_attribute_facets,
+    facet_value_sort_key as _facet_value_sort_key,
+    filter_group_slug as _filter_group_slug,
+    filter_label_slug as _filter_label_slug,
+    load_filterable_attribute_groups,
+    load_filterable_attribute_dimensions,
+    product_attribute_selection_clause,
+    size_filter_value as _size_filter_value,
+)
 
 public_router = APIRouter()
 backoffice_router = APIRouter()
@@ -65,22 +75,6 @@ _KNOWN_CATEGORY_PRODUCTS_PARAMS = {
     "is_top",
     "has_discount",
 }
-_EXCLUDED_ATTRIBUTE_KEYS = {
-    "images",
-    "image_urls",
-    "gallery",
-    "filters",
-    "description",
-    "short_description",
-    "external_url",
-    "source_url",
-    "parent_sku",
-    "mpn",
-    "extra_category_paths",
-    "source_added_at",
-}
-
-
 def _category_node(category: Category) -> CategoryTreeNode:
     return CategoryTreeNode(
         id=category.id,
@@ -153,12 +147,19 @@ def _active_categories(visibility: CatalogVisibility) -> list[Category]:
 
 
 async def _active_product_category_ids(session: AsyncSession, visibility: CatalogVisibility) -> set[int]:
+    has_visible_product = exists(
+        select(Product.id).where(
+            Product.is_active.is_(True),
+            Product.category_id == Category.id,
+        )
+    )
     return set(
         (
             await session.execute(
-                select(Product.category_id)
-                .where(visibility.visible_product_clause(), Product.category_id.is_not(None))
-                .distinct()
+                select(Category.id).where(
+                    visibility.visible_category_clause(),
+                    has_visible_product,
+                )
             )
         )
         .scalars()
@@ -166,73 +167,16 @@ async def _active_product_category_ids(session: AsyncSession, visibility: Catalo
     )
 
 
-def _filter_group_slug(name: str) -> str:
-    return slugify(name) or name.strip().lower().replace(" ", "-")
-
-
-_EXCLUDED_FILTER_GROUP_SLUGS = {_filter_group_slug(key) for key in _EXCLUDED_ATTRIBUTE_KEYS}
-
-
-_SIZE_FILTER_GROUPS = {
-    _filter_group_slug(name)
-    for name in ("Розмір", "Размер", "Об’єм", "Объем", "Обсяг", "size", "volume")
+_PUBLIC_SPECIAL_FILTER_GROUP_SLUGS = {"brand", "type"}
+_PUBLIC_RESERVED_FILTER_GROUP_SLUGS = _PUBLIC_SPECIAL_FILTER_GROUP_SLUGS | {
+    _filter_group_slug(key)
+    for key in (
+        "category", "attribute", "q", "search", "in_stock", "view", "page", "page_size",
+        "limit", "offset", "sort", "ordering", "priceMin", "priceMax", "price_min", "price_max",
+        "is_top", "has_discount",
+    )
 }
-_MEASUREMENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*(мл|ml|л|l|г|g|кг|kg)\.?", re.IGNORECASE)
-
-
-def _size_filter_value(group_slug: str, name: str) -> tuple[str, str, Decimal] | None:
-    if group_slug not in _SIZE_FILTER_GROUPS:
-        return None
-    match = _MEASUREMENT.fullmatch(name.strip())
-    if match is None:
-        return None
-    amount = Decimal(match[1].replace(",", "."))
-    unit = match[2].lower()
-    if unit in {"л", "l", "кг", "kg"}:
-        amount *= 1000
-    base_unit = "мл" if unit in {"мл", "ml", "л", "l"} else "г"
-    label = f"{format(amount.normalize(), 'f')} {base_unit}"
-    return slugify(label), label, amount
-
-
-def _iter_attribute_filters(product: Product) -> list[tuple[str, str, str, str]]:
-    attrs = product.attributes_json if isinstance(product.attributes_json, dict) else {}
-    source = attrs.get("filters") if isinstance(attrs.get("filters"), dict) else attrs
-    values: list[tuple[str, str, str, str]] = []
-    for key, value in source.items():
-        group_slug = _filter_group_slug(str(key))
-        if (
-            key in _EXCLUDED_ATTRIBUTE_KEYS
-            or group_slug in _EXCLUDED_FILTER_GROUP_SLUGS
-            or value in (None, "", [])
-        ):
-            continue
-        group_name = str(key)
-        raw_values = value if isinstance(value, list) else [value]
-        for raw_value in raw_values:
-            if isinstance(raw_value, dict):
-                display = raw_value.get("name") or raw_value.get("value") or raw_value.get("label")
-                value_slug = raw_value.get("slug") or (slugify(str(display)) if display else None)
-            else:
-                display = str(raw_value)
-                value_slug = slugify(display)
-            if display and value_slug:
-                values.append((group_slug, group_name, value_slug, str(display)))
-    return values
-
-
-def _product_filter_map(product: Product) -> dict[str, set[str]]:
-    filters: dict[str, set[str]] = defaultdict(set)
-    if product.brand:
-        filters["brand"].add(product.brand.slug)
-        filters["brand"].add(slugify(product.brand.name))
-    for group_slug, _group_name, value_slug, value_name in _iter_attribute_filters(product):
-        filters[group_slug].add(value_slug)
-        filters[group_slug].add(slugify(value_name))
-        normalized = _size_filter_value(group_slug, value_name)
-        if normalized:
-            filters[group_slug].add(normalized[0])
-    return filters
+_CATEGORY_RESERVED_PARAMETER_SLUGS = _PUBLIC_RESERVED_FILTER_GROUP_SLUGS - {"brand"}
 
 
 def _selected_filters(request: Request) -> dict[str, set[str]]:
@@ -241,7 +185,7 @@ def _selected_filters(request: Request) -> dict[str, set[str]]:
         group_slug = _filter_group_slug(key)
         if (
             key in _KNOWN_CATEGORY_PRODUCTS_PARAMS
-            or group_slug in _EXCLUDED_FILTER_GROUP_SLUGS
+            or group_slug in _CATEGORY_RESERVED_PARAMETER_SLUGS
             or not value
         ):
             continue
@@ -252,58 +196,58 @@ def _selected_filters(request: Request) -> dict[str, set[str]]:
     return selected
 
 
-def _matches_selected_filters(product: Product, selected: dict[str, set[str]]) -> bool:
-    if not selected:
-        return True
-    product_values = _product_filter_map(product)
-    for group_slug, required_values in selected.items():
-        if group_slug in _EXCLUDED_FILTER_GROUP_SLUGS:
-            continue
-        if not required_values.intersection(product_values.get(group_slug, set())):
-            return False
-    return True
+async def _indexed_catalog_facets(
+    session: AsyncSession,
+    product_ids: list[int],
+) -> dict[str, FilterGroupResponse]:
+    if not product_ids:
+        return {}
 
-
-def _facet_value_sort_key(group_slug: str, name: str) -> tuple[str, Decimal, str]:
-    normalized = _size_filter_value(group_slug, name)
-    if normalized:
-        _slug, label, amount = normalized
-        return ("0" + label.split()[-1], amount, label)
-    return ("1", Decimal(0), name)
-
-
-def _facet_response(products: list[Product]) -> dict[str, FilterGroupResponse]:
-    groups: dict[str, dict[str, Any]] = {
-        "brand": {"name": "Бренд", "values": defaultdict(lambda: {"name": "", "count": 0})}
+    brand_rows = (
+        await session.execute(
+            select(Brand.slug, Brand.name, func.count(Product.id))
+            .join(Product, Product.brand_id == Brand.id)
+            .where(Product.id.in_(product_ids))
+            .group_by(Brand.slug, Brand.name)
+        )
+    ).all()
+    groups: dict[str, dict[str, Any]] = {}
+    brand_values = {
+        slug: {"name": name, "count": int(count)}
+        for slug, name, count in brand_rows
     }
-    for product in products:
-        if product.brand:
-            item = groups["brand"]["values"][product.brand.slug]
-            item["name"] = product.brand.name
-            item["count"] += 1
-        seen: set[tuple[str, str]] = set()
-        for group_slug, group_name, value_slug, value_name in _iter_attribute_filters(product):
-            normalized = _size_filter_value(group_slug, value_name)
-            if normalized:
-                value_slug, value_name, _amount = normalized
-            if (group_slug, value_slug) in seen:
-                continue
-            seen.add((group_slug, value_slug))
-            group = groups.setdefault(group_slug, {"name": group_name, "values": defaultdict(lambda: {"name": "", "count": 0})})
-            item = group["values"][value_slug]
-            item["name"] = value_name
-            item["count"] += 1
+    if brand_values:
+        groups["brand"] = {"name": "Бренд", "values": brand_values}
 
-    response: dict[str, FilterGroupResponse] = {}
-    for group_slug, group in groups.items():
-        values = [
-            FilterValueResponse(slug=value_slug, name=value["name"], count=value["count"])
-            for value_slug, value in sorted(group["values"].items(), key=lambda item: _facet_value_sort_key(group_slug, item[1]["name"]))
-            if value["count"] > 0
-        ]
-        if values:
-            response[group_slug] = FilterGroupResponse(slug=group_slug, name=group["name"], values=values)
-    return response
+    facet_counts = await aggregate_catalog_attribute_facets(
+        session,
+        set(product_ids),
+        {},
+        _PUBLIC_RESERVED_FILTER_GROUP_SLUGS,
+    )
+    for facet in facet_counts:
+        group = groups.setdefault(facet.group_slug, {"name": facet.group_name, "values": {}})
+        group["values"][facet.value_slug] = {"name": facet.value_name, "count": facet.count}
+
+    return {
+        group_slug: FilterGroupResponse(
+            slug=group_slug,
+            name=group["name"],
+            values=[
+                FilterValueResponse(slug=value_slug, name=value["name"], count=value["count"])
+                for value_slug, value in sorted(
+                    group["values"].items(),
+                    key=lambda item: _facet_value_sort_key(
+                        _filter_group_slug(group["name"]),
+                        item[1]["name"],
+                    ),
+                )
+                if value["count"] > 0
+            ],
+        )
+        for group_slug, group in groups.items()
+        if group["values"]
+    }
 
 
 async def _category_products_stmt(
@@ -318,10 +262,121 @@ async def _category_products_stmt(
     category_ids = visibility.descendant_ids(category.id)
     stmt = (
         select(Product)
-        .options(selectinload(Product.brand), selectinload(Product.category), selectinload(Product.images), selectinload(Product.image_variants))
         .where(visibility.visible_product_clause(), Product.category_id.in_(category_ids))
     )
     return stmt, category_ids, visibility
+
+
+async def _category_filter_clauses(
+    session: AsyncSession,
+    selected_filters: dict[str, set[str]],
+) -> list[Any]:
+    clauses: list[Any] = []
+    if not selected_filters:
+        return clauses
+
+    attribute_dimensions: list[CatalogAttributeDimension] = []
+    if any(group_slug != "brand" for group_slug in selected_filters):
+        attributes = await load_filterable_attribute_groups(session)
+        attribute_ids_by_group: dict[str, set[int]] = defaultdict(set)
+        for attribute in attributes:
+            for group_alias in {
+                attribute.attribute_slug,
+                _filter_group_slug(attribute.attribute_slug),
+                _filter_group_slug(attribute.attribute_name),
+            }:
+                attribute_ids_by_group[group_alias].add(attribute.attribute_id)
+        selected_attribute_ids = {
+            attribute_id
+            for group_slug in selected_filters
+            for attribute_id in attribute_ids_by_group.get(group_slug, ())
+        }
+        if selected_attribute_ids:
+            attribute_dimensions = await load_filterable_attribute_dimensions(
+                session,
+                attribute_ids=selected_attribute_ids,
+            )
+    dimensions_by_group: dict[str, dict[int, list[CatalogAttributeDimension]]] = defaultdict(dict)
+    for dimension in attribute_dimensions:
+        for group_slug in {
+            dimension.attribute_slug,
+            _filter_group_slug(dimension.attribute_slug),
+            _filter_group_slug(dimension.attribute_name),
+        }:
+            dimensions_by_group[group_slug].setdefault(dimension.attribute_id, []).append(dimension)
+
+    brand_rows = None
+    if "brand" in selected_filters:
+        brand_rows = (
+            await session.execute(select(Brand.id, Brand.slug, Brand.name))
+        ).all()
+
+    for group_slug, required_values in selected_filters.items():
+        if group_slug == "brand":
+            selected_brand_ids = {
+                row.id
+                for row in brand_rows or ()
+                if row.slug in required_values or _filter_label_slug(row.name) in required_values
+            }
+            clauses.append(Product.brand_id.in_(selected_brand_ids) if selected_brand_ids else false())
+            continue
+
+        attribute_options = dimensions_by_group.get(group_slug, {})
+        if not attribute_options:
+            clauses.append(false())
+            continue
+        matching_attributes: list[Any] = []
+        for attribute_id, dimension_values in attribute_options.items():
+            matching_value_ids: set[int] = set()
+            known_value_slugs: set[str] = set()
+            for dimension in dimension_values:
+                value_slugs = {dimension.value_slug, _filter_label_slug(dimension.value_name)}
+                normalized = _size_filter_value(
+                    _filter_group_slug(dimension.attribute_name),
+                    dimension.value_name,
+                )
+                if normalized:
+                    value_slugs.add(normalized[0])
+                known_value_slugs.update(value_slugs)
+                if not value_slugs.isdisjoint(required_values):
+                    matching_value_ids.add(dimension.value_id)
+            matching_attributes.append(
+                product_attribute_selection_clause(
+                    attribute_id,
+                    matching_value_ids,
+                    required_values - known_value_slugs,
+                )
+            )
+        clauses.append(or_(*matching_attributes))
+    return clauses
+
+
+def _category_product_metadata_stmt(
+    stmt: Select[tuple[Product]],
+    *,
+    include_effective_price: bool = True,
+    include_stock_sort: bool = False,
+) -> Select[Any]:
+    columns: list[Any] = [Product.id.label("id")]
+    if include_effective_price:
+        columns.extend((
+            Product.category_id.label("category_id"),
+            Product.brand_id.label("brand_id"),
+            func.coalesce(Product.shop_price, Product.price).label("base_price"),
+        ))
+    if include_stock_sort:
+        stock = Product.stock_quantity - func.coalesce(Product.reserved_quantity, 0)
+        columns.append((stock <= 0).label("out_of_stock"))
+    return stmt.with_only_columns(*columns)
+
+
+def _category_product_page_stmt(stmt: Select[tuple[Product]]) -> Select[tuple[Product]]:
+    return stmt.options(
+        selectinload(Product.brand),
+        selectinload(Product.category),
+        selectinload(Product.images),
+        selectinload(Product.image_variants),
+    )
 
 
 @public_router.get("/tree", response_model=list[CategoryTreeNode])
@@ -331,6 +386,7 @@ async def public_category_tree(
     include_empty: bool = Query(default=False, alias="includeEmpty"),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[CategoryTreeNode] | Response:
+    await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
     visibility = await CatalogVisibility.load(session)
     categories = _active_categories(visibility)
     product_category_ids = await _active_product_category_ids(session, visibility)
@@ -379,39 +435,101 @@ async def list_category_products(
     max_price = price_max if price_max is not None else price_max_snake
     if min_price is not None and max_price is not None and min_price > max_price:
         raise HTTPException(status_code=422, detail='Minimum price cannot exceed maximum price')
+    await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
     stmt, _category_ids, visibility = await _category_products_stmt(session, category_slug)
     if is_top is not None:
         stmt = stmt.where(Product.is_top.is_(is_top))
-    stmt = stmt.order_by(*_product_order_clauses(sort, ordering))
-    products = list((await session.execute(stmt)).scalars().all())
-    prices = await shop_promotion_service.price_products(
-        session,
-        products,
-        category_parents=visibility.category_parents(),
-    )
-    if has_discount is not None:
-        products = [product for product in products if (prices[product.id].price < prices[product.id].base_price) == has_discount]
-    if min_price is not None:
-        products = [product for product in products if prices[product.id].price >= min_price]
-    if max_price is not None:
-        products = [product for product in products if prices[product.id].price <= max_price]
     selected_filters = _selected_filters(request)
-    products = [product for product in products if _matches_selected_filters(product, selected_filters)]
-
+    stmt = stmt.where(*await _category_filter_clauses(session, selected_filters))
     sort_value = (sort or ordering or "newest").strip()
-    if sort_value in {"price_asc", "price", "cheap", "cheaper"}:
-        products.sort(key=lambda product: (product_stock_sort_key(product), prices[product.id].price, product.id))
-    elif sort_value in {"price_desc", "-price", "expensive"}:
-        products.sort(key=lambda product: (product_stock_sort_key(product), -prices[product.id].price, product.id))
-
+    price_sort_ascending = sort_value in {"price_asc", "price", "cheap", "cheaper"}
+    price_sort_descending = sort_value in {"price_desc", "-price", "expensive"}
+    order_clauses = _product_order_clauses(sort, ordering)
     page_size = limit or pagination.page_size
     page_offset = offset if offset is not None else (pagination.page - 1) * pagination.page_size
     page = page_offset // page_size + 1
-    paginated = products[page_offset : page_offset + page_size]
     categories = visibility.categories_by_id
+
+    needs_effective_price = (
+        has_discount is not None
+        or min_price is not None
+        or max_price is not None
+        or price_sort_ascending
+        or price_sort_descending
+    )
+    if not needs_effective_price:
+        count_stmt = select(func.count()).select_from(
+            stmt.with_only_columns(Product.id).order_by(None).subquery()
+        )
+        total = (await session.execute(count_stmt)).scalar_one()
+        page_stmt = (
+            _category_product_page_stmt(stmt)
+            .order_by(*order_clauses)
+            .offset(page_offset)
+            .limit(page_size)
+        )
+        paginated = list((await session.execute(page_stmt)).scalars().all())
+        if paginated:
+            prices = await shop_promotion_service.price_products(
+                session,
+                paginated,
+                category_parents=visibility.category_parents(),
+            )
+        else:
+            prices = {}
+    else:
+        candidate_stmt = _category_product_metadata_stmt(
+            stmt,
+            include_effective_price=needs_effective_price,
+            include_stock_sort=price_sort_ascending or price_sort_descending,
+        )
+        if not price_sort_ascending and not price_sort_descending:
+            candidate_stmt = candidate_stmt.order_by(*order_clauses)
+        candidates = list((await session.execute(candidate_stmt)).all())
+        if candidates and needs_effective_price:
+            prices = await shop_promotion_service.price_catalog(
+                session,
+                ((item.id, item.category_id, item.brand_id, item.base_price) for item in candidates),
+                category_parents=visibility.category_parents(),
+            )
+        else:
+            prices = {}
+        matches = []
+        for item in candidates:
+            if needs_effective_price:
+                pricing = prices[item.id]
+                if has_discount is not None and (pricing.price < pricing.base_price) != has_discount:
+                    continue
+                if min_price is not None and pricing.price < min_price:
+                    continue
+                if max_price is not None and pricing.price > max_price:
+                    continue
+            matches.append(item)
+
+        if price_sort_ascending:
+            matches.sort(key=lambda item: (item.out_of_stock, prices[item.id].price, item.id))
+        elif price_sort_descending:
+            matches.sort(key=lambda item: (item.out_of_stock, -prices[item.id].price, item.id))
+
+        total = len(matches)
+        page_ids = [item.id for item in matches[page_offset : page_offset + page_size]]
+        if page_ids:
+            page_stmt = _category_product_page_stmt(stmt).where(Product.id.in_(page_ids))
+            loaded = await session.execute(page_stmt)
+            products_by_id = {product.id: product for product in loaded.scalars()}
+            paginated = [products_by_id[product_id] for product_id in page_ids if product_id in products_by_id]
+        else:
+            paginated = []
+        if not needs_effective_price and paginated:
+            prices = await shop_promotion_service.price_products(
+                session,
+                paginated,
+                category_parents=visibility.category_parents(),
+            )
+
     stats = await _review_stats(session, [product.id for product in paginated])
     return PaginatedResponse[ShopProductResponse](
-        total=len(products),
+        total=total,
         page=page,
         page_size=page_size,
         items=[
@@ -436,24 +554,31 @@ async def category_filters(
     is_top: bool | None = Query(default=None),
     session: AsyncSession = Depends(get_db_session),
 ) -> CategoryFiltersResponse:
+    await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
     stmt, _category_ids, visibility = await _category_products_stmt(session, category_slug)
     if is_top is not None:
         stmt = stmt.where(Product.is_top.is_(is_top))
-    products = list((await session.execute(stmt)).scalars().all())
-    product_prices = await shop_promotion_service.price_products(
-        session,
-        products,
-        category_parents=visibility.category_parents(),
-    )
+    products = list((await session.execute(
+        _category_product_metadata_stmt(stmt)
+    )).all())
+    if products:
+        product_prices = await shop_promotion_service.price_catalog(
+            session,
+            ((product.id, product.category_id, product.brand_id, product.base_price) for product in products),
+            category_parents=visibility.category_parents(),
+        )
+    else:
+        product_prices = {}
     if has_discount is not None:
         products = [product for product in products if (product_prices[product.id].price < product_prices[product.id].base_price) == has_discount]
     prices = [product_prices[product.id].price for product in products]
+    filters = await _indexed_catalog_facets(session, [product.id for product in products])
     return CategoryFiltersResponse(
         price=PriceRangeResponse(
             min=min(prices) if prices else None,
             max=max(prices) if prices else None,
         ),
-        filters=_facet_response(products),
+        filters=filters,
     )
 
 

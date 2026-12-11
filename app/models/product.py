@@ -52,6 +52,7 @@ class Product(TimestampMixin, Base):
     content_updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=func.now(), nullable=True,
     )
+    public_state_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     description_en: Mapped[str | None] = mapped_column(Text, nullable=True)
     ingredients: Mapped[str | None] = mapped_column(Text, nullable=True)
     ingredients_en: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -113,6 +114,12 @@ class Product(TimestampMixin, Base):
     wishlist_items = relationship("CustomerWishlistItem", back_populates="product", cascade="all, delete-orphan")
     reviews = relationship("ProductReview", back_populates="product", cascade="all, delete-orphan")
     views = relationship("ProductView", back_populates="product", cascade="all, delete-orphan")
+    catalog_attribute_values = relationship(
+        "ProductCatalogAttributeValue",
+        back_populates="product",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
     def __init__(self, *, is_indexable: bool = True, **values: object) -> None:
         super().__init__(is_indexable=is_indexable, **values)

@@ -7,9 +7,6 @@ import pytest
 
 from app.api.v1.routes.categories import (
     _category_tree,
-    _facet_response,
-    _filter_group_slug,
-    _matches_selected_filters,
 )
 from app.api.v1.routes.products import (
     _is_new_product,
@@ -383,61 +380,3 @@ def test_public_category_tree_can_include_empty_branches_for_navigation() -> Non
 
     assert [node.slug for node in tree] == ["tools"]
     assert [node.slug for node in tree[0].children] == ["drills", "empty"]
-
-
-def test_catalog_filters_skip_import_metadata_attributes() -> None:
-    product = Product(
-        id=1,
-        name="Clipper",
-        slug="clipper",
-        price=Decimal("120.00"),
-        stock_quantity=3,
-        is_active=True,
-        attributes_json={
-            "color": "Black",
-            "source_url": "https://example.com/clipper",
-            "parent_sku": "PARENT-1",
-            "mpn": "MPN-1",
-            "extra_category_paths": ["Tools/Clippers"],
-            "source_added_at": "2026-07-09",
-        },
-        created_at=_timestamp(),
-        updated_at=_timestamp(),
-    )
-
-    filters = _facet_response([product])
-
-    assert "color" in filters
-    for key in ("source_url", "parent_sku", "mpn", "extra_category_paths", "source_added_at"):
-        assert _filter_group_slug(key) not in filters
-
-
-def test_catalog_matching_ignores_import_metadata_filters() -> None:
-    product = Product(
-        id=1,
-        name="Clipper",
-        slug="clipper",
-        price=Decimal("120.00"),
-        stock_quantity=3,
-        is_active=True,
-        attributes_json={
-            "color": "Black",
-            "source_url": "https://example.com/clipper",
-            "parent_sku": "PARENT-1",
-            "mpn": "MPN-1",
-            "extra_category_paths": ["Tools/Clippers"],
-            "source_added_at": "2026-07-09",
-        },
-        created_at=_timestamp(),
-        updated_at=_timestamp(),
-    )
-    selected = {
-        _filter_group_slug("color"): {"black"},
-        _filter_group_slug("source_url"): {"https-example-com-clipper"},
-        _filter_group_slug("parent_sku"): {"parent-1"},
-        _filter_group_slug("mpn"): {"mpn-1"},
-        _filter_group_slug("extra_category_paths"): {"tools-clippers"},
-        _filter_group_slug("source_added_at"): {"2026-07-09"},
-    }
-
-    assert _matches_selected_filters(product, selected)

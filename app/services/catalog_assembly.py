@@ -110,17 +110,33 @@ def _original_product_image_urls(product: Product) -> list[str]:
     return [product.image_url] if product.image_url else []
 
 
-def product_image_urls(product: Product) -> list[str]:
-    original_urls = _original_product_image_urls(product)
-    if not original_urls or not loaded_relationship(product, "image_variants"):
-        return original_urls
-
-    preferred_by_source = {
+def _preferred_image_urls(product: Product) -> dict[str, str]:
+    if not loaded_relationship(product, "image_variants"):
+        return {}
+    return {
         variant.source_url: variant.output_url
         for variant in product.image_variants
         if variant.status == "succeeded" and variant.is_preferred and variant.output_url
     }
+
+
+def product_image_urls(product: Product) -> list[str]:
+    original_urls = _original_product_image_urls(product)
+    if not original_urls:
+        return []
+    preferred_by_source = _preferred_image_urls(product)
     return [preferred_by_source.get(url, url) for url in original_urls]
+
+
+def product_image_alts(product: Product) -> dict[str, str]:
+    if not loaded_relationship(product, "images"):
+        return {}
+    preferred_by_source = _preferred_image_urls(product)
+    alts: dict[str, str] = {}
+    for image in sorted(product.images, key=lambda item: (item.sort_order, item.id)):
+        if image.is_active and image.image_url and image.alt:
+            alts.setdefault(preferred_by_source.get(image.image_url, image.image_url), image.alt)
+    return alts
 
 
 def _dedupe_urls(urls: Any) -> list[str]:

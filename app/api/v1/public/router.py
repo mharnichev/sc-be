@@ -4,6 +4,7 @@ from app.dependencies.shop_input import guard_shop_input
 
 from app.api.v1.routes import (
     blog,
+    blog_editorial,
     booking_funnel,
     booking_alternatives,
     booking_recovery,
@@ -16,6 +17,7 @@ from app.api.v1.routes import (
     delivery,
     feedback,
     health,
+    local_editorial,
     master_mono,
     messaging,
     orders,
@@ -23,6 +25,7 @@ from app.api.v1.routes import (
     reviews,
     repeat_booking,
     seo_sitemap,
+    shop_editorial,
     shop_promotions,
     site_redirects,
     waitlist,
@@ -39,6 +42,7 @@ router.include_router(categories.public_router, prefix="/categories", tags=["pub
 router.include_router(seo_sitemap.public_router, tags=["public:seo-sitemap"])
 router.include_router(site_redirects.public_router, tags=["public:seo-redirects"])
 router.include_router(brands.public_router, prefix="/brands", tags=["public:brands"])
+router.include_router(shop_editorial.public_router, prefix="/shop-editorial", tags=["public:shop-editorial"])
 router.include_router(orders.public_router, prefix="/orders", tags=["public:orders"])
 router.include_router(
     shop_promotions.public_router,
@@ -59,6 +63,8 @@ router.include_router(reviews.public_router, prefix="/reviews", tags=["public:re
 router.include_router(repeat_booking.public_router, tags=["public:repeat-booking"])
 router.include_router(messaging.public_router, tags=["public:messaging"])
 router.include_router(blog.public_router, prefix="/blog", tags=["public:blog"])
+router.include_router(blog_editorial.public_router, prefix="/blog-editorial", tags=["public:blog-editorial"])
+router.include_router(local_editorial.public_router, prefix="/local-editorial", tags=["public:local-editorial"])
 
 router.include_router(orders.documents_router, prefix="/order-documents", tags=["public:order-documents"])
 
