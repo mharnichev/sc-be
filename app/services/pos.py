@@ -12,6 +12,7 @@ from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.brand import Brand
 from app.models.order import Order,OrderItem,OrderStatus
+from app.models.fiscal import FiscalDocument
 from app.models.master_mono import MasterMonoCreateRequest, MasterMonoExpiredClosure
 from app.models.master_mono_refund import MasterMonoRefund
 from app.models.pos import POSCheckoutIntent
@@ -22,9 +23,10 @@ from app.schemas.pos import (
     CART_MAX_ITEMS, CART_MAX_QUANTITY, CartCheckout, CartPromotion, CartQuote, CartQuoteItem, MySalesScope, MySalesSort,
 )
 from app.services.monobank_provider import MonobankError, invoice_payload, valid_invoice_text
-from app.services import local_sales,master_mono,master_mono_close,sales_access
+from app.services import fiscal_automation,local_sales,master_mono,master_mono_close,sales_access
 from app.services.order_documents import operation_key,claim_intent,digest,minor
 from app.services.inventory import equivalent_upc_barcode
+from app.services.catalog_assembly import product_image_urls
 from app.services.order import snapshot_image_url
 from app.services.shop_promotion import shop_promotion_service
 from app.utils.shop_price_recommendation import MAX_PRICE
@@ -77,8 +79,10 @@ async def offers(session, rows, actor):
         if amount<=0:reasons.append('unsupported_zero_total_pos')
         if (master or p.supplier_purchase_unit_cost is not None) and prices[p.id].base_price > MAX_PRICE:
             reasons.append('cart_amount_unsupported')
+        images = product_image_urls(p)
         result.append(dict(id=p.id,name=p.name,brand_name=p.brand.name if p.brand else None,sku=p.sku,barcode=p.barcode,
-            image_url=snapshot_image_url(p),variant_label=p.package_size or (f"{p.volume_ml} мл" if p.volume_ml else None),amount_minor=amount,currency='UAH',
+            image_url=next(iter(images), None), display_image_urls=images,
+            variant_label=p.package_size or (f"{p.volume_ml} мл" if p.volume_ml else None),amount_minor=amount,currency='UAH',
             barbershop_price=str(p.barbershop_price) if master or actor.is_superuser else None,
             effective_shop_price=str(p.effective_shop_price) if actor.is_superuser else None,
             available_quantity=p.available_quantity,can_sell=not reasons,blocking_reasons=reasons))
@@ -251,9 +255,9 @@ async def root_for(session,actor_id,value,*,intent=False):
     if not row:fail('checkout_not_found',404)
     return row
 
-async def project(session,order,root=None,*,history=False,actor=None,display=None):
-    mono=master_mono.view(session,order)
-    binding=order.__dict__.get('master_mono_binding');request=order.__dict__.get('master_mono_create_request')
+def checkout_status(order, mono, refund, *, expired_closed=False, quarantined=False):
+    binding = order.__dict__.get("master_mono_binding")
+    request = order.__dict__.get("master_mono_create_request")
     observations=order.__dict__.get('master_mono_observations',[])
     paid=master_mono.canonical_payment(order)
     receipt=master_mono.accepted_receipt(order)
@@ -261,17 +265,11 @@ async def project(session,order,root=None,*,history=False,actor=None,display=Non
     bank_status=None
     if binding and proof and master_mono.matching_identity(proof,binding) and proof.get('invoice_id')==binding.invoice_id:
         bank_status=proof.get('status')
-    refund = await session.get(MasterMonoRefund, order.id) if binding else None
     refunded = bool(refund and refund.bank_proof)
     refund_closed = bool(refunded and refund.receipt_id and order.status == OrderStatus.cancelled)
     if refund:
         mono.can_handover = False
         mono.blocking_reasons.append("master_mono_refund_closed" if refund_closed else "master_mono_refund_in_progress")
-    expired_closed = False
-    quarantined = False
-    if order.status == OrderStatus.cancelled and request and not binding:
-        expired_closed = await session.get(MasterMonoExpiredClosure, order.id) is not None
-        quarantined = expired_closed and await master_mono.has_closed_conflict(session, order.id)
     if quarantined:
         payment_status = 'unknown'
         mono.blocking_reasons.append('master_mono_closed_conflict')
@@ -283,11 +281,6 @@ async def project(session,order,root=None,*,history=False,actor=None,display=Non
     elif bank_status in {'created','processing','hold','failure','expired','reversed'}:
         payment_status={'created':'pending','hold':'processing','failure':'failed'}.get(bank_status,bank_status)
     else:payment_status='pending' if binding and not observations and mono.payment_url else 'unknown' if request else 'not_started'
-    captured = False
-    if actor:
-        captured = await master_mono.project_candidate_action(
-            session, order, mono, owner=not history and actor.id == order.created_by_user_id,
-        )
     receipt_status='requires_review' if quarantined or 'master_mono_candidate_conflict' in mono.blocking_reasons else 'accepted' if receipt else 'failed' if 'receipt_failed' in mono.status else 'requires_review' if 'conflict' in mono.status or 'proof_invalid' in mono.status else 'pending' if paid else 'not_requested'
     done=bool(order.status==OrderStatus.completed and len(order.handovers)==1 and not order.handovers[0].simulation and paid)
     uncertain=payment_status in {'unknown','failed','expired','reversed'} or receipt_status in {'failed','requires_review'}
@@ -299,6 +292,29 @@ async def project(session,order,root=None,*,history=False,actor=None,display=Non
     elif payment_status=='processing':workflow='payment_processing'
     elif binding:workflow='awaiting_payment'
     else:workflow='prepared'
+    return workflow, payment_status, receipt_status
+
+
+async def project(session,order,root=None,*,history=False,actor=None,display=None):
+    mono=master_mono.view(session,order)
+    binding=order.__dict__.get('master_mono_binding');request=order.__dict__.get('master_mono_create_request')
+    refund = await session.get(MasterMonoRefund, order.id) if binding else None
+    refund_closed = bool(refund and refund.bank_proof and refund.receipt_id and order.status == OrderStatus.cancelled)
+    paid = master_mono.canonical_payment(order)
+    receipt = master_mono.accepted_receipt(order)
+    expired_closed = False
+    quarantined = False
+    if order.status == OrderStatus.cancelled and request:
+        expired_closed = await session.get(MasterMonoExpiredClosure, order.id) is not None
+        quarantined = expired_closed and await master_mono.has_closed_conflict(session, order.id)
+    workflow, payment_status, receipt_status = checkout_status(
+        order, mono, refund, expired_closed=expired_closed, quarantined=quarantined,
+    )
+    captured = False
+    if actor:
+        captured = await master_mono.project_candidate_action(
+            session, order, mono, owner=not history and actor.id == order.created_by_user_id,
+        )
     metadata=root.product_snapshot if root else await capture_items(session,order)
     snapshots={i['order_item_id']:i for i in metadata}
     items=[]
@@ -318,6 +334,7 @@ async def project(session,order,root=None,*,history=False,actor=None,display=Non
         can_handover=bool(not history and mono.can_handover),
         can_recover_invoice=bool(not history and recovery and recovery['can_attach']),
         can_start_new=bool(not history and not quarantined and (workflow=='completed' or expired_closed or refund_closed)))
+    actions["can_close"] = bool(not history and actor and can_check_close(order))
     if history:actions={key:False for key in actions}
     qr=mono.payment_url if not paid and payment_status=='pending' and mono.enabled else None
     hand=order.handovers[0] if order.handovers else None
@@ -345,17 +362,43 @@ async def by_intent(session,actor,intent_id):
     actor=await seller(session,actor);root=await root_for(session,actor.id,intent_id,intent=True)
     return await state(session,actor,root.id)
 
-async def active(session,actor,*,page=1,page_size=20):
-    actor=await seller(session,actor)
-    stmt=select(POSCheckoutIntent).join(Order,Order.id==POSCheckoutIntent.order_id).where(POSCheckoutIntent.actor_id==actor.id,Order.status.notin_([OrderStatus.completed,OrderStatus.cancelled]))
-    total=await session.scalar(select(func.count()).select_from(stmt.subquery()))
-    roots=(await session.scalars(stmt.order_by(POSCheckoutIntent.created_at.desc(),POSCheckoutIntent.id).limit(page_size).offset((page-1)*page_size))).all()
-    return dict(items=[await state(session,actor,r.id) for r in roots],total=total,page=page,page_size=page_size)
+ACTIVE_PRIORITY = {"ready_to_handover": 0, "requires_review": 1, "paid_receipt_pending": 3}
+
+
+async def active(session, actor, *, page=1, page_size=20, sort="newest", product_ids=()):
+    actor = await seller(session, actor)
+    stmt = select(POSCheckoutIntent.id).join(Order, Order.id == POSCheckoutIntent.order_id).where(
+        POSCheckoutIntent.actor_id == actor.id,
+        Order.created_by_user_id == actor.id,
+        Order.channel == "backoffice_pos",
+        Order.status.notin_([OrderStatus.completed, OrderStatus.cancelled]),
+    )
+    if product_ids:
+        stmt = stmt.where(Order.items.any(OrderItem.product_id.in_(product_ids)))
+    total = await session.scalar(select(func.count()).select_from(stmt.subquery()))
+    offset = (page - 1) * page_size
+    ordered = stmt.order_by(POSCheckoutIntent.created_at.desc(), POSCheckoutIntent.id)
+    if offset >= total:
+        ids = []
+    elif sort == "priority" and total > 1:
+        candidates = ordered.add_columns(Order, MasterMonoRefund).outerjoin(
+            MasterMonoRefund, MasterMonoRefund.order_id == Order.id,
+        ).options(selectinload(Order.items))
+        ranked = []
+        for checkout_id, order, refund in await session.execute(candidates):
+            workflow, _, _ = checkout_status(order, master_mono.view(session, order), refund)
+            ranked.append((ACTIVE_PRIORITY.get(workflow, 2), checkout_id))
+        ranked.sort(key=lambda row: row[0])
+        ids = [checkout_id for _, checkout_id in ranked[offset:offset + page_size]]
+    else:
+        ids = (await session.scalars(ordered.limit(page_size).offset(offset))).all()
+    return dict(items=[await state(session, actor, key) for key in ids], total=total, page=page, page_size=page_size)
+
 
 async def ensure_started(session,actor,checkout_id,key):
     root=await root_for(session,actor.id,checkout_id)
     order=await local_sales.load(session,root.order_id)
-    if not order.__dict__.get('master_mono_create_request'):
+    if order.status != OrderStatus.cancelled and not order.__dict__.get('master_mono_create_request'):
         await master_mono.start(session,actor,order.id,MasterMonoCommand(expected_revision=order.revision),key)
     return await state(session,actor,checkout_id)
 
@@ -430,6 +473,63 @@ async def refresh(session,actor,checkout_id,payload,key):
     actor=await seller(session,actor);actor=sales_access.snapshot_admin_actor(actor);actor_id=actor.id;root=await root_for(session,actor_id,checkout_id)
     await master_mono.refresh(session,actor,root.order_id,MasterMonoCommand(expected_revision=payload.expected_revision),key)
     return await state(session,actor,checkout_id)
+
+def can_check_close(order):
+    request = order.__dict__.get("master_mono_create_request")
+    binding = order.__dict__.get("master_mono_binding")
+    return bool(order.status in {OrderStatus.pending, OrderStatus.confirmed}
+        and not order.simulation and not (order.payments or order.handovers or order.shipments or order.qr_payment_attempts)
+        and not order.__dict__.get("master_mono_payment") and not order.__dict__.get("master_mono_receipt")
+        and (not request or binding)
+        and (not request or master_mono.candidate_terminal(request) != "master_mono_candidate_conflict"))
+
+
+async def close_checkout(session, actor, checkout_id, payload, raw_key):
+    """Release stock only for an undispatched checkout or a proven unpaid expiry."""
+    actor_id = actor.id
+    try:
+        actor = await seller(session, actor)
+        root = await root_for(session, actor_id, checkout_id)
+        order_id = root.order_id
+        actor_snapshot = sales_access.snapshot_admin_actor(actor)
+        await session.rollback()
+        await master_mono.lock_invoice_reconciliation(session, order_id)
+        actor, order = await master_mono.actor_order(session, actor_snapshot, order_id, lock=True)
+        key = operation_key(raw_key, f"pos-close:{actor_id}:{order_id}")
+        intent = await claim_intent(session, key, digest(payload.model_dump(mode="json")))
+        if intent.response_json is not None:
+            return intent.response_json
+        if order.revision != payload.expected_revision:
+            fail("revision_conflict")
+        if (not can_check_close(order) or await fiscal_automation.owner(session, order_id)
+                or await session.scalar(select(FiscalDocument.id).where(FiscalDocument.order_id == order_id).limit(1))):
+            fail("pos_close_ineligible")
+        binding = order.__dict__.get("master_mono_binding")
+        if binding:
+            provider = master_mono.guard(session, binding)
+            request = order.master_mono_create_request
+            try:
+                fiscal_requested_at = datetime.now(UTC)
+                fiscal = await provider.get_fiscal_checks(binding.invoice_id)
+                proof = await provider.inspect_invoice(binding.invoice_id, preserve_inflight=True)
+            except MonobankError:
+                fail("master_mono_close_verification_unavailable", 503)
+            master_mono_close._check_evidence(request, binding.invoice_id, proof, fiscal)
+            session.add(MasterMonoExpiredClosure(order_id=order_id, request_id=request.id, actor_id=actor_id,
+                operation_key=key, expected_revision=payload.expected_revision, bank_evidence_id=proof["proof_hash"],
+                proof=proof, fiscal_proof=fiscal, fiscal_requested_at=fiscal_requested_at, created_at=datetime.now(UTC)))
+            await session.flush()
+        closed = await local_sales.OrderService().update_status(
+            session, order_id, OrderStatus.cancelled, admin_user_id=actor_id, commit=False)
+        result = {"order_id": order_id, "revision": closed.revision, "order_status": "cancelled"}
+        intent.order_id = order_id
+        intent.response_json = result
+        await session.commit()
+        return result
+    except Exception:
+        await session.rollback()
+        raise
+
 
 async def handover(session,actor,checkout_id,payload,key):
     actor=await seller(session,actor);actor=sales_access.snapshot_admin_actor(actor);actor_id=actor.id;root=await root_for(session,actor_id,checkout_id)

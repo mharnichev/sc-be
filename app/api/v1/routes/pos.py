@@ -1,3 +1,4 @@
+from typing import Annotated, Literal
 from datetime import date
 from fastapi import APIRouter,Depends,Header,HTTPException,Query,Response
 from fastapi.exceptions import RequestValidationError
@@ -59,8 +60,15 @@ async def adopt(payload:AdoptCheckout,key:str=Header(alias='Idempotency-Key'),ac
     return await pos.adopt(session,actor,payload,key)
 
 @router.get('/checkouts/active',response_model=PaginatedResponse[CheckoutView])
-async def active(page:int=Query(default=1,ge=1),page_size:int=Query(default=20,ge=1,le=50),actor=Depends(get_current_admin_user),session:AsyncSession=Depends(get_db_session)):
-    return await pos.active(session,actor,page=page,page_size=page_size)
+async def active(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    sort: Literal["newest", "priority"] = "newest",
+    product_id: Annotated[list[Annotated[int, Query(gt=0, le=2147483647)]], Query(max_length=20)] = [],
+    actor=Depends(get_current_admin_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    return await pos.active(session, actor, page=page, page_size=page_size, sort=sort, product_ids=product_id)
 
 @router.get('/checkouts/by-intent/{intent_id}',response_model=CheckoutView)
 async def by_intent(intent_id:str,actor=Depends(get_current_admin_user),session:AsyncSession=Depends(get_db_session)):
@@ -83,6 +91,12 @@ async def verify_invoice(checkout_id: str, payload: RevisionCommand, key: str = 
 @router.post('/checkouts/{checkout_id}/refresh',response_model=CheckoutView)
 async def refresh(checkout_id:str,payload:RevisionCommand,key:str=Header(alias='Idempotency-Key'),actor=Depends(get_current_admin_user),session:AsyncSession=Depends(get_db_session)):
     return await pos.refresh(session,actor,checkout_id,payload,key)
+
+@router.post("/checkouts/{checkout_id}/close")
+async def close(checkout_id: str, payload: RevisionCommand, key: str = Header(alias="Idempotency-Key"),
+    actor=Depends(get_current_admin_user), session: AsyncSession = Depends(get_db_session)):
+    return await pos.close_checkout(session, actor, checkout_id, payload, key)
+
 
 @router.post('/checkouts/{checkout_id}/handover',response_model=CheckoutView)
 async def handover(checkout_id:str,payload:RevisionCommand,key:str=Header(alias='Idempotency-Key'),actor=Depends(get_current_admin_user),session:AsyncSession=Depends(get_db_session)):

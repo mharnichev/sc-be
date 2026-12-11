@@ -1275,3 +1275,54 @@ async def assert_counter_evidence(database, reason, status, *, final=None, expir
                         observed_at=datetime.now(UTC),
                     ))
                 await session.rollback()
+
+
+async def test_close_expired_pos_checkout_without_releasing_live_or_paid_stock(
+    database, product, checkout_dependencies, mock_provider,
+):
+    view = await call(database, pos.create, payload(product), str(uuid4()))
+    key = str(uuid4())
+    command = RevisionCommand(expected_revision=view["revision"])
+    with pytest.raises(HTTPException) as foreign:
+        await call(database, pos.close_checkout, view["checkout_id"], command, key, actor_id=3)
+    assert foreign.value.status_code == 404
+    with pytest.raises(HTTPException) as pending:
+        await call(database, pos.close_checkout, view["checkout_id"], command, key)
+    assert pending.value.detail["code"] == "master_mono_close_unpaid_unproven"
+    mock_provider.update(status="success", checks=[])
+    with pytest.raises(HTTPException) as paid:
+        await call(database, pos.close_checkout, view["checkout_id"], command, key)
+    assert paid.value.detail["code"] == "master_mono_close_unpaid_unproven"
+    mock_provider.update(status="expired", final_amount=0)
+    closed = await call(database, pos.close_checkout, view["checkout_id"], command, key)
+    assert closed["order_status"] == "cancelled"
+    state = await call(database, pos.state, view["checkout_id"])
+    assert state["payment"]["status"] == "expired" and state["payment"]["qr_payload"] is None
+    assert state["actions"]["can_start_new"] and not state["actions"]["can_close"]
+    assert closed == await call(database, pos.close_checkout, view["checkout_id"], command, key)
+    assert (await call(database, pos.active, actor_id=2))["total"] == 0
+    async with database() as session:
+        item = await session.get(Product, product.id)
+        assert (item.stock_quantity, item.reserved_quantity) == (5, 0)
+    assert mock_provider["post_calls"] == 1
+
+
+async def test_poller_closes_only_after_expiry_age(database, product, checkout_dependencies, mock_provider, monkeypatch):
+    from app.core.config import settings
+    from app.services import mono_checkbox_poll, monobank_provider
+
+    monkeypatch.setattr(settings, "mono_checkbox_auto_enabled", True)
+    monkeypatch.setattr(settings, "mono_checkbox_poll_seconds", 0)
+    view = await call(database, pos.create, payload(product), str(uuid4()))
+    mock_provider.update(status="expired", final_amount=0)
+    await mono_checkbox_poll.poll_once(database)
+    assert (await call(database, pos.active, actor_id=2))["total"] == 1
+
+    monkeypatch.setattr(monobank_provider, "MASTER_INVOICE_VALIDITY", 0)
+    await mono_checkbox_poll.poll_once(database)
+    assert (await call(database, pos.active, actor_id=2))["total"] == 0
+    await mono_checkbox_poll.poll_once(database)
+    async with database() as session:
+        item = await session.get(Product, product.id)
+        assert (item.stock_quantity, item.reserved_quantity) == (5, 0)
+    assert mock_provider["post_calls"] == 1

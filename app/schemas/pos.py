@@ -125,6 +125,7 @@ class ProductOffer(BaseModel):
     sku:str|None
     barcode:str|None
     image_url:str|None
+    display_image_urls: list[str]
     variant_label:str|None
     amount_minor:int
     barbershop_price: Decimal | None = None
@@ -171,6 +172,7 @@ class Handover(BaseModel):
     handed_over_at:datetime|None
 
 class Actions(BaseModel):
+    can_close: bool = False
     can_resume:bool
     can_refresh:bool
     can_verify_invoice:bool=False
