@@ -8,6 +8,7 @@ from __future__ import annotations
 from calendar import monthrange
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
+import re
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -21,6 +22,7 @@ from app.models.product import Product
 from app.models.shop import ProductReview
 from app.schemas.product import (
     CategoryPathItem,
+    ProductDetailCategoryPathItem,
     ProductVolumeVariantResponse,
     PublicProductResponse,
     ShopProductCardResponse,
@@ -30,6 +32,7 @@ from app.services.catalog_visibility import CatalogVisibility, VisibilityState
 from app.services.shop_promotion import ShopPriceResult
 
 CATALOG_IMAGE_LIMIT = 3
+_SAFE_CATEGORY_ROUTE_SEGMENT = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 
 
 def product_stock_order_clause():
@@ -84,6 +87,41 @@ def _category_path(category_id: int | None, categories: dict[int, Category]) -> 
         current = categories.get(current.parent_id) if current.parent_id else None
     path.reverse()
     return path
+
+
+def product_detail_category_path(
+    category_path: list[CategoryPathItem],
+    *,
+    categories_by_id: dict[int, Category],
+    visible_category_ids: set[int],
+) -> list[ProductDetailCategoryPathItem]:
+    """Add canonical hrefs using the public tree's include-empty route rules."""
+    visible_child_parents = {
+        category.parent_id
+        for category in categories_by_id.values()
+        if category.id in visible_category_ids and category.parent_id in visible_category_ids
+    }
+    path_segments: list[str] = []
+    result: list[ProductDetailCategoryPathItem] = []
+    final_index = len(category_path) - 1
+    for index, item in enumerate(category_path):
+        path_segments.append(item.slug)
+        has_rendered_children = index < final_index or item.id in visible_child_parents
+        canonical_path = None
+        if all(_SAFE_CATEGORY_ROUTE_SEGMENT.fullmatch(segment) for segment in path_segments):
+            canonical_path = "/" + "/".join(path_segments)
+            if not has_rendered_children:
+                canonical_path += "/goods/"
+        result.append(
+            ProductDetailCategoryPathItem(
+                id=item.id,
+                name=item.name,
+                name_en=item.name_en,
+                slug=item.slug,
+                canonical_path=canonical_path,
+            )
+        )
+    return result
 
 
 def loaded_relationship(instance: Any, relationship_name: str) -> bool:

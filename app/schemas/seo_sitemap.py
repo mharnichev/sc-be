@@ -30,3 +30,8 @@ class SitemapSnapshot(BaseModel):
     version: str
     items: list[SitemapEntry]
     lastmod: datetime | None = None
+
+
+class RecentProductPage(BaseModel):
+    url_path: str
+    lastmod: datetime

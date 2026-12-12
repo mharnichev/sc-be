@@ -253,6 +253,10 @@ class CategoryPathItem(BaseModel):
     slug: str
 
 
+class ProductDetailCategoryPathItem(CategoryPathItem):
+    canonical_path: str | None = None
+
+
 class ProductVolumeVariantResponse(BaseModel):
     id: int
     name: str
@@ -329,6 +333,7 @@ class ShopProductCardResponse(BaseModel):
 
 
 class ShopProductDetailResponse(ShopProductResponse):
+    category_tree: list[ProductDetailCategoryPathItem] = Field(default_factory=list)
     offer_availability: Literal["InStock", "OutOfStock", "BackOrder"]
     gtin: str | None
     image_alts: dict[str, str]

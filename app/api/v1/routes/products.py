@@ -88,6 +88,7 @@ from app.services.catalog_assembly import (
     loaded_relationship as _loaded_relationship,
     product_image_alts,
     product_image_urls,
+    product_detail_category_path,
     product_order_clauses as _product_order_clauses,
     review_stats as _review_stats,
     volume_variant_responses as _volume_variant_responses,
@@ -355,6 +356,13 @@ async def _public_product_detail(
         is_available_for_purchase=visibility.is_available_for_purchase(product),
         volume_variants=volume_variants,
     )
+    category_tree = response.category_tree
+    if category_tree:
+        category_tree = product_detail_category_path(
+            category_tree,
+            categories_by_id=categories,
+            visible_category_ids=visibility.visible_category_ids(),
+        )
     dates = [date for date in (product.content_updated_at, product.public_state_updated_at) if date is not None]
     for category in response.category_tree:
         changed_at = categories[category.id].content_updated_at
@@ -367,7 +375,8 @@ async def _public_product_detail(
     if response.is_available_for_purchase:
         availability = "InStock" if product.available_quantity > 0 else "BackOrder"
     return ShopProductDetailResponse(
-        **response.model_dump(exclude={"content_updated_at"}),
+        **response.model_dump(exclude={"content_updated_at", "category_tree"}),
+        category_tree=category_tree,
         content_updated_at=max(dates, default=None),
         offer_availability=availability,
         gtin=_public_gtin(product.barcode),
