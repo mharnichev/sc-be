@@ -1,12 +1,13 @@
 from datetime import datetime
 from hashlib import sha256
 
-from fastapi import APIRouter, Depends, Path
+from fastapi import APIRouter, Depends, Path, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
 from app.schemas.seo_sitemap import (
+    RecentProductPage,
     SitemapBucket,
     SitemapEntityType,
     SitemapEntry,
@@ -80,6 +81,51 @@ async def shop_manifest(session: AsyncSession = Depends(get_db_session)) -> Site
         f"{item.entity_type}:{item.bucket}:{item.count}:{item.version}" for item in buckets
     )
     return SitemapManifest(version=sha256(manifest_state.encode()).hexdigest(), items=buckets)
+
+
+@public_router.get("/recent-products", response_model=list[RecentProductPage])
+async def recent_product_pages(
+    response: Response,
+    session: AsyncSession = Depends(get_db_session),
+) -> list[RecentProductPage]:
+    # Inspect entry revisions only in shards changed in the warmup window. Stock
+    # revisions use the existing per-shard partial index and never lock sitemap rows.
+    rows = (await session.execute(text("""
+        WITH product_shards AS (
+            SELECT bucket, lastmod
+            FROM seo_sitemap_shards
+            WHERE entity_type = 'product' AND entry_count > 0
+        ), changes AS (
+            SELECT entry.url_path, entry.lastmod
+            FROM product_shards AS shard
+            JOIN seo_sitemap_entries AS entry
+                ON entry.entity_type = 'product' AND entry.bucket = shard.bucket AND entry.is_eligible
+            WHERE shard.lastmod >= now() - INTERVAL '5 minutes'
+                AND entry.lastmod >= now() - INTERVAL '5 minutes'
+            UNION ALL
+            SELECT stock.url_path, stock.lastmod
+            FROM product_shards AS shard
+            CROSS JOIN LATERAL (
+                SELECT entry.url_path, product.public_state_updated_at AS lastmod
+                FROM products AS product
+                JOIN seo_sitemap_entries AS entry
+                    ON entry.entity_type = 'product' AND entry.entity_id = product.id AND entry.is_eligible
+                WHERE ((product.id - 1) / 10000 + 1) = shard.bucket
+                    AND product.is_active AND product.is_indexable
+                    AND product.public_state_updated_at >= now() - INTERVAL '5 minutes'
+                ORDER BY product.public_state_updated_at DESC
+                LIMIT 32
+            ) AS stock
+        )
+        SELECT url_path, max(lastmod) AS lastmod
+        FROM changes
+        GROUP BY url_path
+        ORDER BY lastmod DESC, url_path
+        LIMIT 32
+    """))).mappings()
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Robots-Tag"] = "noindex"
+    return [RecentProductPage(url_path=row["url_path"], lastmod=row["lastmod"]) for row in rows]
 
 
 @public_router.get("/{entity_type}/{bucket}", response_model=SitemapSnapshot, response_model_exclude_none=True)
