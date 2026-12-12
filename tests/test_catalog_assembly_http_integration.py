@@ -114,6 +114,17 @@ def product_golden(product_id, *, catalog=False):
 
 def detail_golden(product_id):
     result = product_golden(product_id)
+    result["category_tree"] = [
+        {
+            **item,
+            "canonical_path": (
+                f"/{'/'.join(node['slug'] for node in result['category_tree'][:index + 1])}"
+                if index < len(result["category_tree"]) - 1
+                else f"/{'/'.join(node['slug'] for node in result['category_tree'][:index + 1])}/goods/"
+            ),
+        }
+        for index, item in enumerate(result["category_tree"])
+    ]
     result["offer_availability"] = "InStock" if result["is_available_for_purchase"] else "OutOfStock"
     result["gtin"] = "5901234123457" if product_id == 101 else None
     result["image_alts"] = {GALLERY[0]: "Alpha front label"} if product_id == 101 else {}
@@ -327,6 +338,39 @@ async def test_detail_slug_id_volume_variants_and_gallery_wire_goldens(http, rec
 
 
 @pytest.mark.anyio
+async def test_detail_category_hrefs_follow_the_nonempty_public_tree(http, database):
+    async with database() as session:
+        empty_child = Category(name="Empty child", slug="empty-child", parent_id=12)
+        session.add(empty_child)
+        await session.commit()
+        empty_child_id = empty_child.id
+
+    detail, _ = await get(http, "/products/by-slug/alpha")
+    assert [item["canonical_path"] for item in detail["category_tree"]] == [
+        "/catalog",
+        "/catalog/care/goods/",
+    ]
+
+    async with database() as session:
+        session.add(
+            Product(
+                name="Child category product",
+                slug="child-category-product",
+                price=Decimal("20.00"),
+                category_id=empty_child_id,
+                stock_quantity=1,
+            )
+        )
+        await session.commit()
+
+    detail, _ = await get(http, "/products/by-slug/alpha")
+    assert [item["canonical_path"] for item in detail["category_tree"]] == [
+        "/catalog",
+        "/catalog/care",
+    ]
+
+
+@pytest.mark.anyio
 async def test_search_and_popularity_match_the_same_catalog_card(http):
     body, _ = await get(http, "/products/search", params={"q": "Alpha"})
     assert body == dict(suggestions=["Alpha model"], products=[product_golden(101, catalog=True)], categories=[])
@@ -389,6 +433,8 @@ async def test_customer_collections_keep_full_cards_hidden_rows_order_and_pagina
     normalized = deepcopy(detail)
     for field in ("volume_variant_cards", "offer_availability", "gtin", "image_alts"):
         normalized.pop(field)
+    for category in normalized["category_tree"]:
+        category.pop("canonical_path")
     normalized["volume_variants"] = []
     assert first["items"][0]["product"] == normalized
     record_property(f"{collection}_select_count", count)
