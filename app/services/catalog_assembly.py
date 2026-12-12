@@ -92,15 +92,21 @@ def _category_path(category_id: int | None, categories: dict[int, Category]) -> 
 def product_detail_category_path(
     category_path: list[CategoryPathItem],
     *,
-    has_populated_descendants: bool,
+    categories_by_id: dict[int, Category],
+    visible_category_ids: set[int],
 ) -> list[ProductDetailCategoryPathItem]:
-    """Add canonical hrefs using the public tree's nonempty pruning rules."""
+    """Add canonical hrefs using the public tree's include-empty route rules."""
+    visible_child_parents = {
+        category.parent_id
+        for category in categories_by_id.values()
+        if category.id in visible_category_ids and category.parent_id in visible_category_ids
+    }
     path_segments: list[str] = []
     result: list[ProductDetailCategoryPathItem] = []
     final_index = len(category_path) - 1
     for index, item in enumerate(category_path):
         path_segments.append(item.slug)
-        has_rendered_children = index < final_index or has_populated_descendants
+        has_rendered_children = index < final_index or item.id in visible_child_parents
         canonical_path = None
         if all(_SAFE_CATEGORY_ROUTE_SEGMENT.fullmatch(segment) for segment in path_segments):
             canonical_path = "/" + "/".join(path_segments)

@@ -358,22 +358,10 @@ async def _public_product_detail(
     )
     category_tree = response.category_tree
     if category_tree:
-        has_populated_descendants = False
-        if product.category_id is not None:
-            descendant_ids = visibility.descendant_ids(product.category_id) & visibility.visible_category_ids()
-            descendant_ids.discard(product.category_id)
-            if descendant_ids:
-                has_populated_descendants = (
-                    await session.scalar(
-                        select(Product.id)
-                        .where(Product.is_active.is_(True), Product.category_id.in_(descendant_ids))
-                        .limit(1)
-                    )
-                    is not None
-                )
         category_tree = product_detail_category_path(
             category_tree,
-            has_populated_descendants=has_populated_descendants,
+            categories_by_id=categories,
+            visible_category_ids=visibility.visible_category_ids(),
         )
     dates = [date for date in (product.content_updated_at, product.public_state_updated_at) if date is not None]
     for category in response.category_tree:

@@ -338,7 +338,7 @@ async def test_detail_slug_id_volume_variants_and_gallery_wire_goldens(http, rec
 
 
 @pytest.mark.anyio
-async def test_detail_category_hrefs_follow_the_nonempty_public_tree(http, database):
+async def test_detail_category_hrefs_follow_the_public_tree_including_empty_children(http, database):
     async with database() as session:
         empty_child = Category(name="Empty child", slug="empty-child", parent_id=12)
         session.add(empty_child)
@@ -348,25 +348,18 @@ async def test_detail_category_hrefs_follow_the_nonempty_public_tree(http, datab
     detail, _ = await get(http, "/products/by-slug/alpha")
     assert [item["canonical_path"] for item in detail["category_tree"]] == [
         "/catalog",
-        "/catalog/care/goods/",
+        "/catalog/care",
     ]
 
     async with database() as session:
-        session.add(
-            Product(
-                name="Child category product",
-                slug="child-category-product",
-                price=Decimal("20.00"),
-                category_id=empty_child_id,
-                stock_quantity=1,
-            )
-        )
+        child = await session.get(Category, empty_child_id)
+        child.is_active = False
         await session.commit()
 
     detail, _ = await get(http, "/products/by-slug/alpha")
     assert [item["canonical_path"] for item in detail["category_tree"]] == [
         "/catalog",
-        "/catalog/care",
+        "/catalog/care/goods/",
     ]
 
 
