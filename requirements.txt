@@ -19,3 +19,4 @@ Pillow==13.0.0
 httpx==0.29.0
 nh3==0.3.8
 sentry-sdk[fastapi]==2.78.0
+prometheus-client==0.23.1
