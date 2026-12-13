@@ -119,8 +119,11 @@ def _localized(ukrainian: str | None, english: str | None, locale: EditorialLoca
     return (ukrainian or english) if locale == "uk" else (english or ukrainian)
 
 
-def _public_list_item(post: BlogEditorialPost | Row, locale: EditorialLocale) -> BlogEditorialPublicPostListItem:
+def _public_list_item(
+    post: BlogEditorialPost | Row, locale: EditorialLocale, *, has_body_en: bool
+) -> BlogEditorialPublicPostListItem:
     return BlogEditorialPublicPostListItem(
+        has_english_translation=bool(post.title_en and post.summary_en and has_body_en),
         id=post.id,
         slug=post.slug,
         title=_localized(post.title_uk, post.title_en, locale) or post.title_uk,
@@ -137,7 +140,7 @@ def _public_detail(post: BlogEditorialPost, locale: EditorialLocale) -> BlogEdit
     summary = _localized(post.summary_uk, post.summary_en, locale)
     title = _localized(post.title_uk, post.title_en, locale) or post.title_uk
     return BlogEditorialPublicPostResponse(
-        **_public_list_item(post, locale).model_dump(),
+        **_public_list_item(post, locale, has_body_en=bool(post.body_en)).model_dump(),
         body=_localized(post.body_uk, post.body_en, locale),
         seo_title=_localized(post.seo_title_uk, post.seo_title_en, locale) or title,
         seo_description=_localized(post.seo_description_uk, post.seo_description_en, locale) or summary,
@@ -198,6 +201,8 @@ async def list_public_editorial_posts(
             BlogEditorialPost.title_en,
             BlogEditorialPost.summary_uk,
             BlogEditorialPost.summary_en,
+            # Empty translations are normalized to NULL on write. Keep article bodies out of the list.
+            BlogEditorialPost.body_en.is_not(None).label("has_body_en"),
             BlogEditorialPost.cover_url,
             BlogEditorialPost.cover_alt_uk,
             BlogEditorialPost.cover_alt_en,
@@ -214,7 +219,7 @@ async def list_public_editorial_posts(
         total=total,
         page=page,
         page_size=page_size,
-        items=[_public_list_item(row, locale) for row in rows],
+        items=[_public_list_item(row, locale, has_body_en=row.has_body_en) for row in rows],
     )
 
 

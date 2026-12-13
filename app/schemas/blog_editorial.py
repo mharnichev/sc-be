@@ -108,6 +108,7 @@ class BlogEditorialPostBackofficeResponse(ORMModel):
 
 
 class BlogEditorialPublicPostListItem(BaseModel):
+    has_english_translation: bool
     id: int
     slug: str
     title: str
