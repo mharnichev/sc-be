@@ -9,6 +9,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import DBAPIError
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -167,6 +168,22 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
             {key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()
         ])
     return await request_validation_exception_handler(request, exc)
+
+
+@app.exception_handler(DBAPIError)
+async def public_read_timeout(request: Request, exc: DBAPIError) -> JSONResponse:
+    # Only PostgreSQL lock/statement timeouts on public reads are retryable here.
+    if (
+        request.method not in {"GET", "HEAD"}
+        or not request.url.path.startswith("/api/v1/public/")
+        or getattr(exc.orig, "sqlstate", None) not in {"55P03", "57014"}
+    ):
+        raise exc
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Temporarily unavailable"},
+        headers={"Cache-Control": "no-store", "Retry-After": "30"},
+    )
 
 
 @app.exception_handler(ValueError)
