@@ -56,7 +56,7 @@ def anyio_backend():
 
 
 @pytest.fixture(scope="module")
-async def template_database():
+async def template_database(request):
     raw = os.environ.get("INVENTORY_TEST_DATABASE_URL")
     if not raw:
         pytest.skip("Isolated local PostgreSQL URL required")
@@ -65,7 +65,10 @@ async def template_database():
     name = "shop_fiscal_test_template_" + uuid4().hex
     admin = create_async_engine(raw, isolation_level="AUTOCOMMIT")
     async with admin.connect() as connection:
-        await connection.execute(text(f'CREATE DATABASE "{name}" TEMPLATE template0'))
+        locale = ""
+        if getattr(request, "param", None) == "en-US":
+            locale = " LOCALE_PROVIDER icu ICU_LOCALE 'en-US'"
+        await connection.execute(text(f'CREATE DATABASE "{name}" TEMPLATE template0{locale}'))
     previous = settings.database_url
     settings.database_url = parsed.set(database=name).render_as_string(hide_password=False)
     config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
@@ -735,7 +738,10 @@ async def test_permissions_refresh_master_denial_and_replay_after_revocation(dat
             await session.commit()
         with pytest.raises(HTTPException) as error:
             await service.order_command(stale, actor, order_id, body, key, "preview")
-        assert error.value.status_code == 403
+        assert error.value.status_code == 401
+    with pytest.raises(HTTPException) as error:
+        await invoke(database, service.order_command, order_id, body, key, "preview", actor_id=actor_id)
+    assert error.value.status_code == 403
     assert accepted.id
 
 

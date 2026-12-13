@@ -49,10 +49,16 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.15.3'
 
       - name: Install backend test dependencies
-        run: python -m pip install -r requirements-dev.txt
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m pip check
+      - name: Verify password compatibility
+        env:
+          APP_ENV: test
+        run: python -m pytest -q tests/test_password_bcrypt_compat.py
 
       - name: Verify Mono provider contracts
         env:

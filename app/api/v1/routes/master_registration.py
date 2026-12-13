@@ -12,7 +12,7 @@ from unicodedata import category, combining, name as unicode_name, normalize
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, UploadFile
-from passlib.hash import bcrypt_sha256
+from app.core.security import get_registration_password_hash
 from PIL import Image, ImageOps
 from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import parse_options_header
@@ -411,7 +411,7 @@ async def submit_profile(
     avatar = await read_photo(values["avatar"], "avatar") if "avatar" in values else None
     ensure_registration_mail_configured()
     await admit_registration_email(request, email)
-    password_hash = await run_in_threadpool(bcrypt_sha256.hash, password)
+    password_hash = await run_in_threadpool(get_registration_password_hash, password)
     already_registered = await email_already_registered(session, email)
 
     now = datetime.now(UTC)

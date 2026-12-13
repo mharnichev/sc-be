@@ -544,10 +544,13 @@ async def test_authenticated_http_segment_to_draft_snapshot_delivery_and_results
     async with database() as session:
         customer = await add_customer(session, imported_last_visit_at=datetime.now(KYIV)-timedelta(days=180))
         session.add(ClientCommunicationPreference(customer_id=customer.id, marketing_consent=ConsentStatus.opted_in))
-        admin = AdminUser(email="segments-sandbox@example.test", hashed_password="unused-test-hash")
+        staff = AdminUser(email="segments-staff@example.test", hashed_password="unused-test-hash")
+        admin = AdminUser(email="segments-sandbox@example.test", hashed_password="unused-test-hash", is_superuser=True)
+        session.add(staff)
         session.add(admin)
         await session.commit()
         token = create_access_token(str(admin.id))
+        staff_token = create_access_token(str(staff.id))
 
     async def isolated_session():
         async with database() as session:
@@ -560,7 +563,10 @@ async def test_authenticated_http_segment_to_draft_snapshot_delivery_and_results
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://sandbox.test",
                                headers={"Authorization": f"Bearer {token}"}) as client:
             root = "/api/v1/backoffice"
-            created = await client.post(root+"/segments", json={"name": "Return customers", "rules": inactive_rules().model_dump(mode="json")})
+            payload = {"name": "Return customers", "rules": inactive_rules().model_dump(mode="json")}
+            denied = await client.post(root+"/segments", json=payload, headers={"Authorization": f"Bearer {staff_token}"})
+            assert denied.status_code == 403
+            created = await client.post(root+"/segments", json=payload)
             assert created.status_code == 201, created.text
             segment = created.json()
             preview = await client.get(root+f"/segments/{segment['id']}/members")

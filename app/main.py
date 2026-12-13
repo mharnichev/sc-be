@@ -148,6 +148,10 @@ async def add_request_id(request: Request, call_next):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    if request.method == "POST" and request.url.path.rstrip("/") == "/api/v1/backoffice/masters":
+        exc = RequestValidationError([
+            {key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()
+        ])
     return await request_validation_exception_handler(request, exc)
 
 
