@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -190,6 +191,16 @@ async def public_read_timeout(request: Request, exc: DBAPIError) -> JSONResponse
 async def value_error_handler(_: Request, exc: ValueError) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
+
+if metrics_port := os.getenv("API_METRICS_PORT"):
+    from app.core.database import engine
+    from app.core.metrics import ApiMetrics
+
+    if not 1 <= int(metrics_port) <= 65535:
+        raise RuntimeError("API_METRICS_PORT must be a valid TCP port")
+    if int(os.getenv("API_WORKERS", "1")) != 1:
+        raise RuntimeError("API_METRICS_PORT requires a single API worker")
+    app.add_middleware(ApiMetrics, port=int(metrics_port), engines={"main": engine, "ingress": ingress_engine})
 
 app.include_router(api_router, prefix="/api/v1")
 app.mount(settings.upload_url_prefix, StaticFiles(directory=settings.upload_dir, check_dir=False), name="media")
