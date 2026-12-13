@@ -4,7 +4,7 @@ import re
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import Row, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +20,7 @@ from app.schemas.blog_editorial import (
     BlogEditorialPostUpdate,
     BlogEditorialPublicPostListItem,
     BlogEditorialPublicPostResponse,
+    BlogEditorialSitemapEntry,
     BlogEditorialSitemapLastmodResponse,
     BlogEditorialTranslations,
     EditorialLocale,
@@ -29,6 +30,8 @@ from app.services import site_redirects
 
 public_router = APIRouter()
 backoffice_router = APIRouter()
+
+_MAX_PUBLIC_SITEMAP_ENTRIES = 50_000
 
 _UKRAINIAN_TRANSLITERATION = str.maketrans({
     "а": "a", "б": "b", "в": "v", "г": "h", "ґ": "g", "д": "d", "е": "e", "є": "ye",
@@ -116,8 +119,11 @@ def _localized(ukrainian: str | None, english: str | None, locale: EditorialLoca
     return (ukrainian or english) if locale == "uk" else (english or ukrainian)
 
 
-def _public_list_item(post: BlogEditorialPost, locale: EditorialLocale) -> BlogEditorialPublicPostListItem:
+def _public_list_item(
+    post: BlogEditorialPost | Row, locale: EditorialLocale, *, has_body_en: bool
+) -> BlogEditorialPublicPostListItem:
     return BlogEditorialPublicPostListItem(
+        has_english_translation=bool(post.title_en and post.summary_en and has_body_en),
         id=post.id,
         slug=post.slug,
         title=_localized(post.title_uk, post.title_en, locale) or post.title_uk,
@@ -134,7 +140,7 @@ def _public_detail(post: BlogEditorialPost, locale: EditorialLocale) -> BlogEdit
     summary = _localized(post.summary_uk, post.summary_en, locale)
     title = _localized(post.title_uk, post.title_en, locale) or post.title_uk
     return BlogEditorialPublicPostResponse(
-        **_public_list_item(post, locale).model_dump(),
+        **_public_list_item(post, locale, has_body_en=bool(post.body_en)).model_dump(),
         body=_localized(post.body_uk, post.body_en, locale),
         seo_title=_localized(post.seo_title_uk, post.seo_title_en, locale) or title,
         seo_description=_localized(post.seo_description_uk, post.seo_description_en, locale) or summary,
@@ -151,6 +157,30 @@ async def get_public_sitemap_lastmod(
     return BlogEditorialSitemapLastmodResponse(modified_at=modified_at)
 
 
+@public_router.get("/sitemap-entries", response_model=list[BlogEditorialSitemapEntry])
+async def list_public_sitemap_entries(
+    session: AsyncSession = Depends(get_db_session),
+) -> list[BlogEditorialSitemapEntry]:
+    rows = (await session.execute(
+        select(BlogEditorialPost.slug, BlogEditorialPost.modified_at)
+        .where(
+            BlogEditorialPost.status == "published",
+            BlogEditorialPost.is_noindex.is_(False),
+        )
+        .order_by(BlogEditorialPost.published_at.desc(), BlogEditorialPost.id.desc())
+        .limit(_MAX_PUBLIC_SITEMAP_ENTRIES + 1)
+    )).mappings().all()
+    if len(rows) > _MAX_PUBLIC_SITEMAP_ENTRIES:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Sitemap contains too many blog posts",
+        )
+    return [
+        BlogEditorialSitemapEntry(slug=row["slug"], modified_at=row["modified_at"])
+        for row in rows
+    ]
+
+
 @public_router.get("/posts", response_model=BlogEditorialPostPage)
 async def list_public_editorial_posts(
     locale: EditorialLocale = Query(default="uk"),
@@ -163,8 +193,23 @@ async def list_public_editorial_posts(
     if indexable_only:
         conditions.append(BlogEditorialPost.is_noindex.is_(False))
     total = int(await session.scalar(select(func.count(BlogEditorialPost.id)).where(*conditions)) or 0)
-    rows = (await session.scalars(
-        select(BlogEditorialPost)
+    rows = (await session.execute(
+        select(
+            BlogEditorialPost.id,
+            BlogEditorialPost.slug,
+            BlogEditorialPost.title_uk,
+            BlogEditorialPost.title_en,
+            BlogEditorialPost.summary_uk,
+            BlogEditorialPost.summary_en,
+            # Empty translations are normalized to NULL on write. Keep article bodies out of the list.
+            BlogEditorialPost.body_en.is_not(None).label("has_body_en"),
+            BlogEditorialPost.cover_url,
+            BlogEditorialPost.cover_alt_uk,
+            BlogEditorialPost.cover_alt_en,
+            BlogEditorialPost.published_at,
+            BlogEditorialPost.modified_at,
+            BlogEditorialPost.is_noindex,
+        )
         .where(*conditions)
         .order_by(BlogEditorialPost.published_at.desc(), BlogEditorialPost.id.desc())
         .offset((page - 1) * page_size)
@@ -174,7 +219,7 @@ async def list_public_editorial_posts(
         total=total,
         page=page,
         page_size=page_size,
-        items=[_public_list_item(post, locale) for post in rows],
+        items=[_public_list_item(row, locale, has_body_en=row.has_body_en) for row in rows],
     )
 
 

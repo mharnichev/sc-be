@@ -36,34 +36,39 @@ _VARIANT_PUBLIC_STATE = """
 """
 
 
-def _version(generation: int, stock_changed_at: datetime | None) -> str:
-    return f"{generation}:{stock_changed_at.isoformat()}" if stock_changed_at else str(generation)
+# Include changes to sibling URLs even when the most recent stock change belongs to another group.
+_PRODUCT_STATES = f"""
+    SELECT bucket, entity_id, max(changed_at) AS changed_at FROM (
+        SELECT entry.bucket, entry.entity_id, product.public_state_updated_at AS changed_at
+        FROM products AS product
+        JOIN seo_sitemap_entries AS entry
+            ON entry.entity_type = 'product' AND entry.entity_id = product.id AND entry.is_eligible
+        WHERE product.public_state_updated_at IS NOT NULL AND product.is_active AND product.is_indexable
+        UNION ALL
+        {_VARIANT_PUBLIC_STATE}
+    ) AS combined GROUP BY bucket, entity_id
+"""
+_STATE_SUMMARY = """
+    SELECT bucket, max(changed_at) AS changed_at,
+           encode(sha256(convert_to(string_agg(
+               entity_id::text || '/' || extract(epoch from changed_at)::text, ',' ORDER BY entity_id
+           ), 'UTF8')), 'hex') AS digest
+    FROM product_states GROUP BY bucket
+"""
+
+
+def _version(generation: int, digest: str | None) -> str:
+    return f"v2:{generation}:{digest or '-'}"
 
 
 @public_router.get("/manifest", response_model=SitemapManifest, response_model_exclude_none=True)
 async def shop_manifest(session: AsyncSession = Depends(get_db_session)) -> SitemapManifest:
     rows = (await session.execute(text(f"""
-        WITH variant_states AS (
-            SELECT bucket, max(changed_at) AS changed_at FROM ({_VARIANT_PUBLIC_STATE}) AS affected GROUP BY bucket
-        )
+        WITH product_states AS ({_PRODUCT_STATES}), summary AS ({_STATE_SUMMARY})
         SELECT shard.entity_type, shard.bucket, shard.entry_count, shard.generation,
-               GREATEST(shard.lastmod, stock.changed_at, variant_states.changed_at) AS lastmod,
-               GREATEST(stock.changed_at, variant_states.changed_at) AS changed_at
+               GREATEST(shard.lastmod, summary.changed_at) AS lastmod, summary.digest
         FROM seo_sitemap_shards AS shard
-        LEFT JOIN variant_states ON shard.entity_type = 'product' AND shard.bucket = variant_states.bucket
-        LEFT JOIN LATERAL (
-            SELECT product.public_state_updated_at AS changed_at
-            FROM products AS product
-            WHERE shard.entity_type = 'product'
-                AND ((product.id - 1) / 10000 + 1) = shard.bucket
-                AND product.public_state_updated_at IS NOT NULL AND product.is_active AND product.is_indexable
-                AND EXISTS (
-                    SELECT 1 FROM seo_sitemap_entries AS entry
-                    WHERE entry.entity_type = 'product' AND entry.entity_id = product.id AND entry.is_eligible
-                )
-            ORDER BY product.public_state_updated_at DESC
-            LIMIT 1
-        ) AS stock ON true
+        LEFT JOIN summary ON shard.entity_type = 'product' AND shard.bucket = summary.bucket
         WHERE shard.entry_count > 0
         ORDER BY shard.entity_type, shard.bucket
     """))).mappings()
@@ -72,7 +77,7 @@ async def shop_manifest(session: AsyncSession = Depends(get_db_session)) -> Site
             entity_type=row["entity_type"],
             bucket=row["bucket"],
             count=row["entry_count"],
-            version=_version(row["generation"], row["changed_at"]),
+            version=_version(row["generation"], row["digest"]),
             lastmod=row["lastmod"],
         )
         for row in rows
@@ -136,29 +141,29 @@ async def shop_shard(
 ) -> SitemapSnapshot:
     # Read the generation and canonical entries from one statement snapshot.
     rows = (await session.execute(text(f"""
-        WITH variant_states AS (
-            SELECT entity_id, changed_at FROM ({_VARIANT_PUBLIC_STATE}) AS affected
+        WITH product_states AS (
+            SELECT * FROM ({_PRODUCT_STATES}) AS states
             WHERE :entity_type = 'product' AND bucket = :bucket
-        )
-        SELECT shard.generation, shard.lastmod AS shard_lastmod, entry.url_path,
-               GREATEST(entry.lastmod, product.public_state_updated_at, variant_states.changed_at) AS lastmod,
-               entry.image_urls, GREATEST(product.public_state_updated_at, variant_states.changed_at) AS public_state_updated_at
+        ), summary AS ({_STATE_SUMMARY})
+        SELECT shard.generation, shard.lastmod AS shard_lastmod, entry.url_path, summary.digest,
+               GREATEST(entry.lastmod, product_states.changed_at) AS lastmod,
+               entry.image_urls, summary.changed_at AS public_state_updated_at
         FROM seo_sitemap_shards AS shard
         LEFT JOIN seo_sitemap_entries AS entry
             ON entry.entity_type = shard.entity_type
             AND entry.bucket = shard.bucket
             AND entry.is_eligible
-        LEFT JOIN products AS product ON entry.entity_type = 'product' AND product.id = entry.entity_id
-            AND ((product.id - 1) / 10000 + 1) = :bucket
-            AND product.public_state_updated_at IS NOT NULL AND product.is_active AND product.is_indexable
-        LEFT JOIN variant_states ON entry.entity_type = 'product' AND variant_states.entity_id = entry.entity_id
+        LEFT JOIN product_states ON product_states.entity_id = entry.entity_id
+        LEFT JOIN summary ON summary.bucket = shard.bucket
         WHERE shard.entity_type = :entity_type AND shard.bucket = :bucket
         ORDER BY entry.entity_id
     """), {"entity_type": entity_type, "bucket": bucket})).mappings().all()
-    stock_dates = [row["public_state_updated_at"] for row in rows if row["public_state_updated_at"] is not None]
-    dates = stock_dates + ([rows[0]["shard_lastmod"]] if rows and rows[0]["shard_lastmod"] is not None else [])
+    if not rows:
+        return SitemapSnapshot(version="0", items=[])
+    header = rows[0]
+    dates = [value for value in (header["shard_lastmod"], header["public_state_updated_at"]) if value]
     return SitemapSnapshot(
-        version=_version(rows[0]["generation"], max(stock_dates, default=None)) if rows else "0",
+        version=_version(header["generation"], header["digest"]),
         lastmod=max(dates, default=None),
         items=[
             SitemapEntry(url_path=row["url_path"], lastmod=row["lastmod"], image_urls=row["image_urls"] or None)

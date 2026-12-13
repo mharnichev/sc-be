@@ -26,6 +26,7 @@ from sqlalchemy.orm.attributes import NO_VALUE
 
 from app.core.config import settings
 from app.core.database import get_db_session
+from app.services.catalog_page_cache import CatalogPageSlot, catalog_page_slot
 from app.services.sales_access import restricted_master
 from app.dependencies.shop_input import SearchText
 from app.dependencies.auth import (
@@ -111,8 +112,6 @@ from app.services.product_popularity import (
     product_popularity_service,
 )
 from app.services.shop_promotion import shop_promotion_service
-from app.services.sales_access import restricted_master
-
 from app.services.shop_ingress_limits import admit_shop_subject
 
 public_router = APIRouter()
@@ -585,10 +584,13 @@ async def list_catalog(
     offset: int | None = Query(default=None, ge=0),
     view: Literal["full", "card"] = "full",
     session: AsyncSession = Depends(get_db_session),
+    cache: CatalogPageSlot | None = Depends(catalog_page_slot, scope="function"),
 ) -> ProductCatalogResponse | ProductCardCatalogResponse:
     if price_min is not None and price_max is not None and price_min > price_max:
         raise HTTPException(status_code=422, detail="Minimum price cannot exceed maximum price")
     await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    if cache is not None and (cached := await cache.read(session)) is not None:
+        return cached
     order_clauses = _product_order_clauses(None, ordering)
     page_size, page_offset, page, response_page_size = _pagination_from_aliases(pagination, limit=limit, offset=offset)
     visibility = await CatalogVisibility.load(session)
@@ -668,10 +670,10 @@ async def list_catalog(
         ))
     if not price_direction:
         stmt = stmt.order_by(*order_clauses)
-    candidates = (await session.execute(stmt)).all()
+    candidates = (await session.execute(stmt)).tuples().all()
     prices = await shop_promotion_service.price_catalog(
         session,
-        ((row.id, row.category_id, row.brand_id, row.base_price) for row in candidates),
+        (row[:4] for row in candidates),
         category_parents=visibility.category_parents(),
     )
 
@@ -687,51 +689,52 @@ async def list_catalog(
     }
     matches = []
     min_available = max_available = None
-    for product in candidates:
-        pricing = prices[product.id]
+    for candidate in candidates:
+        product_id, category_id, _, _, out_of_stock, brand_slug, brand_name, *attribute_values = candidate
+        pricing = prices[product_id]
         if has_discount is not None and (pricing.price < pricing.base_price) != has_discount:
             continue
-        attribute_matches = {
-            group_slug: bool(getattr(product, attribute_match_labels[group_slug]))
-            for group_slug in attribute_clauses
-        }
-        all_attributes_match = all(attribute_matches.values())
+        # Match flags follow the order of the clauses added to the select.
+        all_attributes_match = all(attribute_values)
         failed_known_attributes = [
-            group_slug
-            for group_slug, matches_group in attribute_matches.items()
-            if group_slug in known_attribute_slugs and not matches_group
-        ]
+            slug for slug, matched in zip(attribute_clauses, attribute_values, strict=True)
+            if not matched and slug in known_attribute_slugs
+        ] if not all_attributes_match else ()
         known_attributes_match = not failed_known_attributes
-        if product.category_id not in category_facets:
+
+        if category_id not in category_facets:
             path: set[str] = set()
-            cid = product.category_id
+            cid = category_id
             while cid in scope_ids and cid != root_id:
                 node = categories[cid]
                 path.add(node.slug)
                 cid = node.parent_id
-            category_facets[product.category_id] = (path, not selected_types or not selected_types.isdisjoint(path))
-        _, type_matches = category_facets[product.category_id]
-        brand_matches = not selected_brands or product.brand_slug in selected_brands
+            category_facets[category_id] = (
+                path,
+                not selected_types or not selected_types.isdisjoint(path),
+            )
+        _, type_matches = category_facets[category_id]
+        brand_matches = not selected_brands or brand_slug in selected_brands
         price_matches = _matches_effective_price(pricing.price, price_min, price_max)
 
         if type_matches and brand_matches and price_matches:
             if not failed_known_attributes:
-                base_product_ids.add(product.id)
+                base_product_ids.add(product_id)
             elif len(failed_known_attributes) == 1:
                 exception_attribute_id = attribute_id_by_slug[failed_known_attributes[0]]
-                exception_product_ids_by_attribute[exception_attribute_id].add(product.id)
+                exception_product_ids_by_attribute[exception_attribute_id].add(product_id)
 
         if known_attributes_match:
             if price_matches and brand_matches:
-                category_counts[product.category_id] += 1
-            if price_matches and type_matches and product.brand_slug is not None:
-                counts["brand"][product.brand_slug] += 1
-                brand_names[product.brand_slug] = product.brand_name
+                category_counts[category_id] += 1
+            if price_matches and type_matches and brand_slug is not None:
+                counts["brand"][brand_slug] += 1
+                brand_names[brand_slug] = brand_name
             if type_matches and brand_matches:
                 min_available = pricing.price if min_available is None else min(min_available, pricing.price)
                 max_available = pricing.price if max_available is None else max(max_available, pricing.price)
         if all_attributes_match and type_matches and brand_matches and price_matches:
-            matches.append(product)
+            matches.append((product_id, out_of_stock))
 
     for category_id, count in category_counts.items():
         for slug in category_facets[category_id][0]:
@@ -774,8 +777,8 @@ async def list_catalog(
                     {"name": dimension.value_name, "count": 0},
                 )
     if price_direction:
-        matches.sort(key=lambda item: (item.out_of_stock, price_direction * prices[item.id].price, item.id))
-    page_ids = [item.id for item in matches[page_offset : page_offset + page_size]]
+        matches.sort(key=lambda pair: (pair[1], price_direction * prices[pair[0]].price, pair[0]))
+    page_ids = [product_id for product_id, _ in matches[page_offset : page_offset + page_size]]
     page_items = {}
     if page_ids:
         page_stmt = _product_card_stmt(visibility) if view == "card" else _active_product_stmt(visibility)
@@ -818,29 +821,32 @@ async def list_catalog(
         filters=filters,
     )
     if view == "card":
-        return ProductCardCatalogResponse(
+        result = ProductCardCatalogResponse(
             **metadata,
             items=[
-                build_shop_product_card(item, visibility=visibility, stats=stats, pricing=prices[pid])
+                build_shop_product_card(item, visibility=visibility, stats=stats, pricing=prices[product_id])
+                for product_id in page_ids if (item := page_items.get(product_id)) is not None
+            ],
+        )
+    else:
+        result = ProductCatalogResponse(
+            **metadata,
+            items=[
+                build_shop_product_response(
+                    item,
+                    categories=categories,
+                    image_limit=CATALOG_IMAGE_LIMIT,
+                    stats=stats,
+                    pricing=prices[item.id],
+                    visibility_state=visibility.product_state(item),
+                    is_available_for_purchase=visibility.is_available_for_purchase(item),
+                )
                 for pid in page_ids if (item := page_items.get(pid)) is not None
             ],
         )
-    return ProductCatalogResponse(
-        **metadata,
-        items=[
-            build_shop_product_response(
-                item,
-                categories=categories,
-                image_limit=CATALOG_IMAGE_LIMIT,
-                stats=stats,
-                pricing=prices[item.id],
-                visibility_state=visibility.product_state(item),
-                is_available_for_purchase=visibility.is_available_for_purchase(item),
-            )
-            for pid in page_ids if (item := page_items.get(pid)) is not None
-        ],
-    )
-
+    if cache is not None:
+        cache.store(result, (item.created_at for item in page_items.values()))
+    return result
 
 
 @public_router.get("", response_model=PaginatedResponse[ShopProductResponse] | PaginatedResponse[ShopProductCardResponse])
@@ -867,6 +873,7 @@ async def list_products(
     offset: int | None = Query(default=None, ge=0),
     view: Literal["full", "card"] = "full",
     session: AsyncSession = Depends(get_db_session),
+    cache: CatalogPageSlot | None = Depends(catalog_page_slot, scope="function"),
 ) -> PaginatedResponse[ShopProductResponse] | PaginatedResponse[ShopProductCardResponse]:
     min_price = price_min if price_min is not None else price_min_snake
     max_price = price_max if price_max is not None else price_max_snake
@@ -874,8 +881,10 @@ async def list_products(
         raise HTTPException(status_code=422, detail="Minimum price cannot exceed maximum price")
     price_direction = _price_sort_direction((sort or ordering or "newest").strip())
     uses_effective_price = has_discount is not None or min_price is not None or max_price is not None or price_direction != 0
-    if uses_effective_price:
+    if uses_effective_price or cache is not None:
         await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    if cache is not None and (cached := await cache.read(session)) is not None:
+        return cached
     visibility = await CatalogVisibility.load(session)
     stmt = _product_card_stmt(visibility) if view == "card" else _active_product_stmt(visibility)
     if ids is not None:
@@ -954,7 +963,7 @@ async def list_products(
     categories = visibility.categories_by_id
     stats = await _review_stats(session, [item.id for item in items])
     if view == "card":
-        return PaginatedResponse[ShopProductCardResponse](
+        cards = PaginatedResponse[ShopProductCardResponse](
             total=total,
             page=page,
             page_size=response_page_size,
@@ -963,6 +972,9 @@ async def list_products(
                 for item in items
             ],
         )
+        if cache is not None:
+            cache.store(cards, (item.created_at for item in items))
+        return cards
     return PaginatedResponse[ShopProductResponse](
         total=total,
         page=page,

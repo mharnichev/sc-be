@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -9,7 +10,10 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import DBAPIError
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.v1.router import api_router
 from app.core.config import settings
@@ -127,23 +131,35 @@ app.add_middleware(
 )
 
 
-@app.middleware("http")
-async def add_request_id(request: Request, call_next):
-    request_id = request.headers.get("x-request-id")
-    if request_id:
-        request_id_context.set_request_id(request_id)
-    else:
-        request_id = request_id_context.new_request_id()
-    try:
-        response = await call_next(request)
-    except Exception as error:
-        route = request.scope.get("route")
-        path = getattr(route, "path", "")
-        step = "order_create" if request.method == "POST" and path.endswith("/orders") else "request"
-        error_reporting.report_exception(step, error)
-        raise
-    response.headers["x-request-id"] = request_id
-    return response
+class RequestIDMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request_id = Headers(scope=scope).get("x-request-id")
+        if request_id:
+            request_id_context.set_request_id(request_id)
+        else:
+            request_id = request_id_context.new_request_id()
+
+        async def send_with_id(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["x-request-id"] = request_id
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_id)
+        except Exception as error:
+            path = getattr(scope.get("route"), "path", "")
+            step = "order_create" if scope["method"] == "POST" and path.endswith("/orders") else "request"
+            error_reporting.report_exception(step, error)
+            raise
+
+
+app.add_middleware(RequestIDMiddleware)
 
 
 @app.exception_handler(RequestValidationError)
@@ -155,10 +171,36 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     return await request_validation_exception_handler(request, exc)
 
 
+@app.exception_handler(DBAPIError)
+async def public_read_timeout(request: Request, exc: DBAPIError) -> JSONResponse:
+    # Only PostgreSQL lock/statement timeouts on public reads are retryable here.
+    if (
+        request.method not in {"GET", "HEAD"}
+        or not request.url.path.startswith("/api/v1/public/")
+        or getattr(exc.orig, "sqlstate", None) not in {"55P03", "57014"}
+    ):
+        raise exc
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Temporarily unavailable"},
+        headers={"Cache-Control": "no-store", "Retry-After": "30"},
+    )
+
+
 @app.exception_handler(ValueError)
 async def value_error_handler(_: Request, exc: ValueError) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
+
+if metrics_port := os.getenv("API_METRICS_PORT"):
+    from app.core.database import engine
+    from app.core.metrics import ApiMetrics
+
+    if not 1 <= int(metrics_port) <= 65535:
+        raise RuntimeError("API_METRICS_PORT must be a valid TCP port")
+    if int(os.getenv("API_WORKERS", "1")) != 1:
+        raise RuntimeError("API_METRICS_PORT requires a single API worker")
+    app.add_middleware(ApiMetrics, port=int(metrics_port), engines={"main": engine, "ingress": ingress_engine})
 
 app.include_router(api_router, prefix="/api/v1")
 app.mount(settings.upload_url_prefix, StaticFiles(directory=settings.upload_dir, check_dir=False), name="media")

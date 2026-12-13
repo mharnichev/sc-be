@@ -108,6 +108,7 @@ class BlogEditorialPostBackofficeResponse(ORMModel):
 
 
 class BlogEditorialPublicPostListItem(BaseModel):
+    has_english_translation: bool
     id: int
     slug: str
     title: str
@@ -134,6 +135,11 @@ class BlogEditorialPostPage(BaseModel):
 
 class BlogEditorialSitemapLastmodResponse(BaseModel):
     modified_at: datetime | None
+
+
+class BlogEditorialSitemapEntry(BaseModel):
+    slug: str
+    modified_at: datetime
 
 
 class BlogEditorialBackofficePostPage(BaseModel):

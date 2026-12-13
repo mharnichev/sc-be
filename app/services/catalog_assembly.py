@@ -187,6 +187,14 @@ def _dedupe_urls(urls: Any) -> list[str]:
     return deduped
 
 
+def new_product_until(created_at: datetime) -> datetime:
+    month_index = created_at.month - 1 + 3
+    expires_year = created_at.year + month_index // 12
+    expires_month = month_index % 12 + 1
+    expires_day = min(created_at.day, monthrange(expires_year, expires_month)[1])
+    return created_at.replace(year=expires_year, month=expires_month, day=expires_day)
+
+
 def is_new_product(created_at: datetime, *, now: datetime | None = None) -> bool:
     if now is None:
         now = datetime.now(created_at.tzinfo)
@@ -195,12 +203,7 @@ def is_new_product(created_at: datetime, *, now: datetime | None = None) -> bool
     elif created_at.tzinfo is not None and now.tzinfo is None:
         now = now.replace(tzinfo=created_at.tzinfo)
 
-    month_index = created_at.month - 1 + 3
-    expires_year = created_at.year + month_index // 12
-    expires_month = month_index % 12 + 1
-    expires_day = min(created_at.day, monthrange(expires_year, expires_month)[1])
-    expires_at = created_at.replace(year=expires_year, month=expires_month, day=expires_day)
-    return created_at <= now < expires_at
+    return created_at <= now < new_product_until(created_at)
 
 
 async def review_stats(session: AsyncSession, product_ids: list[int]) -> dict[int, tuple[Decimal | None, int]]:

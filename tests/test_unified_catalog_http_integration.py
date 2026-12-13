@@ -254,3 +254,25 @@ async def test_compact_cards_preserve_nonempty_english_product_and_category_name
             "English catalog", "English care",
         ]
     assert card["category_tree"] == detail["category_tree"]
+
+
+@pytest.mark.anyio
+async def test_public_page_reuses_a_snapshot_and_expires_on_stock_commit(http, database):
+    params = {"limit": 20, "offset": 0}
+    original, cold_queries = await get(http, CATALOG, params=params)
+    repeated, warm_queries = await get(http, CATALOG, params=params)
+    assert repeated == original
+    assert warm_queries == 1 < cold_queries
+    _, private_queries = await get(http, CATALOG, params=params, headers={"Cookie": "locale=uk"})
+    assert private_queries > warm_queries
+
+    first = original["items"][0]
+    assert first["is_available_for_purchase"]
+    async with database() as session:
+        await session.execute(update(Product).where(Product.id == first["id"]).values(stock_quantity=0))
+        await session.commit()
+
+    changed, queries = await get(http, CATALOG, params=params)
+    assert queries > warm_queries
+    assert changed["total"] == original["total"]
+    assert not next(item for item in changed["items"] if item["id"] == first["id"])["is_available_for_purchase"]

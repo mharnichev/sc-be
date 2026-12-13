@@ -5,7 +5,7 @@ from decimal import Decimal
 from functools import lru_cache
 import re
 
-from sqlalchemy import Integer, bindparam, cast, column, exists, false, func, or_, select, union_all, values
+from sqlalchemy import Integer, and_, bindparam, cast, column, exists, false, func, or_, select, union_all, values
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -138,29 +138,9 @@ async def aggregate_catalog_attribute_facets(
             ).label("product_id")
         ).cte("catalog_facet_base_products")
         count_queries.append(
-            select(
-                CatalogAttribute.slug.label("group_slug"),
-                CatalogAttribute.name.label("group_name"),
-                CatalogAttributeValue.slug.label("value_slug"),
-                CatalogAttributeValue.name.label("value_name"),
-                func.count().label("value_count"),
-            )
-            .select_from(
-                base_products
-                .join(ProductCatalogAttributeValue, ProductCatalogAttributeValue.product_id == base_products.c.product_id)
-                .join(CatalogAttributeValue, CatalogAttributeValue.id == ProductCatalogAttributeValue.value_id)
-                .join(CatalogAttribute, CatalogAttribute.id == CatalogAttributeValue.attribute_id)
-            )
-            .where(
-                CatalogAttribute.is_filterable.is_(True),
-                CatalogAttribute.slug.not_in(excluded_group_slugs),
-            )
-            .group_by(
-                CatalogAttribute.slug,
-                CatalogAttribute.name,
-                CatalogAttributeValue.slug,
-                CatalogAttributeValue.name,
-            )
+            select(ProductCatalogAttributeValue.value_id, func.count().label("value_count"))
+            .join(base_products, base_products.c.product_id == ProductCatalogAttributeValue.product_id)
+            .group_by(ProductCatalogAttributeValue.value_id)
         )
     exception_ids = {
         attribute_id: product_ids
@@ -181,49 +161,32 @@ async def aggregate_catalog_attribute_facets(
             cast(func.unnest(exceptions.c.product_ids), Integer).label("product_id"),
         ).cte("catalog_facet_exception_products")
         count_queries.append(
-            select(
-                CatalogAttribute.slug.label("group_slug"),
-                CatalogAttribute.name.label("group_name"),
-                CatalogAttributeValue.slug.label("value_slug"),
-                CatalogAttributeValue.name.label("value_name"),
-                func.count().label("value_count"),
-            )
-            .select_from(
-                exception_products
-                .join(ProductCatalogAttributeValue, ProductCatalogAttributeValue.product_id == exception_products.c.product_id)
-                .join(CatalogAttributeValue, CatalogAttributeValue.id == ProductCatalogAttributeValue.value_id)
-                .join(CatalogAttribute, CatalogAttribute.id == CatalogAttributeValue.attribute_id)
-            )
-            .where(
-                CatalogAttribute.id == exception_products.c.attribute_id,
-                CatalogAttribute.is_filterable.is_(True),
-                CatalogAttribute.slug.not_in(excluded_group_slugs),
-            )
-            .group_by(
-                CatalogAttribute.slug,
-                CatalogAttribute.name,
-                CatalogAttributeValue.slug,
-                CatalogAttributeValue.name,
-            )
+            select(ProductCatalogAttributeValue.value_id, func.count().label("value_count"))
+            .join(CatalogAttributeValue, CatalogAttributeValue.id == ProductCatalogAttributeValue.value_id)
+            .join(exception_products, and_(
+                exception_products.c.product_id == ProductCatalogAttributeValue.product_id,
+                exception_products.c.attribute_id == CatalogAttributeValue.attribute_id,
+            ))
+            .group_by(ProductCatalogAttributeValue.value_id)
         )
     if not count_queries:
         return []
 
-    scoped_counts = union_all(*count_queries).cte("catalog_attribute_scoped_counts")
+    # Aggregate integer IDs first. Only the distinct values need their display names.
+    scoped = union_all(*count_queries).cte("catalog_attribute_scoped_counts")
+    totals = (
+        select(scoped.c.value_id, func.sum(scoped.c.value_count).label("value_count"))
+        .group_by(scoped.c.value_id)
+        .subquery()
+    )
     result = await session.execute(
-        select(
-            scoped_counts.c.group_slug,
-            scoped_counts.c.group_name,
-            scoped_counts.c.value_slug,
-            scoped_counts.c.value_name,
-            func.sum(scoped_counts.c.value_count),
-        )
-        .group_by(
-            scoped_counts.c.group_slug,
-            scoped_counts.c.group_name,
-            scoped_counts.c.value_slug,
-            scoped_counts.c.value_name,
-        )
+        select(CatalogAttribute.slug, CatalogAttribute.name, CatalogAttributeValue.slug,
+               CatalogAttributeValue.name, totals.c.value_count)
+        .select_from(totals)
+        .join(CatalogAttributeValue, CatalogAttributeValue.id == totals.c.value_id)
+        .join(CatalogAttribute, CatalogAttribute.id == CatalogAttributeValue.attribute_id)
+        .where(CatalogAttribute.is_filterable.is_(True), CatalogAttribute.slug.not_in(excluded_group_slugs))
+        .order_by(CatalogAttribute.id, CatalogAttributeValue.id)
     )
     return [CatalogAttributeFacetCount(*row) for row in result.all()]
 
