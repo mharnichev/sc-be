@@ -518,19 +518,26 @@ async def resolve_calendar_master(session: AsyncSession, master: Master) -> Mast
     if getattr(master, "booking_redirect_master_id", None) is None:
         return master
     if not getattr(master, "is_active", True):
-        return await resolve_inactive_source_calendar_master(session, master)
+        return await follow_calendar_redirects(session, master)
     _, booking_master = await service.resolve_booking_master(session, master.id)
     return booking_master
 
 
-async def resolve_inactive_source_calendar_master(session: AsyncSession, master: Master) -> Master:
+async def follow_calendar_redirects(
+    session: AsyncSession, master: Master, *, for_update: bool = False,
+) -> Master:
     booking_master = master
     visited_master_ids = {master.id}
     while booking_redirect_master_id := getattr(booking_master, "booking_redirect_master_id", None):
         if booking_redirect_master_id in visited_master_ids:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Booking redirect cycle detected")
         visited_master_ids.add(booking_redirect_master_id)
-        booking_master = await service.get_active_master_with_services(session, booking_redirect_master_id)
+        if for_update:
+            booking_master = await session.get(Master, booking_redirect_master_id, with_for_update=True, populate_existing=True)
+            if not booking_master or not booking_master.is_active:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Master not found")
+        else:
+            booking_master = await service.get_active_master_with_services(session, booking_redirect_master_id)
     return booking_master
 
 
@@ -1351,6 +1358,22 @@ async def delete_my_time_block(
     await session.commit()
 
 
+async def resolve_my_availability_master(
+    session: AsyncSession, current_master: Master, *, for_update: bool = False,
+) -> Master:
+    if for_update:
+        owner_id = getattr(current_master, "admin_user_id", None)
+        locked = await session.get(Master, current_master.id, with_for_update=True, populate_existing=True)
+        if not locked or getattr(locked, "admin_user_id", None) != owner_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Master account changed")
+        calendar_master = await follow_calendar_redirects(session, locked, for_update=True)
+    else:
+        calendar_master = await resolve_calendar_master(session, current_master)
+    if calendar_master.id != current_master.id and calendar_master.admin_user_id is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot manage another master's availability")
+    return calendar_master
+
+
 @backoffice_router.get("/masters/me/availability", response_model=list[MasterAvailabilityWindowResponse])
 async def list_my_availability(
     date_from: datetime = Query(),
@@ -1359,7 +1382,7 @@ async def list_my_availability(
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterAvailabilityWindowResponse]:
     start_at, end_at = service.ensure_valid_interval(date_from, date_to)
-    calendar_master = await resolve_calendar_master(session, current_master)
+    calendar_master = await resolve_my_availability_master(session, current_master)
     windows = await service.list_availability_windows(session, calendar_master.id, start_at, end_at)
     return [MasterAvailabilityWindowResponse.model_validate(item) for item in windows]
 
@@ -1374,7 +1397,7 @@ async def create_my_availability_days(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[MasterAvailabilityWindowResponse]:
-    calendar_master = await resolve_calendar_master(session, current_master)
+    calendar_master = await resolve_my_availability_master(session, current_master, for_update=True)
     windows = await service.create_availability_days(session, calendar_master, payload.dates)
     return [MasterAvailabilityWindowResponse.model_validate(item) for item in windows]
 
@@ -1389,7 +1412,7 @@ async def create_my_availability_window(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> MasterAvailabilityWindowResponse:
-    calendar_master = await resolve_calendar_master(session, current_master)
+    calendar_master = await resolve_my_availability_master(session, current_master, for_update=True)
     window = await service.create_availability_window(session, calendar_master, payload)
     return MasterAvailabilityWindowResponse.model_validate(window)
 
@@ -1400,7 +1423,7 @@ async def delete_my_availability_window(
     current_master: Master = Depends(get_current_master),
     session: AsyncSession = Depends(get_db_session),
 ) -> None:
-    calendar_master = await resolve_calendar_master(session, current_master)
+    calendar_master = await resolve_my_availability_master(session, current_master, for_update=True)
     window = await session.get(MasterAvailabilityWindow, window_id)
     if not window:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Availability window not found")

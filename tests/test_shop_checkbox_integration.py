@@ -590,6 +590,7 @@ async def test_discount_keeps_captured_unit_price_and_exact_partial_wire_value(d
     assert item.amount_minor==9500 and item.lines[0]["unit_price_minor"]==10000
 
 
+@pytest.mark.parametrize("template_database", ["en-US"], indirect=True, scope="module")
 async def test_readiness_bootstrap_get_is_readonly_and_accepted_history_refuses_downgrade(database,flags,template_database):
     first=await call(database,service.read,"readiness")
     assert first.profile_id==flags.profile["id"] and first.register is None
@@ -614,7 +615,7 @@ async def test_readiness_bootstrap_get_is_readonly_and_accepted_history_refuses_
     with pytest.raises(RuntimeError,match="^Canonical collation history incompatible: shop_checkbox_registers; no facts or hashes changed$"):
         await asyncio.to_thread(command.downgrade,template_database[3],"0124_shop_carrier_returns")
     async with database() as session:
-        assert await session.scalar(text("SELECT version_num FROM alembic_version"))=="0134_shop_canonical_collation"
+        assert await session.scalar(text("SELECT version_num FROM alembic_version"))==ScriptDirectory.from_config(template_database[3]).get_current_head()
     assert await facts()==before
 
     # Exercise the historical guard directly; do not bypass the newer guard
@@ -626,7 +627,7 @@ async def test_readiness_bootstrap_get_is_readonly_and_accepted_history_refuses_
     async with database() as session:
         connection=await session.connection()
         await connection.run_sync(historical_guard)
-        assert await session.scalar(text("SELECT version_num FROM alembic_version"))=="0134_shop_canonical_collation"
+        assert await session.scalar(text("SELECT version_num FROM alembic_version"))==ScriptDirectory.from_config(template_database[3]).get_current_head()
     assert await facts()==before
 
 

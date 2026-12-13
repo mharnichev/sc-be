@@ -714,7 +714,10 @@ class FakeSession:
             return None
         return self.admin_user
 
-    async def get(self, _model, _entity_id):
+    async def get(self, _model, _entity_id, *, with_for_update=False, populate_existing=False):
+        if _model is Master and with_for_update:
+            assert populate_existing
+            return self.master if self.master.id == _entity_id else self.execute_values.pop(0)
         return self.get_value
 
     def add(self, instance):
@@ -3237,7 +3240,9 @@ async def test_redirected_barber_creates_and_reads_target_schedule(
         current_master=source_master,
         session=FakeSession(),
     )
-    availability_session = FakeSession(execute_values=[None])
+    target_master.admin_user_id = None
+    target_master.is_active = True
+    availability_session = FakeSession(master=source_master, execute_values=[target_master, None])
     window = await booking_routes.create_my_availability_window(
         payload=MasterAvailabilityWindowCreate(
             start_at=availability_start,
@@ -3269,6 +3274,26 @@ async def test_redirected_barber_creates_and_reads_target_schedule(
     assert window.master_id == 2
     assert listed_blocks[0].master_id == 2
     assert "master_time_blocks.master_id = 2" in compiled
+
+
+@pytest.mark.anyio
+async def test_redirect_cannot_manage_availability_owned_by_another_account() -> None:
+    source = SimpleNamespace(id=1, admin_user_id=10, booking_redirect_master_id=2)
+    target = SimpleNamespace(id=2, admin_user_id=20, is_active=True)
+    window = MasterAvailabilityWindow(id=7, master_id=2, start_at=at(12), end_at=at(13))
+    session = FakeSession(master=source, get_value=window, execute_values=[source, target, target, target, target])
+    routes = (
+        (booking_routes.list_my_availability, (at(12), at(13))),
+        (booking_routes.create_my_availability_window, (MasterAvailabilityWindowCreate(start_at=at(12), end_at=at(13)),)),
+        (booking_routes.create_my_availability_days, (MasterAvailabilityDaysCreate(dates=[next_open_date()]),)),
+        (booking_routes.delete_my_availability_window, (window.id,)),
+    )
+    for route, args in routes:
+        with pytest.raises(HTTPException) as error:
+            await route(*args, current_master=source, session=session)
+        assert error.value.status_code == 403
+    assert session.deleted is None
+    assert not session.committed
 
 
 @pytest.mark.anyio

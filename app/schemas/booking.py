@@ -269,8 +269,15 @@ class MasterBase(BaseModel):
 
 
 class MasterCreate(MasterBase):
-    password: str | None = Field(default=None, min_length=6, max_length=128)
+    password: str | None = Field(default=None, min_length=6, max_length=72)
     login_enabled: bool | None = None
+
+    @field_validator("password")
+    @classmethod
+    def validate_password_bytes(cls, value: str | None) -> str | None:
+        if value is not None and (len(value.encode("utf-8")) > 72 or "\x00" in value):
+            raise ValueError("Password must be at most 72 UTF-8 bytes and contain no NUL")
+        return value
 
 
 class MasterUpdate(BaseModel):

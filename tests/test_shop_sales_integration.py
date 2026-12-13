@@ -14,6 +14,8 @@ import httpx
 import pytest
 from alembic import command as alembic_command
 from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from fastapi import FastAPI, HTTPException
 from pydantic import ValidationError
@@ -76,8 +78,22 @@ async def database():
                                   is_active=True, is_superuser=True))
             await session.commit()
         yield sessions
-        with pytest.raises(RuntimeError, match="Accepted Shop history"):
+        scripts = ScriptDirectory.from_config(config)
+        historical = scripts.get_revision("0122_shop_order_operations").module
+        def shop_guard(connection):
+            with Operations.context(MigrationContext.configure(connection)):
+                with pytest.raises(RuntimeError, match="^Accepted Shop history exists; downgrade refused$"):
+                    historical.downgrade()
+        async with engine.begin() as connection:
+            await connection.run_sync(shop_guard)
+            has_cost = await connection.scalar(text(
+                "SELECT EXISTS (SELECT 1 FROM products WHERE purchase_unit_cost IS NOT NULL)"))
+        expected = ("Cannot downgrade receipt changes after audit/cost data has been recorded" if has_cost
+                    else "Accepted Shop history exists; downgrade refused")
+        with pytest.raises(RuntimeError, match=f"^{expected}$"):
             await asyncio.to_thread(alembic_command.downgrade, config, "0121_mock_cod_settlement")
+        async with engine.begin() as connection:
+            assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == scripts.get_current_head()
     finally:
         settings.database_url = previous
         await engine.dispose()
@@ -469,7 +485,10 @@ async def test_preloaded_permissions_refresh_and_fiscal_test_rejected_in_product
             await other.commit()
         with pytest.raises(HTTPException) as error:
             await shop_sales.command(stale, actor, order_id, manual(), str(uuid4()), "manual_payment")
-        assert error.value.status_code == 403
+        assert error.value.status_code == 401
+    with pytest.raises(HTTPException) as error:
+        await execute(database, order_id, manual(), "manual_payment", actor_id=actor_id)
+    assert error.value.status_code == 403
     await execute(database, order_id, manual(), "manual_payment")
     monkeypatch.setattr(shop_sales, "fiscal_policy", shop_sales.IsolatedTestFiscalPolicy())
     monkeypatch.setattr(settings, "app_env", "production")

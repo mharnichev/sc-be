@@ -17,6 +17,7 @@ from app.models.fiscal import FiscalDocument, FiscalJob
 from app.models.order import OrderHandover, OrderPayment
 from app.models.product import Product
 from app.services import sandbox_providers
+from app.services.auth import AuthService
 from tests.test_provider_sandbox_integration import database, flags
 from tests.test_inventory_integration import anyio_backend, checkout_dependencies, add_product
 from tests.test_sandbox_providers import Provider, INVOICE
@@ -24,7 +25,7 @@ from tests.test_sandbox_providers import Provider, INVOICE
 pytestmark = pytest.mark.anyio
 
 
-@pytest.mark.parametrize('actor_kind', ['admin', 'master'])
+@pytest.mark.parametrize('actor_kind', ['admin', 'operator'])
 @pytest.mark.parametrize('receipt_reply', ['pending', 'timeout_after_acceptance', 'invoice_status_timeout'])
 async def test_authenticated_routes_real_adapters_and_closed_shift_receipt_recovery(
         database, checkout_dependencies, monkeypatch, actor_kind, receipt_reply):
@@ -87,13 +88,22 @@ async def test_authenticated_routes_real_adapters_and_closed_shift_receipt_recov
 
         await post('/integrations/checkbox/cash-registers/MOCK-KASA-1/open-shift',
                    {'expected_shift_revision': 0})
-        if actor_kind == 'master':
+        if actor_kind == 'operator':
             async with database() as session:
                 session.add(AdminUser(id=2, email='minimal-master@example.test', hashed_password='unused',
                     is_active=True, is_superuser=False, can_record_sales=True, can_accept_qr_payments=True))
+                session.add(AdminUser(id=3, email='operator@example.test', hashed_password='unused',
+                    is_active=True, is_superuser=False, can_record_sales=True, can_accept_qr_payments=True,
+                    can_post_inventory=True))
                 session.add(Master(admin_user_id=2, full_name='Isolated minimal master'))
                 await session.commit()
             client.headers['Authorization'] = 'Bearer ' + create_access_token('2')
+            calls_before = len(remote.calls)
+            denied = await post('/orders', {'items': [{'product_id': product.id, 'quantity': 2}],
+                                             'simulation': True}, expected=403)
+            assert denied['detail'] == 'Masters may only prepare live mono QR sales'
+            assert len(remote.calls) == calls_before
+            client.headers['Authorization'] = 'Bearer ' + create_access_token('3')
         order = await post('/orders', {'items': [{'product_id': product.id, 'quantity': 2}],
                                        'simulation': True}, expected=201)
         creation = {'expected_revision': order['revision'], 'confirm': True,
@@ -120,22 +130,35 @@ async def test_authenticated_routes_real_adapters_and_closed_shift_receipt_recov
         await post(f"/orders/{order['id']}/handover",
                    {'expected_revision': read.json()['revision'], 'evidence': 'synthetic'}, expected=409)
 
-        if actor_kind == 'master':
+        if actor_kind == 'operator':
             async with database() as session:
-                master = await session.get(AdminUser, 2)
-                master.can_accept_qr_payments = False
+                operator = await session.get(AdminUser, 3)
+                operator.can_accept_qr_payments = False
                 await session.commit()
             calls_before = len(remote.calls)
+            await post(refresh_path, {'expected_revision': pending['revision']}, expected=401)
+            async with database() as session:
+                operator = await session.get(AdminUser, 3)
+                client.headers['Authorization'] = 'Bearer ' + AuthService().issue_access_token(operator)
             await post(refresh_path, {'expected_revision': pending['revision']}, expected=403)
             await post(path, creation, key=str(uuid4()), expected=403)
             assert (await client.get(f"/qr-payment-attempts/{attempt['id']}/receipt")).status_code == 403
+            async with database() as session:
+                operator = await session.get(AdminUser, 3)
+                operator.can_accept_qr_payments = True
+                operator.can_post_inventory = False
+                await session.commit()
+                await session.refresh(operator)
+                client.headers['Authorization'] = 'Bearer ' + AuthService().issue_access_token(operator)
             await post(f"/orders/{order['id']}/handover",
                        {'expected_revision': read.json()['revision'], 'evidence': 'revoked'}, expected=403)
             assert len(remote.calls) == calls_before
             async with database() as session:
-                master = await session.get(AdminUser, 2)
-                master.can_accept_qr_payments = True
+                operator = await session.get(AdminUser, 3)
+                operator.can_post_inventory = True
                 await session.commit()
+                await session.refresh(operator)
+                client.headers['Authorization'] = 'Bearer ' + AuthService().issue_access_token(operator)
         # No provider-client memory survives the pending result; only durable IDs do.
         monkeypatch.setattr(sandbox_providers, 'get_adapter', lambda: sandbox_providers.SandboxProviders(
             remote.adapter().config, transport=httpx.MockTransport(provider_http)))

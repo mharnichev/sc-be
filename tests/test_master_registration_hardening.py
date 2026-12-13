@@ -52,6 +52,10 @@ async def client_factory():
     assert settings.postgres_host in {"127.0.0.1", "localhost", "::1"}
     assert "test" in settings.postgres_db
 
+    # Do not reuse pooled connections from another asyncio loop.
+    await engine.dispose(close=False)
+    await ingress_engine.dispose(close=False)
+
     def make(peer="192.0.2.25", headers=None):
         app = FastAPI()
         app.include_router(api_router, prefix="/api/v1")
