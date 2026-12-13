@@ -136,6 +136,11 @@ class BlogEditorialSitemapLastmodResponse(BaseModel):
     modified_at: datetime | None
 
 
+class BlogEditorialSitemapEntry(BaseModel):
+    slug: str
+    modified_at: datetime
+
+
 class BlogEditorialBackofficePostPage(BaseModel):
     total: int
     page: int
