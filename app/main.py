@@ -9,7 +9,9 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.v1.router import api_router
 from app.core.config import settings
@@ -127,23 +129,35 @@ app.add_middleware(
 )
 
 
-@app.middleware("http")
-async def add_request_id(request: Request, call_next):
-    request_id = request.headers.get("x-request-id")
-    if request_id:
-        request_id_context.set_request_id(request_id)
-    else:
-        request_id = request_id_context.new_request_id()
-    try:
-        response = await call_next(request)
-    except Exception as error:
-        route = request.scope.get("route")
-        path = getattr(route, "path", "")
-        step = "order_create" if request.method == "POST" and path.endswith("/orders") else "request"
-        error_reporting.report_exception(step, error)
-        raise
-    response.headers["x-request-id"] = request_id
-    return response
+class RequestIDMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request_id = Headers(scope=scope).get("x-request-id")
+        if request_id:
+            request_id_context.set_request_id(request_id)
+        else:
+            request_id = request_id_context.new_request_id()
+
+        async def send_with_id(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["x-request-id"] = request_id
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_id)
+        except Exception as error:
+            path = getattr(scope.get("route"), "path", "")
+            step = "order_create" if scope["method"] == "POST" and path.endswith("/orders") else "request"
+            error_reporting.report_exception(step, error)
+            raise
+
+
+app.add_middleware(RequestIDMiddleware)
 
 
 @app.exception_handler(RequestValidationError)
