@@ -9,7 +9,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Request
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -78,6 +78,55 @@ async def outcomes(call):
 async def rows(database):
     async with database.first() as session:
         return (await session.scalars(select(ShopIngressAdmission))).all()
+
+
+async def test_search_admission_batches_window_work_and_leaves_other_actions_unchanged(database):
+    engine = database.first.kw['bind'].sync_engine
+    statements = []
+
+    def record_statement(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, 'before_cursor_execute', record_statement)
+    try:
+        await ingress.admit_shop_ingress(request(), 'search', session_factory=database.first)
+        assert len(statements) == 2
+        statements.clear()
+        await ingress.admit_shop_ingress(request('203.0.113.91'), 'feedback', session_factory=database.first)
+        assert len(statements) == 5
+    finally:
+        event.remove(engine, 'before_cursor_execute', record_statement)
+
+
+async def test_search_admission_expires_old_rows_and_keeps_429_retry_after(database, monkeypatch):
+    monkeypatch.setattr(settings, 'search_source_limit', 1)
+    await ingress.admit_shop_ingress(request(), 'search', session_factory=database.first)
+    original, = await rows(database)
+
+    with pytest.raises(HTTPException) as limited:
+        await ingress.admit_shop_ingress(request(), 'search', session_factory=database.second)
+    assert limited.value.status_code == 429
+    assert limited.value.detail['code'] == 'ingress_limited'
+    assert 1 <= int(limited.value.headers['Retry-After']) <= 60
+    assert len(await rows(database)) == 1
+
+    async with database.first() as session:
+        await session.execute(text("""
+            UPDATE shop_ingress_admissions
+            SET admitted_at = clock_timestamp() - interval '61 seconds'
+            WHERE source_key = :source_key AND action = 'search'
+        """), {'source_key': original.source_key})
+        await session.commit()
+
+    await ingress.admit_shop_ingress(request(), 'search', session_factory=database.second)
+    current, = await rows(database)
+    assert current.id != original.id
+
+    with pytest.raises(HTTPException) as limited_again:
+        await ingress.admit_shop_ingress(request(), 'search', session_factory=database.first)
+    assert limited_again.value.status_code == 429
+    assert 1 <= int(limited_again.value.headers['Retry-After']) <= 60
+    assert len(await rows(database)) == 1
 
 
 @pytest.mark.parametrize('action', ACTIONS)

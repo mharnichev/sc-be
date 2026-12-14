@@ -9,7 +9,7 @@ from ipaddress import IPv6Address, ip_address, ip_network
 from typing import Literal
 
 from fastapi import HTTPException, Request
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import settings
@@ -20,6 +20,34 @@ from app.models.shop_ingress_limits import ShopIngressAdmission
 ingress_engine = create_async_engine(settings.sqlalchemy_database_uri, pool_size=2,
                                      max_overflow=2, pool_timeout=3, pool_pre_ping=True, hide_parameters=True)
 AsyncSessionLocal = async_sessionmaker(ingress_engine, expire_on_commit=False)
+
+# The advisory lock must be acquired in a preceding statement so this snapshot
+# includes the previous caller's commit. The count excludes rows deleted here.
+_SEARCH_ADMISSION = text("""
+    WITH stamp AS MATERIALIZED (
+        SELECT clock_timestamp() AS admitted_at
+    ), expired AS (
+        DELETE FROM shop_ingress_admissions AS admission
+        USING stamp
+        WHERE admission.source_key = :source_key
+          AND admission.action = :action
+          AND admission.admitted_at <= stamp.admitted_at - (:window_seconds * interval '1 second')
+    ), tally AS MATERIALIZED (
+        SELECT count(*) AS admitted_count, min(admission.admitted_at) AS oldest_admission
+        FROM shop_ingress_admissions AS admission
+        CROSS JOIN stamp
+        WHERE admission.source_key = :source_key
+          AND admission.action = :action
+          AND admission.admitted_at > stamp.admitted_at - (:window_seconds * interval '1 second')
+    ), recorded AS (
+        INSERT INTO shop_ingress_admissions (source_key, action, admitted_at)
+        SELECT :source_key, :action, stamp.admitted_at
+        FROM tally CROSS JOIN stamp
+        WHERE tally.admitted_count < :limit
+    )
+    SELECT stamp.admitted_at, tally.admitted_count, tally.oldest_admission
+    FROM stamp CROSS JOIN tally
+""")
 
 
 IngressAction = Literal['otp_send', 'otp_verify', 'checkout', 'feedback', 'review', 'profile', 'search', 'cart', 'reminder', 'reminder_email', 'balance_login', 'backoffice_auth', 'master_register']
@@ -45,17 +73,27 @@ async def _admit(action: IngressAction, identity: str, limit: int, window: int, 
         async with factory() as session:
             async with session.begin():
                 await session.execute(select(func.pg_advisory_xact_lock(lock_key)))
-                now = await session.scalar(select(func.clock_timestamp()))
-                cutoff = now - timedelta(seconds=window)
-                same_key = (ShopIngressAdmission.source_key == key, ShopIngressAdmission.action == action)
-                await session.execute(delete(ShopIngressAdmission).where(*same_key, ShopIngressAdmission.admitted_at <= cutoff))
-                count, oldest = (await session.execute(select(
-                    func.count(), func.min(ShopIngressAdmission.admitted_at),
-                ).where(*same_key))).one()
+                if action == "search":
+                    now, count, oldest = (await session.execute(_SEARCH_ADMISSION, {
+                        "source_key": key,
+                        "action": action,
+                        "window_seconds": window,
+                        "limit": limit,
+                    })).one()
+                else:
+                    now = await session.scalar(select(func.clock_timestamp()))
+                    cutoff = now - timedelta(seconds=window)
+                    same_key = (ShopIngressAdmission.source_key == key, ShopIngressAdmission.action == action)
+                    await session.execute(delete(ShopIngressAdmission).where(
+                        *same_key, ShopIngressAdmission.admitted_at <= cutoff,
+                    ))
+                    count, oldest = (await session.execute(select(
+                        func.count(), func.min(ShopIngressAdmission.admitted_at),
+                    ).where(*same_key))).one()
+                    if count < limit:
+                        session.add(ShopIngressAdmission(source_key=key, action=action, admitted_at=now))
                 if count >= limit:
                     retry_after = max(1, math.ceil((oldest + timedelta(seconds=window) - now).total_seconds()))
-                else:
-                    session.add(ShopIngressAdmission(source_key=key, action=action, admitted_at=now))
                 if action in {"backoffice_auth", "master_register"} and randbelow(128) == 0:
                     # Retire buckets for sources and account names that never return.
                     expired = select(ShopIngressAdmission.id).where(
