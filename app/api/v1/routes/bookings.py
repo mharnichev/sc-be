@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Literal
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
@@ -10,8 +11,10 @@ from pydantic import BaseModel, Field
 from fastapi import Path, APIRouter, BackgroundTasks, Depends, File, Header, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager, joinedload, selectinload
+from starlette.concurrency import run_in_threadpool
 
+from app.api.v1.routes.barber_photos import public_master_photo_widths
 from app.core.database import AsyncSessionLocal, get_db_session
 from app.core.security import get_password_hash
 from app.dependencies.auth import (
@@ -764,16 +767,36 @@ def build_barber_service_data(barber_id: int, payload: BarberServiceCreate, base
 async def list_public_masters(session: AsyncSession = Depends(get_db_session)) -> list[MasterResponse]:
     stmt = (
         select(Master)
-        .options(*master_response_options())
+        .options(
+            joinedload(Master.photo_upload),
+            joinedload(Master.avatar_upload),
+            selectinload(Master.services).joinedload(BarberService.base_service),
+        )
         .where(Master.is_active.is_(True))
         .order_by(Master.full_name.asc())
     )
     masters = (await session.execute(stmt)).scalars().unique().all()
-    promotions = await list_public_catalog_promotions(session)
+    photos = [
+        (master.photo_url, master.photo_upload.file_url, master.photo_upload.file_path)
+        for master in masters if master.photo_upload is not None
+    ]
+    promotions, photo_widths = await asyncio.gather(
+        list_public_catalog_promotions(session),
+        run_in_threadpool(public_master_photo_widths, photos),
+    )
+    responses: list[MasterResponse] = []
     for master in masters:
-        master.services = [item for item in master.services if is_public_barber_service_active(item)]
-        service.promotion_service.annotate_public_promotions(master.services, promotions)
-    return [MasterResponse.model_validate(master) for master in masters]
+        public_services = [item for item in master.services if is_public_barber_service_active(item)]
+        service.promotion_service.annotate_public_promotions(public_services, promotions)
+        data = {
+            name: getattr(master, name)
+            for name in MasterResponse.model_fields
+            if name != "services" and hasattr(master, name)
+        }
+        data["services"] = public_services
+        data["photo_width"] = photo_widths.get(master.photo_url)
+        responses.append(MasterResponse.model_validate(data))
+    return responses
 
 
 @public_router.get("/services", response_model=list[BarberServiceResponse])
@@ -813,7 +836,7 @@ async def list_public_service_catalog(session: AsyncSession = Depends(get_db_ses
     stmt = (
         select(BarberService)
         .outerjoin(BaseService, BarberService.base_service_id == BaseService.id)
-        .options(selectinload(BarberService.base_service))
+        .options(contains_eager(BarberService.base_service))
         .where(*public_barber_service_filter())
         .order_by(
             BaseService.popularity_rank.asc().nulls_last(),

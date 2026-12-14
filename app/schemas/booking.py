@@ -329,6 +329,7 @@ class MasterResponse(TimestampedResponse):
     phone: str | None
     description: str | None
     photo_url: str | None
+    photo_width: int | None = None
     photo_upload_id: int | None
     photo: UploadResponse | None = None
     avatar_url: str | None
