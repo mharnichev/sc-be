@@ -379,6 +379,10 @@ def _category_product_page_stmt(stmt: Select[tuple[Product]]) -> Select[tuple[Pr
     )
 
 
+def catalog_tree(visibility: CatalogVisibility) -> list[CategoryTreeNode]:
+    return _category_tree(_active_categories(visibility), set(), include_empty=True)
+
+
 @public_router.get("/tree", response_model=list[CategoryTreeNode])
 async def public_category_tree(
     request: Request,

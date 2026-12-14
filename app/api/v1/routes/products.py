@@ -26,6 +26,9 @@ from sqlalchemy.orm.attributes import NO_VALUE
 
 from app.core.config import settings
 from app.core.database import get_db_session
+from app.api.v1.routes.brands import catalog_brands
+from app.api.v1.routes.categories import catalog_tree
+from app.services.catalog_summary import summarize_catalog
 from app.services.catalog_page_cache import CatalogPageSlot, catalog_page_slot
 from app.services.sales_access import restricted_master
 from app.dependencies.shop_input import SearchText
@@ -54,6 +57,7 @@ from app.schemas.product import (
     FilterGroupResponse,
     FilterValueResponse,
     PriceRangeResponse,
+    CatalogListingResponse,
     ProductCardCatalogResponse,
     ProductCatalogResponse,
     ProductCreate,
@@ -155,31 +159,6 @@ def _pagination_from_aliases(
     return page_size, page_offset, page, page_size
 
 
-async def _volume_variant_products(
-    session: AsyncSession,
-    product: Product,
-    visibility: CatalogVisibility,
-) -> list[Product]:
-    if product.variant_group_key is None or product.volume_ml is None:
-        return []
-    return list(
-        (
-            await session.execute(
-                select(Product)
-                .options(joinedload(Product.brand), selectinload(Product.images), selectinload(Product.image_variants))
-                .where(
-                    Product.variant_group_key == product.variant_group_key,
-                    Product.volume_ml.is_not(None),
-                    visibility.visible_product_clause(),
-                )
-                .order_by(product_stock_order_clause(), Product.volume_ml.asc(), Product.id.asc())
-            )
-        )
-        .scalars()
-        .all()
-    )
-
-
 def _active_product_stmt(visibility: CatalogVisibility) -> Select[tuple[Product]]:
     return (
         select(Product)
@@ -206,7 +185,7 @@ def _product_card_stmt(visibility: CatalogVisibility) -> Select[tuple[Product]]:
                 Product.is_indexable, Product.content_updated_at,
                 raiseload=True,
             ),
-            selectinload(Product.brand).load_only(Brand.id, Brand.name, Brand.slug),
+            joinedload(Product.brand).load_only(Brand.id, Brand.name, Brand.slug),
             selectinload(Product.images),
             selectinload(Product.image_variants.and_(
                 ProductImageVariant.status == "succeeded", ProductImageVariant.is_preferred.is_(True),
@@ -328,21 +307,62 @@ async def _public_product_detail(
     session: AsyncSession, *, slug: str | None = None, product_id: int | None = None,
 ) -> ShopProductDetailResponse:
     visibility = await CatalogVisibility.load(session)
+    requested_product_clause = Product.slug == slug if slug is not None else Product.id == product_id
+    requested_variant_group = (
+        select(Product.variant_group_key)
+        .where(
+            requested_product_clause,
+            Product.volume_ml.is_not(None),
+            visibility.visible_product_clause(),
+        )
+        .scalar_subquery()
+    )
     stmt = (
         select(Product)
-        .options(joinedload(Product.brand), joinedload(Product.category), selectinload(Product.images), selectinload(Product.image_variants))
-        .where(Product.slug == slug if slug is not None else Product.id == product_id, visibility.visible_product_clause())
+        .options(
+            joinedload(Product.brand),
+            joinedload(Product.category),
+            selectinload(Product.images),
+            selectinload(Product.image_variants.and_(
+                ProductImageVariant.status == "succeeded",
+                ProductImageVariant.is_preferred.is_(True),
+            )).load_only(
+                ProductImageVariant.source_url,
+                ProductImageVariant.output_url,
+                ProductImageVariant.status,
+                ProductImageVariant.is_preferred,
+            ),
+        )
+        .where(
+            visibility.visible_product_clause(),
+            or_(
+                requested_product_clause,
+                and_(
+                    Product.variant_group_key == requested_variant_group,
+                    Product.volume_ml.is_not(None),
+                ),
+            ),
+        )
+        .order_by(product_stock_order_clause(), Product.volume_ml.asc(), Product.id.asc())
     )
-    product = (await session.execute(stmt)).scalar_one_or_none()
+    loaded_products = list((await session.execute(stmt)).scalars().all())
+    if slug is not None:
+        product = next((item for item in loaded_products if item.slug == slug), None)
+    else:
+        product = next((item for item in loaded_products if item.id == product_id), None)
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
     categories = visibility.categories_by_id
-    variant_products = await _volume_variant_products(session, product, visibility)
+    variant_products = (
+        loaded_products
+        if product.variant_group_key is not None and product.volume_ml is not None
+        else []
+    )
     price_products = variant_products or [product]
     stats = await _review_stats(session, [item.id for item in price_products])
-    prices = await shop_promotion_service.price_products(
+    prices = await shop_promotion_service.price_catalog(
         session,
-        price_products,
+        ((item.id, item.category_id, item.brand_id, item.effective_shop_price) for item in price_products),
         category_parents=visibility.category_parents(),
     )
     volume_variants = _volume_variant_responses(variant_products, prices, visibility)
@@ -566,7 +586,7 @@ def _matches_effective_price(price: Decimal, minimum: Decimal | None, maximum: D
     return (minimum is None or price >= minimum) and (maximum is None or price <= maximum)
 
 
-@public_router.get("/catalog", response_model=ProductCatalogResponse | ProductCardCatalogResponse)
+@public_router.get("/catalog", response_model=ProductCatalogResponse | ProductCardCatalogResponse | CatalogListingResponse)
 async def list_catalog(
     pagination: PaginationDep,
     category: str | None = Query(default=None, max_length=255),
@@ -582,10 +602,10 @@ async def list_catalog(
     ordering: str | None = Query(default=None),
     limit: int | None = Query(default=None, ge=1, le=100),
     offset: int | None = Query(default=None, ge=0),
-    view: Literal["full", "card"] = "full",
+    view: Literal["full", "card", "listing"] = "full",
     session: AsyncSession = Depends(get_db_session),
     cache: CatalogPageSlot | None = Depends(catalog_page_slot, scope="function"),
-) -> ProductCatalogResponse | ProductCardCatalogResponse:
+) -> ProductCatalogResponse | ProductCardCatalogResponse | CatalogListingResponse:
     if price_min is not None and price_max is not None and price_min > price_max:
         raise HTTPException(status_code=422, detail="Minimum price cannot exceed maximum price")
     await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
@@ -625,119 +645,149 @@ async def list_catalog(
 
     price_direction = _price_sort_direction((ordering or "newest").strip())
     stock = Product.stock_quantity - func.coalesce(Product.reserved_quantity, 0)
-    stmt = (
-        select(
-            Product.id, Product.category_id, Product.brand_id,
-            func.coalesce(Product.shop_price, Product.price).label("base_price"),
-            (stock <= 0).label("out_of_stock"),
-            Brand.slug.label("brand_slug"), Brand.name.label("brand_name"),
-        )
-        .outerjoin(Brand, Product.brand_id == Brand.id)
-        .where(visibility.visible_product_clause())
-    )
+    scope = select(Product.id.label("product_id")).where(visibility.visible_product_clause())
     if root_id is not None:
-        stmt = stmt.where(Product.category_id.in_(scope_ids))
+        scope = scope.where(Product.category_id.in_(scope_ids))
     if is_top is not None:
-        stmt = stmt.where(Product.is_top.is_(is_top))
+        scope = scope.where(Product.is_top.is_(is_top))
     if in_stock is not None:
-        stmt = stmt.where(stock > 0 if in_stock else stock <= 0)
-    stmt = _apply_listing_search(stmt, q)
-    if attribute_clauses:
-        candidate_selection_clauses = {
-            group_slug: clause
-            for group_slug, clause in attribute_clauses.items()
-            if group_slug in known_attribute_slugs
-        }
-        candidate_scope = (
-            or_(
-                *(
-                    and_(*(
-                        clause
-                        for group_slug, clause in candidate_selection_clauses.items()
-                        if group_slug != excluded_group
-                    ))
-                    if len(candidate_selection_clauses) > 1
-                    else true()
-                    for excluded_group in candidate_selection_clauses
-                )
-            )
-            if candidate_selection_clauses
-            else true()
-        )
-        stmt = stmt.where(candidate_scope).add_columns(*(
-            clause.label(attribute_match_labels[group_slug])
-            for group_slug, clause in attribute_clauses.items()
-        ))
-    if not price_direction:
-        stmt = stmt.order_by(*order_clauses)
-    candidates = (await session.execute(stmt)).tuples().all()
-    prices = await shop_promotion_service.price_catalog(
-        session,
-        (row[:4] for row in candidates),
-        category_parents=visibility.category_parents(),
-    )
-
+        scope = scope.where(stock > 0 if in_stock else stock <= 0)
+    scope = _apply_listing_search(scope, q)
     type_names = {categories[cid].slug: categories[cid].name for cid in scope_ids if cid != root_id}
-    category_facets: dict[int | None, tuple[set[str], bool]] = {}
-    category_counts: Counter[int | None] = Counter()
-    counts: dict[str, Counter[str]] = {"type": Counter(), "brand": Counter()}
-    brand_names: dict[str, str] = {}
-    base_product_ids: set[int] = set()
-    exception_product_ids_by_attribute = {
-        attribute_id: set()
-        for attribute_id in attribute_id_by_slug.values()
-    }
-    matches = []
-    min_available = max_available = None
-    for candidate in candidates:
-        product_id, category_id, _, _, out_of_stock, brand_slug, brand_name, *attribute_values = candidate
-        pricing = prices[product_id]
-        if has_discount is not None and (pricing.price < pricing.base_price) != has_discount:
-            continue
-        # Match flags follow the order of the clauses added to the select.
-        all_attributes_match = all(attribute_values)
-        failed_known_attributes = [
-            slug for slug, matched in zip(attribute_clauses, attribute_values, strict=True)
-            if not matched and slug in known_attribute_slugs
-        ] if not all_attributes_match else ()
-        known_attributes_match = not failed_known_attributes
 
-        if category_id not in category_facets:
-            path: set[str] = set()
+    paths: dict[int | None, set[str]] = {}
+
+    def type_path(category_id: int | None) -> set[str]:
+        if category_id not in paths:
+            slugs = set()
             cid = category_id
             while cid in scope_ids and cid != root_id:
                 node = categories[cid]
-                path.add(node.slug)
+                slugs.add(node.slug)
                 cid = node.parent_id
-            category_facets[category_id] = (
-                path,
-                not selected_types or not selected_types.isdisjoint(path),
+            paths[category_id] = slugs
+        return paths[category_id]
+
+    counts: dict[str, Counter[str]] = {"type": Counter(), "brand": Counter()}
+    page_stmt = _product_card_stmt(visibility) if view != "full" else _active_product_stmt(visibility)
+    # Contextual facets and effective-price ordering need the full candidate set.
+    # Plain listings can page in SQL and price just the page and group bounds.
+    if (
+        not (selected_types or selected_brands or selected_attributes or price_direction)
+        and price_min is None and price_max is None and has_discount is None
+    ):
+        page_query = scope.order_by(*order_clauses).offset(page_offset).limit(page_size)
+        items = list(await session.scalars(page_stmt.where(Product.id.in_(page_query)).order_by(*order_clauses)))
+        page_items = {item.id: item for item in items}
+        page_ids = list(page_items)
+        summary = await summarize_catalog(session, scope, items, visibility.category_parents())
+        total, prices = summary.total, summary.prices
+        min_available, max_available = summary.minimum, summary.maximum
+        category_counts = summary.category_counts
+        counts["brand"], brand_names = summary.brand_counts, summary.brand_names
+        base_product_ids = scope
+        exception_product_ids_by_attribute = {}
+    else:
+        stmt = (
+            scope.with_only_columns(
+                Product.id, Product.category_id, Product.brand_id,
+                func.coalesce(Product.shop_price, Product.price).label("base_price"),
+                (stock <= 0).label("out_of_stock"),
+                Brand.slug.label("brand_slug"), Brand.name.label("brand_name"),
             )
-        _, type_matches = category_facets[category_id]
-        brand_matches = not selected_brands or brand_slug in selected_brands
-        price_matches = _matches_effective_price(pricing.price, price_min, price_max)
+            .outerjoin(Brand, Product.brand_id == Brand.id)
+        )
+        if attribute_clauses:
+            candidate_selection_clauses = {
+                group_slug: clause
+                for group_slug, clause in attribute_clauses.items()
+                if group_slug in known_attribute_slugs
+            }
+            candidate_scope = (
+                or_(
+                    *(
+                        and_(*(
+                            clause
+                            for group_slug, clause in candidate_selection_clauses.items()
+                            if group_slug != excluded_group
+                        ))
+                        if len(candidate_selection_clauses) > 1
+                        else true()
+                        for excluded_group in candidate_selection_clauses
+                    )
+                )
+                if candidate_selection_clauses
+                else true()
+            )
+            stmt = stmt.where(candidate_scope).add_columns(*(
+                clause.label(attribute_match_labels[group_slug])
+                for group_slug, clause in attribute_clauses.items()
+            ))
+        if not price_direction:
+            stmt = stmt.order_by(*order_clauses)
+        candidates = (await session.execute(stmt)).tuples().all()
+        prices = await shop_promotion_service.price_catalog(
+            session,
+            (row[:4] for row in candidates),
+            category_parents=visibility.category_parents(),
+        )
 
-        if type_matches and brand_matches and price_matches:
-            if not failed_known_attributes:
-                base_product_ids.add(product_id)
-            elif len(failed_known_attributes) == 1:
-                exception_attribute_id = attribute_id_by_slug[failed_known_attributes[0]]
-                exception_product_ids_by_attribute[exception_attribute_id].add(product_id)
+        category_counts: Counter[int | None] = Counter()
+        brand_names: dict[str, str] = {}
+        base_product_ids = set()
+        exception_product_ids_by_attribute = {
+            attribute_id: set()
+            for attribute_id in attribute_id_by_slug.values()
+        }
+        matches = []
+        min_available = max_available = None
+        for candidate in candidates:
+            product_id, category_id, _, _, out_of_stock, brand_slug, brand_name, *attribute_values = candidate
+            pricing = prices[product_id]
+            if has_discount is not None and (pricing.price < pricing.base_price) != has_discount:
+                continue
+            # Match flags follow the order of the clauses added to the select.
+            all_attributes_match = all(attribute_values)
+            failed_known_attributes = [
+                slug for slug, matched in zip(attribute_clauses, attribute_values, strict=True)
+                if not matched and slug in known_attribute_slugs
+            ] if not all_attributes_match else ()
+            known_attributes_match = not failed_known_attributes
 
-        if known_attributes_match:
-            if price_matches and brand_matches:
-                category_counts[category_id] += 1
-            if price_matches and type_matches and brand_slug is not None:
-                counts["brand"][brand_slug] += 1
-                brand_names[brand_slug] = brand_name
-            if type_matches and brand_matches:
-                min_available = pricing.price if min_available is None else min(min_available, pricing.price)
-                max_available = pricing.price if max_available is None else max(max_available, pricing.price)
-        if all_attributes_match and type_matches and brand_matches and price_matches:
-            matches.append((product_id, out_of_stock))
+            type_matches = not selected_types or not selected_types.isdisjoint(type_path(category_id))
+            brand_matches = not selected_brands or brand_slug in selected_brands
+            price_matches = _matches_effective_price(pricing.price, price_min, price_max)
+
+            if type_matches and brand_matches and price_matches:
+                if not failed_known_attributes:
+                    base_product_ids.add(product_id)
+                elif len(failed_known_attributes) == 1:
+                    exception_attribute_id = attribute_id_by_slug[failed_known_attributes[0]]
+                    exception_product_ids_by_attribute[exception_attribute_id].add(product_id)
+
+            if known_attributes_match:
+                if price_matches and brand_matches:
+                    category_counts[category_id] += 1
+                if price_matches and type_matches and brand_slug is not None:
+                    counts["brand"][brand_slug] += 1
+                    brand_names[brand_slug] = brand_name
+                if type_matches and brand_matches:
+                    min_available = pricing.price if min_available is None else min(min_available, pricing.price)
+                    max_available = pricing.price if max_available is None else max(max_available, pricing.price)
+            if all_attributes_match and type_matches and brand_matches and price_matches:
+                matches.append((product_id, out_of_stock))
+
+        if price_direction:
+            matches.sort(key=lambda pair: (pair[1], price_direction * prices[pair[0]].price, pair[0]))
+        page_ids = [product_id for product_id, _ in matches[page_offset : page_offset + page_size]]
+        page_items = {}
+        if page_ids:
+            loaded = await session.execute(page_stmt.where(Product.id.in_(page_ids)))
+            page_items = {item.id: item for item in loaded.scalars()}
+        total = len(matches)
 
     for category_id, count in category_counts.items():
-        for slug in category_facets[category_id][0]:
+        for slug in type_path(category_id):
             counts["type"][slug] += count
     indexed_facet_counts = await aggregate_catalog_attribute_facets(
         session,
@@ -776,14 +826,6 @@ async def list_catalog(
                     dimension.value_slug,
                     {"name": dimension.value_name, "count": 0},
                 )
-    if price_direction:
-        matches.sort(key=lambda pair: (pair[1], price_direction * prices[pair[0]].price, pair[0]))
-    page_ids = [product_id for product_id, _ in matches[page_offset : page_offset + page_size]]
-    page_items = {}
-    if page_ids:
-        page_stmt = _product_card_stmt(visibility) if view == "card" else _active_product_stmt(visibility)
-        loaded = await session.execute(page_stmt.where(Product.id.in_(page_ids)))
-        page_items = {item.id: item for item in loaded.scalars()}
     stats = await _review_stats(session, list(page_items))
     filters = {
         group: FilterGroupResponse(
@@ -814,13 +856,13 @@ async def list_catalog(
             ],
         )
     metadata = dict(
-        total=len(matches),
+        total=total,
         page=page,
         page_size=response_page_size,
         price=PriceRangeResponse(min=min_available, max=max_available),
         filters=filters,
     )
-    if view == "card":
+    if view != "full":
         result = ProductCardCatalogResponse(
             **metadata,
             items=[
@@ -828,6 +870,12 @@ async def list_catalog(
                 for product_id in page_ids if (item := page_items.get(product_id)) is not None
             ],
         )
+        if view == "listing":
+            result = CatalogListingResponse(
+                catalog=result,
+                categories=catalog_tree(visibility),
+                brands=await catalog_brands(session, visibility),
+            )
     else:
         result = ProductCatalogResponse(
             **metadata,
@@ -955,11 +1003,11 @@ async def list_products(
             items = [items_by_id[item_id] for item_id in page_ids]
     else:
         items, total = await _paginate(session, stmt, limit=page_size, offset=page_offset)
-        prices = await shop_promotion_service.price_products(
+        prices = await shop_promotion_service.price_catalog(
             session,
-            items,
+            ((item.id, item.category_id, item.brand_id, item.effective_shop_price) for item in items),
             category_parents=visibility.category_parents(),
-        )
+        ) if items else {}
     categories = visibility.categories_by_id
     stats = await _review_stats(session, [item.id for item in items])
     if view == "card":

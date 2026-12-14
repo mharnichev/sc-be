@@ -10,14 +10,18 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from decimal import Decimal
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Integer, column, event, select, update, values
 
-from app.api.v1.routes import categories, customers, products
+from app.api.v1.routes import brands, categories, customers, products
 from app.core.database import get_db_session
 from app.dependencies.auth import get_current_customer
 from app.models.brand import Brand
@@ -147,9 +151,19 @@ def page_golden(ids, *, total=None, page=1, page_size=20):
                 items=[product_golden(pid, catalog=True) for pid in ids])
 
 
+def install_catalog_revision(connection):
+    # The fixture creates tables from metadata. Run the actual migration for
+    # the PostgreSQL statement triggers that are not part of ORM metadata.
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic"))
+    migration = scripts.get_revision("0191_catalog_cache_revision").module
+    with Operations.context(MigrationContext.configure(connection)):
+        migration.upgrade()
+
+
 @pytest.fixture
 async def catalog(database):
     async with database() as session:
+        await (await session.connection()).run_sync(install_catalog_revision)
         session.add_all([Category(id=cid, name=name, slug=slug, parent_id=parent, is_active=active,
                                  content_updated_at=AT, created_at=AT, updated_at=AT)
                          for cid, name, slug, parent, active in CATEGORY_INPUTS])
@@ -217,6 +231,7 @@ def create_app(database, *, customer_id=None):
     """Minimal HTTP harness around actual routers, with no lifespan startup."""
     app = FastAPI()
     app.include_router(products.public_router, prefix="/products")
+    app.include_router(brands.public_router, prefix="/brands")
     app.include_router(categories.public_router, prefix="/categories")
     app.include_router(customers.public_router, prefix="/customers")
 
@@ -334,6 +349,7 @@ async def test_detail_slug_id_volume_variants_and_gallery_wire_goldens(http, rec
         assert by_id == by_slug == detail_golden(pid)
         assert count == slug_count
         counts[str(pid)] = count
+    assert counts["101"] == counts["103"]
     record_property("detail_select_counts", json.dumps(counts, sort_keys=True))
 
 

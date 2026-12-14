@@ -12,10 +12,14 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.schemas.common import PaginatedResponse
-from app.schemas.product import ProductCardCatalogResponse, ProductCatalogResponse, ShopProductCardResponse
+from app.schemas.product import (
+    CatalogListingResponse, ProductCardCatalogResponse, ProductCatalogResponse, ShopProductCardResponse,
+)
 from app.services.catalog_assembly import new_product_until
 
-CatalogPage = ProductCatalogResponse | ProductCardCatalogResponse | PaginatedResponse[ShopProductCardResponse]
+CatalogPage = (
+    ProductCatalogResponse | ProductCardCatalogResponse | CatalogListingResponse | PaginatedResponse[ShopProductCardResponse]
+)
 _MAX_PAGES = 16
 _MAX_PAGE_BYTES = 256 * 1024
 _MAX_AGE = timedelta(seconds=60)
@@ -24,12 +28,13 @@ _PUBLIC_PARAMS = {
     "attribute", "in_stock", "is_top", "has_discount", "priceMin", "priceMax",
 }
 
-# Read from the same REPEATABLE READ snapshot as the page. A commit anywhere
-# in this PostgreSQL cluster may invalidate a hit, including unrelated writes.
+# Read all slots in the same REPEATABLE READ snapshot as the page. A single
+# maximum would miss an older transaction that commits after a newer one.
 # Time-based promotions can change the result without a commit.
 _REVISION = text("""
     SELECT current_database(), current_schema(), pg_postmaster_start_time(),
-           pg_current_snapshot()::text, pg_current_xact_id_if_assigned() IS NOT NULL,
+           ARRAY(SELECT revision FROM catalog_cache_revision ORDER BY slot),
+           pg_current_xact_id_if_assigned() IS NOT NULL,
            (SELECT min(edge) FROM shop_promotions
             CROSS JOIN LATERAL (VALUES (starts_at), (ends_at)) AS edges(edge)
             WHERE is_active AND trigger = 'automatic' AND edge > :now)

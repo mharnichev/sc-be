@@ -162,29 +162,39 @@ def test_public_product_gallery_limits(
     monkeypatch.setattr(CatalogVisibility, "load", AsyncMock(return_value=visibility))
     monkeypatch.setattr(products_routes, "_review_stats", AsyncMock(return_value={}))
     monkeypatch.setattr(categories_routes, "_review_stats", AsyncMock(return_value={}))
-    monkeypatch.setattr(
-        products_routes.shop_promotion_service,
-        "price_products",
-        AsyncMock(return_value={1: ShopPriceResult(
-            base_price=product.price,
-            price=product.price,
-            discount_amount=Decimal("0.00"),
-            discount_percent=None,
-        )}),
-    )
+    prices = {1: ShopPriceResult(
+        base_price=product.price,
+        price=product.price,
+        discount_amount=Decimal("0.00"),
+        discount_percent=None,
+    )}
+    monkeypatch.setattr(products_routes.shop_promotion_service, "price_products", AsyncMock(return_value=prices))
+    monkeypatch.setattr(products_routes.shop_promotion_service, "price_catalog", AsyncMock(return_value=prices))
 
     async def execute(statement: object) -> SimpleNamespace:
         values = [product] if statement.column_descriptions[0].get("entity") is Product else []
+        rows = [SimpleNamespace(
+            id=product.id,
+            category_id=product.category_id,
+            brand_id=product.brand_id,
+            base_price=product.effective_shop_price,
+            out_of_stock=False,
+        )]
         return SimpleNamespace(
             scalar_one=lambda: 1,
             scalar_one_or_none=lambda: product,
             scalars=lambda: SimpleNamespace(all=lambda: values),
+            all=lambda: rows,
         )
 
     api = FastAPI()
     api.include_router(products_routes.public_router, prefix="/products")
     api.include_router(categories_routes.public_router, prefix="/categories")
-    api.dependency_overrides[get_db_session] = lambda: SimpleNamespace(execute=execute)
+    api.dependency_overrides[get_db_session] = lambda: SimpleNamespace(
+        execute=execute,
+        connection=AsyncMock(),
+        scalars=AsyncMock(return_value=[product]),
+    )
     response = TestClient(api).get(path)
 
     assert response.status_code == 200, response.text
