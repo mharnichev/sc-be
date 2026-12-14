@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack
+import logging
+from contextlib import ExitStack, suppress
 from time import perf_counter
 
 from prometheus_client import CollectorRegistry, Gauge, Histogram, start_http_server
@@ -10,13 +11,21 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.tracing import RequestTrace, current, job, monitor_loop, query_id, record_sql
+
+logger = logging.getLogger(__name__)
+
 
 class ApiMetrics:
-    def __init__(self, app: ASGIApp, *, port: int, engines: dict[str, AsyncEngine]):
+    def __init__(self, app: ASGIApp, *, port: int | None, engines: dict[str, AsyncEngine]):
         self.app = app
         self.port = port
         self.engines = engines
         self.registry = CollectorRegistry()
+        self.lag = Histogram("soulcuts_event_loop_lag_seconds", "Delay beyond scheduled wakeup",
+                             registry=self.registry)
+        self.acquire = Histogram("soulcuts_db_request_acquire_seconds", "Total pool acquisition per request",
+                                 ("pool",), registry=self.registry)
         self.http = Histogram(
             "soulcuts_http_request_duration_seconds", "Time through final response body",
             ("route", "method", "status_class"), registry=self.registry,
@@ -36,18 +45,33 @@ class ApiMetrics:
         success = self.sql.labels(name, "ok")
         failure = self.sql.labels(name, "error")
 
+        def checkout(dbapi, connection, proxy):
+            connection.info["trace_lease"] = (perf_counter(), job.get())
+
+        def checkin(dbapi, connection):
+            lease = connection.info.pop("trace_lease", None)
+            if lease and (held := perf_counter() - lease[0]) >= .5:
+                logger.warning("connection_held pool=%s ms=%.1f job=%s", name, held * 1000, lease[1])
+
         def before(conn, cursor, statement, parameters, context, executemany):
             context._soulcuts_start = perf_counter()
 
         def after(conn, cursor, statement, parameters, context, executemany):
-            success.observe(perf_counter() - context._soulcuts_start)
+            elapsed = perf_counter() - context._soulcuts_start
+            if self.port is not None:
+                success.observe(elapsed)
+            record_sql(name, statement, elapsed)
 
         def error(exception_context):
             start = getattr(exception_context.execution_context, "_soulcuts_start", None)
             if start is not None:
-                failure.observe(perf_counter() - start)
+                elapsed = perf_counter() - start
+                if self.port is not None:
+                    failure.observe(elapsed)
+                record_sql(name, exception_context.statement or "-", elapsed)
 
-        for hook, callback in (("before_cursor_execute", before), ("after_cursor_execute", after),
+        for hook, callback in (("checkout", checkout), ("checkin", checkin),
+                               ("before_cursor_execute", before), ("after_cursor_execute", after),
                                ("handle_error", error)):
             event.listen(engine.sync_engine, hook, callback)
             stack.callback(event.remove, engine.sync_engine, hook, callback)
@@ -58,21 +82,30 @@ class ApiMetrics:
                 try:
                     for name, engine in self.engines.items():
                         self._listen(stack, name, engine)
-                    server, _ = start_http_server(self.port, addr="127.0.0.1", registry=self.registry)
+                    server = None
+                    if self.port is not None:
+                        server, _ = start_http_server(self.port, addr="127.0.0.1", registry=self.registry)
                 except Exception:
                     await send({"type": "lifespan.startup.failed", "message": "Cannot start API metrics"})
                     raise
+                monitor = asyncio.create_task(monitor_loop(self.lag.observe), name="api-loop-lag")
                 try:
                     await self.app(scope, receive, send)
                 finally:
-                    await asyncio.to_thread(server.shutdown)
-                    server.server_close()
+                    monitor.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await monitor
+                    if server is not None:
+                        await asyncio.to_thread(server.shutdown)
+                        server.server_close()
             return
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
         started = perf_counter()
+        trace = RequestTrace()
+        token = current.set(trace)
         status = None
         recorded = False
 
@@ -83,7 +116,20 @@ class ApiMetrics:
             method = scope["method"]
             if method not in {"GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"}:
                 method = "OTHER"
-            self.http.labels(route, method, status_class).observe(perf_counter() - started)
+            elapsed = perf_counter() - started
+            if self.port is not None:
+                self.http.labels(route, method, status_class).observe(elapsed)
+                for pool, duration in trace.acquire.items():
+                    self.acquire.labels(pool).observe(duration)
+            if elapsed >= .3:
+                logger.warning(
+                    "slow_request method=%s route=%s handler=%s status=%s ms=%.1f main_acquire_ms=%.1f "
+                    "ingress_acquire_ms=%.1f queries=%d sql_ms=%.1f longest_ms=%.1f pool=%s query_id=%s",
+                    method, route, getattr(scope.get("endpoint"), "__name__", "-"), status, elapsed * 1000,
+                    trace.acquire.get("main", 0) * 1000,
+                    trace.acquire.get("ingress", 0) * 1000, trace.queries, trace.sql * 1000,
+                    trace.longest * 1000, trace.pool, query_id(trace.longest_statement),
+                )
 
         async def capture(message: Message) -> None:
             nonlocal status
@@ -102,5 +148,6 @@ class ApiMetrics:
                 record("5xx")
             raise
         finally:
+            current.reset(token)
             if not recorded:
                 record("incomplete")

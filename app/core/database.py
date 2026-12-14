@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, with_loader_criteria
 
 from app.core.config import settings
+from app.core.tracing import TracedPool
 
 metadata = MetaData(
     naming_convention={
@@ -57,6 +58,7 @@ def exclude_archived_bookings(execute_state) -> None:
 
 engine = create_async_engine(
     settings.sqlalchemy_database_uri,
+    poolclass=TracedPool, pool_logging_name="main",
     echo=settings.debug,
     hide_parameters=True,
     future=True,
