@@ -276,3 +276,35 @@ async def test_public_page_reuses_a_snapshot_and_expires_on_stock_commit(http, d
     assert queries > warm_queries
     assert changed["total"] == original["total"]
     assert not next(item for item in changed["items"] if item["id"] == first["id"])["is_available_for_purchase"]
+
+
+@pytest.mark.anyio
+async def test_catalog_bounds_and_counts_match_item_pricing_beyond_the_page(http, database):
+    async with database() as session:
+        # The lowest effective price is neither the lowest nor the highest base
+        # price. Two targeting rules must count this product only once.
+        beta = await session.get(Product, 102)
+        session.add_all([
+            ShopPromotion(id=302, name="Beta", trigger=ShopPromotionTrigger.automatic,
+                          discount_type=ShopPromotionDiscountType.fixed_price,
+                          discount_value=Decimal("3"), products=[beta]),
+            ShopPromotion(id=303, name="Beta sale", trigger=ShopPromotionTrigger.automatic,
+                          discount_type=ShopPromotionDiscountType.percent,
+                          discount_value=Decimal("40"), products=[beta]),
+        ])
+        await session.execute(update(Product).where(Product.id == 107).values(shop_price=Decimal("210")))
+        await session.commit()
+
+    for query in (
+        {"limit": 1, "ordering": "top", "view": "card"},
+        {"category": "catalog", "limit": 2, "offset": 2},
+        {"limit": 2, "offset": 100},
+        {"in_stock": True, "view": "card"},
+        {"category": "empty"},
+    ):
+        result, _ = await get(http, CATALOG, params=query)
+        # A non-restrictive price filter uses the item-by-item pricing path.
+        detailed, _ = await get(http, CATALOG, params={**query, "priceMin": "0"})
+        assert result == detailed
+        if not query.get("in_stock") and query.get("category") != "empty":
+            assert result["price"] == {"min": "3.00", "max": "210.00"}

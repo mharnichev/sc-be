@@ -5,7 +5,7 @@ from decimal import Decimal
 from functools import lru_cache
 import re
 
-from sqlalchemy import Integer, and_, bindparam, cast, column, exists, false, func, or_, select, union_all, values
+from sqlalchemy import Integer, Select, and_, bindparam, cast, column, exists, false, func, or_, select, union_all, values
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -123,12 +123,14 @@ async def load_filterable_attribute_groups(
 
 async def aggregate_catalog_attribute_facets(
     session: AsyncSession,
-    base_product_ids: set[int],
+    base_product_ids: set[int] | Select,
     exception_product_ids_by_attribute: dict[int, set[int]],
     excluded_group_slugs: set[str],
 ) -> list[CatalogAttributeFacetCount]:
     count_queries = []
-    if base_product_ids:
+    if isinstance(base_product_ids, Select):
+        base_products = base_product_ids.cte("catalog_facet_base_products")
+    elif base_product_ids:
         base_products = select(
             cast(
                 func.unnest(
@@ -137,6 +139,9 @@ async def aggregate_catalog_attribute_facets(
                 Integer,
             ).label("product_id")
         ).cte("catalog_facet_base_products")
+    else:
+        base_products = None
+    if base_products is not None:
         count_queries.append(
             select(ProductCatalogAttributeValue.value_id, func.count().label("value_count"))
             .join(base_products, base_products.c.product_id == ProductCatalogAttributeValue.product_id)
