@@ -13,11 +13,13 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import settings
+from app.core.tracing import TracedPool
 from app.models.shop_ingress_limits import ShopIngressAdmission
 
 # Admission commits independently even while authentication holds a business
 # connection. A separate bounded pool avoids circular waits under saturation.
 ingress_engine = create_async_engine(settings.sqlalchemy_database_uri, pool_size=2,
+                                     poolclass=TracedPool, pool_logging_name="ingress",
                                      max_overflow=2, pool_timeout=3, pool_pre_ping=True, hide_parameters=True)
 AsyncSessionLocal = async_sessionmaker(ingress_engine, expire_on_commit=False)
 

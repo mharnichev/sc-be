@@ -14,6 +14,8 @@ from typing import Any
 
 from sqlalchemy import text
 
+from app.core.tracing import job
+
 logger = logging.getLogger(__name__)
 OWNER_KEY = (1396919372, 1)  # Stable application namespace, session advisory lock.
 
@@ -165,12 +167,15 @@ class BackgroundWorkers:
         try:
             for name, factory in self.schedulers:
                 coroutine = factory()
+                token = job.set(name)
                 try:
                     task = self.create_task(coroutine, name=name)
                 except BaseException:
                     if inspect.iscoroutine(coroutine):
                         coroutine.close()
                     raise
+                finally:
+                    job.reset(token)
                 self.tasks.append(task)
                 self.state["scheduler_names"].append(name)
         except BaseException:

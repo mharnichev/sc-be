@@ -17,6 +17,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.v1.router import api_router
 from app.core.config import settings
+from app.core.database import engine
+from app.core.metrics import ApiMetrics
 from app.core.shop_request_size import ShopRequestSizeMiddleware
 from app.services.shop_ingress_limits import ingress_engine
 from app.core.background_workers import BackgroundWorkers, worker_state
@@ -193,14 +195,16 @@ async def value_error_handler(_: Request, exc: ValueError) -> JSONResponse:
 
 
 if metrics_port := os.getenv("API_METRICS_PORT"):
-    from app.core.database import engine
-    from app.core.metrics import ApiMetrics
 
     if not 1 <= int(metrics_port) <= 65535:
         raise RuntimeError("API_METRICS_PORT must be a valid TCP port")
     if int(os.getenv("API_WORKERS", "1")) != 1:
         raise RuntimeError("API_METRICS_PORT requires a single API worker")
-    app.add_middleware(ApiMetrics, port=int(metrics_port), engines={"main": engine, "ingress": ingress_engine})
+# Slow traces also work without a Prometheus listener.
+app.add_middleware(
+    ApiMetrics, port=int(metrics_port) if metrics_port else None,
+    engines={"main": engine, "ingress": ingress_engine},
+)
 
 app.include_router(api_router, prefix="/api/v1")
 app.mount(settings.upload_url_prefix, StaticFiles(directory=settings.upload_dir, check_dir=False), name="media")
