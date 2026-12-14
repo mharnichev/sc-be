@@ -12,10 +12,14 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.schemas.common import PaginatedResponse
-from app.schemas.product import ProductCardCatalogResponse, ProductCatalogResponse, ShopProductCardResponse
+from app.schemas.product import (
+    CatalogListingResponse, ProductCardCatalogResponse, ProductCatalogResponse, ShopProductCardResponse,
+)
 from app.services.catalog_assembly import new_product_until
 
-CatalogPage = ProductCatalogResponse | ProductCardCatalogResponse | PaginatedResponse[ShopProductCardResponse]
+CatalogPage = (
+    ProductCatalogResponse | ProductCardCatalogResponse | CatalogListingResponse | PaginatedResponse[ShopProductCardResponse]
+)
 _MAX_PAGES = 16
 _MAX_PAGE_BYTES = 256 * 1024
 _MAX_AGE = timedelta(seconds=60)

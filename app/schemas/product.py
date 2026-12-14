@@ -7,7 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.brand import BrandResponse
-from app.schemas.category import CategoryResponse
+from app.schemas.category import CategoryResponse, CategoryTreeNode
 from app.schemas.common import PaginatedResponse, TimestampedResponse
 from app.services.catalog_visibility import HiddenReason
 from app.utils.product_html import remove_leading_description_heading, sanitize_product_html
@@ -383,6 +383,12 @@ class ProductCatalogResponse(PaginatedResponse[ShopProductResponse], CategoryFil
 
 class ProductCardCatalogResponse(PaginatedResponse[ShopProductCardResponse], CategoryFiltersResponse):
     pass
+
+
+class CatalogListingResponse(BaseModel):
+    catalog: ProductCardCatalogResponse
+    categories: list[CategoryTreeNode]
+    brands: PaginatedResponse[BrandResponse]
 
 
 class ProductReviewCreate(BaseModel):

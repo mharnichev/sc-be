@@ -26,6 +26,8 @@ from sqlalchemy.orm.attributes import NO_VALUE
 
 from app.core.config import settings
 from app.core.database import get_db_session
+from app.api.v1.routes.brands import catalog_brands
+from app.api.v1.routes.categories import catalog_tree
 from app.services.catalog_summary import summarize_catalog
 from app.services.catalog_page_cache import CatalogPageSlot, catalog_page_slot
 from app.services.sales_access import restricted_master
@@ -55,6 +57,7 @@ from app.schemas.product import (
     FilterGroupResponse,
     FilterValueResponse,
     PriceRangeResponse,
+    CatalogListingResponse,
     ProductCardCatalogResponse,
     ProductCatalogResponse,
     ProductCreate,
@@ -583,7 +586,7 @@ def _matches_effective_price(price: Decimal, minimum: Decimal | None, maximum: D
     return (minimum is None or price >= minimum) and (maximum is None or price <= maximum)
 
 
-@public_router.get("/catalog", response_model=ProductCatalogResponse | ProductCardCatalogResponse)
+@public_router.get("/catalog", response_model=ProductCatalogResponse | ProductCardCatalogResponse | CatalogListingResponse)
 async def list_catalog(
     pagination: PaginationDep,
     category: str | None = Query(default=None, max_length=255),
@@ -599,10 +602,10 @@ async def list_catalog(
     ordering: str | None = Query(default=None),
     limit: int | None = Query(default=None, ge=1, le=100),
     offset: int | None = Query(default=None, ge=0),
-    view: Literal["full", "card"] = "full",
+    view: Literal["full", "card", "listing"] = "full",
     session: AsyncSession = Depends(get_db_session),
     cache: CatalogPageSlot | None = Depends(catalog_page_slot, scope="function"),
-) -> ProductCatalogResponse | ProductCardCatalogResponse:
+) -> ProductCatalogResponse | ProductCardCatalogResponse | CatalogListingResponse:
     if price_min is not None and price_max is not None and price_min > price_max:
         raise HTTPException(status_code=422, detail="Minimum price cannot exceed maximum price")
     await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
@@ -666,7 +669,7 @@ async def list_catalog(
         return paths[category_id]
 
     counts: dict[str, Counter[str]] = {"type": Counter(), "brand": Counter()}
-    page_stmt = _product_card_stmt(visibility) if view == "card" else _active_product_stmt(visibility)
+    page_stmt = _product_card_stmt(visibility) if view != "full" else _active_product_stmt(visibility)
     # Contextual facets and effective-price ordering need the full candidate set.
     # Plain listings can page in SQL and price just the page and group bounds.
     if (
@@ -859,7 +862,7 @@ async def list_catalog(
         price=PriceRangeResponse(min=min_available, max=max_available),
         filters=filters,
     )
-    if view == "card":
+    if view != "full":
         result = ProductCardCatalogResponse(
             **metadata,
             items=[
@@ -867,6 +870,12 @@ async def list_catalog(
                 for product_id in page_ids if (item := page_items.get(product_id)) is not None
             ],
         )
+        if view == "listing":
+            result = CatalogListingResponse(
+                catalog=result,
+                categories=catalog_tree(visibility),
+                brands=await catalog_brands(session, visibility),
+            )
     else:
         result = ProductCatalogResponse(
             **metadata,

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
@@ -18,6 +18,21 @@ backoffice_router = APIRouter()
 repo = BaseRepository(Brand)
 
 
+def _visible_brands(visibility: CatalogVisibility):
+    return select(Brand).where(
+        Brand.is_active.is_(True),
+        Brand.products.any(visibility.visible_product_clause()),
+    ).order_by(Brand.name.asc(), Brand.id.asc())
+
+
+async def catalog_brands(session: AsyncSession, visibility: CatalogVisibility) -> PaginatedResponse[BrandResponse]:
+    rows = (await session.execute(_visible_brands(visibility).add_columns(func.count().over()).limit(100))).all()
+    return PaginatedResponse[BrandResponse](
+        total=rows[0][1] if rows else 0, page=1, page_size=100,
+        items=[BrandResponse.model_validate(brand) for brand, _ in rows],
+    )
+
+
 @public_router.get("", response_model=PaginatedResponse[BrandResponse])
 async def list_brands(
     pagination: PaginationDep,
@@ -25,13 +40,10 @@ async def list_brands(
     has_active_products: bool = Query(default=True, deprecated=True),
     session: AsyncSession = Depends(get_db_session),
 ) -> PaginatedResponse[BrandResponse]:
-    stmt = select(Brand).where(Brand.is_active.is_(True)).order_by(Brand.name.asc())
+    visibility = await CatalogVisibility.load(session)
+    stmt = _visible_brands(visibility)
     if search:
         stmt = stmt.where(Brand.name.ilike(f"%{search}%"))
-    # Keep the legacy query parameter compatible, but public brands must always
-    # have a product visible in the catalog, including category ancestry.
-    visibility = await CatalogVisibility.load(session)
-    stmt = stmt.where(Brand.products.any(visibility.visible_product_clause()))
     items, total = await repo.list(session, stmt=stmt, page=pagination.page, page_size=pagination.page_size)
     return PaginatedResponse[BrandResponse](
         total=total,

@@ -337,3 +337,22 @@ async def test_catalog_cache_observes_overlapping_commits_in_commit_order(http, 
     both, _ = await get(http, CATALOG, params=params)
     assert both["price"] == sale["price"]
     assert both["filters"]["brand"]["values"][0]["name"] == "Updated brand"
+
+
+@pytest.mark.anyio
+async def test_catalog_listing_matches_separate_reads_and_tracks_navigation_changes(http, database):
+    tree, tree_queries = await get(http, "/categories/tree", params={"includeEmpty": True})
+    brands, brand_queries = await get(http, "/brands", params={"page_size": 100, "has_active_products": True})
+    for query in ({}, {"has_discount": True}, {"attribute": "color:red"}, {"offset": 100}):
+        cards, queries = await get(http, CATALOG, params={"view": "card", **query})
+        listing, listing_queries = await get(http, CATALOG, params={"view": "listing", **query})
+        assert listing == {"catalog": cards, "categories": tree, "brands": brands}
+        assert listing_queries < queries + tree_queries + brand_queries
+
+    async with database() as session:
+        await session.execute(update(Brand).where(Brand.id == 31).values(name="New name"))
+        await session.execute(update(Category).where(Category.id == 16).values(name="New empty category"))
+        await session.commit()
+    refreshed, _ = await get(http, CATALOG, params={"view": "listing"})
+    assert refreshed["brands"]["items"][0]["name"] == "New name"
+    assert any(node["name"] == "New empty category" for node in refreshed["categories"])

@@ -21,7 +21,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Integer, column, event, select, update, values
 
-from app.api.v1.routes import categories, customers, products
+from app.api.v1.routes import brands, categories, customers, products
 from app.core.database import get_db_session
 from app.dependencies.auth import get_current_customer
 from app.models.brand import Brand
@@ -231,6 +231,7 @@ def create_app(database, *, customer_id=None):
     """Minimal HTTP harness around actual routers, with no lifespan startup."""
     app = FastAPI()
     app.include_router(products.public_router, prefix="/products")
+    app.include_router(brands.public_router, prefix="/brands")
     app.include_router(categories.public_router, prefix="/categories")
     app.include_router(customers.public_router, prefix="/customers")
 
