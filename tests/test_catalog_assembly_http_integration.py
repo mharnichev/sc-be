@@ -334,6 +334,7 @@ async def test_detail_slug_id_volume_variants_and_gallery_wire_goldens(http, rec
         assert by_id == by_slug == detail_golden(pid)
         assert count == slug_count
         counts[str(pid)] = count
+    assert counts["101"] == counts["103"]
     record_property("detail_select_counts", json.dumps(counts, sort_keys=True))
 
 

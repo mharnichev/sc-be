@@ -155,31 +155,6 @@ def _pagination_from_aliases(
     return page_size, page_offset, page, page_size
 
 
-async def _volume_variant_products(
-    session: AsyncSession,
-    product: Product,
-    visibility: CatalogVisibility,
-) -> list[Product]:
-    if product.variant_group_key is None or product.volume_ml is None:
-        return []
-    return list(
-        (
-            await session.execute(
-                select(Product)
-                .options(joinedload(Product.brand), selectinload(Product.images), selectinload(Product.image_variants))
-                .where(
-                    Product.variant_group_key == product.variant_group_key,
-                    Product.volume_ml.is_not(None),
-                    visibility.visible_product_clause(),
-                )
-                .order_by(product_stock_order_clause(), Product.volume_ml.asc(), Product.id.asc())
-            )
-        )
-        .scalars()
-        .all()
-    )
-
-
 def _active_product_stmt(visibility: CatalogVisibility) -> Select[tuple[Product]]:
     return (
         select(Product)
@@ -328,16 +303,57 @@ async def _public_product_detail(
     session: AsyncSession, *, slug: str | None = None, product_id: int | None = None,
 ) -> ShopProductDetailResponse:
     visibility = await CatalogVisibility.load(session)
+    requested_product_clause = Product.slug == slug if slug is not None else Product.id == product_id
+    requested_variant_group = (
+        select(Product.variant_group_key)
+        .where(
+            requested_product_clause,
+            Product.volume_ml.is_not(None),
+            visibility.visible_product_clause(),
+        )
+        .scalar_subquery()
+    )
     stmt = (
         select(Product)
-        .options(joinedload(Product.brand), joinedload(Product.category), selectinload(Product.images), selectinload(Product.image_variants))
-        .where(Product.slug == slug if slug is not None else Product.id == product_id, visibility.visible_product_clause())
+        .options(
+            joinedload(Product.brand),
+            joinedload(Product.category),
+            selectinload(Product.images),
+            selectinload(Product.image_variants.and_(
+                ProductImageVariant.status == "succeeded",
+                ProductImageVariant.is_preferred.is_(True),
+            )).load_only(
+                ProductImageVariant.source_url,
+                ProductImageVariant.output_url,
+                ProductImageVariant.status,
+                ProductImageVariant.is_preferred,
+            ),
+        )
+        .where(
+            visibility.visible_product_clause(),
+            or_(
+                requested_product_clause,
+                and_(
+                    Product.variant_group_key == requested_variant_group,
+                    Product.volume_ml.is_not(None),
+                ),
+            ),
+        )
+        .order_by(product_stock_order_clause(), Product.volume_ml.asc(), Product.id.asc())
     )
-    product = (await session.execute(stmt)).scalar_one_or_none()
+    loaded_products = list((await session.execute(stmt)).scalars().all())
+    if slug is not None:
+        product = next((item for item in loaded_products if item.slug == slug), None)
+    else:
+        product = next((item for item in loaded_products if item.id == product_id), None)
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
     categories = visibility.categories_by_id
-    variant_products = await _volume_variant_products(session, product, visibility)
+    variant_products = (
+        loaded_products
+        if product.variant_group_key is not None and product.volume_ml is not None
+        else []
+    )
     price_products = variant_products or [product]
     stats = await _review_stats(session, [item.id for item in price_products])
     prices = await shop_promotion_service.price_products(
