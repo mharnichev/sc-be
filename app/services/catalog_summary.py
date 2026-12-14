@@ -67,7 +67,7 @@ async def summarize_catalog(
     for item in items:
         price = item.effective_shop_price
         samples.append((item.id, item.category_id, item.brand_id, price))
-    prices = await shop_promotion_service.price_catalog(session, samples, category_parents=category_parents)
+    prices = await shop_promotion_service.price_catalog(session, samples, category_parents=category_parents) if samples else {}
     return CatalogSummary(
         total=category_counts.total(),
         category_counts=category_counts,

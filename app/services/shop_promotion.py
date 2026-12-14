@@ -11,7 +11,7 @@ from typing import Literal
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import raiseload, selectinload
 
 from app.models.brand import Brand
 from app.models.category import Category
@@ -23,6 +23,9 @@ from app.models.shop_promotion import (
     ShopPromotionDiscountType,
     ShopPromotionTrigger,
     normalize_shop_promotion_datetime,
+    shop_promotion_brands,
+    shop_promotion_categories,
+    shop_promotion_products,
 )
 from app.schemas.shop_promotion import normalize_shop_promotion_code
 
@@ -173,14 +176,10 @@ class ShopPromotionService:
         rows = (await session.execute(select(Category.id, Category.parent_id))).all()
         return {row.id: row.parent_id for row in rows}
 
-    async def _automatic_promotions(self, session: AsyncSession, *, at: datetime) -> list[ShopPromotion]:
-        stmt = (
+    @staticmethod
+    def _active_automatic(at: datetime):
+        return (
             select(ShopPromotion)
-            .options(
-                selectinload(ShopPromotion.products).load_only(Product.id),
-                selectinload(ShopPromotion.categories).load_only(Category.id),
-                selectinload(ShopPromotion.brands).load_only(Brand.id),
-            )
             .where(
                 ShopPromotion.trigger == ShopPromotionTrigger.automatic,
                 ShopPromotion.is_active.is_(True),
@@ -188,6 +187,13 @@ class ShopPromotionService:
                 or_(ShopPromotion.ends_at.is_(None), ShopPromotion.ends_at > at),
             )
             .order_by(ShopPromotion.priority.asc(), ShopPromotion.id.asc())
+        )
+
+    async def _automatic_promotions(self, session: AsyncSession, *, at: datetime) -> list[ShopPromotion]:
+        stmt = self._active_automatic(at).options(
+            selectinload(ShopPromotion.products).load_only(Product.id),
+            selectinload(ShopPromotion.categories).load_only(Category.id),
+            selectinload(ShopPromotion.brands).load_only(Brand.id),
         )
         return list((await session.execute(stmt)).scalars().all())
 
@@ -205,18 +211,30 @@ class ShopPromotionService:
         by_brand: dict[int, set[ShopPromotion]] = defaultdict(set)
         by_category: dict[int, set[ShopPromotion]] = defaultdict(set)
         by_ancestor: dict[int, set[ShopPromotion]] = defaultdict(set)
-        for rule in await self._automatic_promotions(session, at=at):
+        # Catalog reads only need target IDs. Independent aggregates avoid both
+        # three extra queries and a product × brand × category join.
+        def target_ids(column):
+            return select(func.array_agg(column)).where(
+                column.table.c.promotion_id == ShopPromotion.id,
+            ).scalar_subquery()
+
+        stmt = self._active_automatic(at).options(raiseload("*")).add_columns(
+            target_ids(shop_promotion_products.c.product_id),
+            target_ids(shop_promotion_brands.c.brand_id),
+            target_ids(shop_promotion_categories.c.category_id),
+        )
+        for rule, product_ids, brand_ids, category_ids in await session.execute(stmt):
             if not self.is_active_at(rule, at):
                 continue
             if rule.applies_to_all_products:
                 global_rules.add(rule)
                 continue
-            for product_id in rule.product_ids:
+            for product_id in product_ids or ():
                 by_product[product_id].add(rule)
-            for brand_id in rule.brand_ids:
+            for brand_id in brand_ids or ():
                 by_brand[brand_id].add(rule)
             category_rules = by_ancestor if rule.include_subcategories else by_category
-            for category_id in rule.category_ids:
+            for category_id in category_ids or ():
                 category_rules[category_id].add(rule)
 
         @cache

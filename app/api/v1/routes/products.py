@@ -357,9 +357,9 @@ async def _public_product_detail(
     )
     price_products = variant_products or [product]
     stats = await _review_stats(session, [item.id for item in price_products])
-    prices = await shop_promotion_service.price_products(
+    prices = await shop_promotion_service.price_catalog(
         session,
-        price_products,
+        ((item.id, item.category_id, item.brand_id, item.effective_shop_price) for item in price_products),
         category_parents=visibility.category_parents(),
     )
     volume_variants = _volume_variant_responses(variant_products, prices, visibility)
@@ -994,11 +994,11 @@ async def list_products(
             items = [items_by_id[item_id] for item_id in page_ids]
     else:
         items, total = await _paginate(session, stmt, limit=page_size, offset=page_offset)
-        prices = await shop_promotion_service.price_products(
+        prices = await shop_promotion_service.price_catalog(
             session,
-            items,
+            ((item.id, item.category_id, item.brand_id, item.effective_shop_price) for item in items),
             category_parents=visibility.category_parents(),
-        )
+        ) if items else {}
     categories = visibility.categories_by_id
     stats = await _review_stats(session, [item.id for item in items])
     if view == "card":
