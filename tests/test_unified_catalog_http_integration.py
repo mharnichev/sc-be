@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal
+from app.models.shop_ingress_limits import ShopIngressAdmission
 from app.models.shop_promotion import ShopPromotion, ShopPromotionDiscountType, ShopPromotionTrigger
 from sqlalchemy import update
 import pytest
@@ -266,6 +267,15 @@ async def test_public_page_reuses_a_snapshot_and_expires_on_stock_commit(http, d
     _, private_queries = await get(http, CATALOG, params=params, headers={"Cookie": "locale=uk"})
     assert private_queries > warm_queries
 
+    # Admission happens on every production catalog read, in its own transaction.
+    async with database() as session:
+        session.add(ShopIngressAdmission(source_key="a" * 64, action="search"))
+        await session.commit()
+        await session.execute(update(Product).where(Product.id == 101).values(price=Decimal("70")))
+        await session.rollback()
+    after, queries = await get(http, CATALOG, params=params)
+    assert after == original and queries == warm_queries
+
     first = original["items"][0]
     assert first["is_available_for_purchase"]
     async with database() as session:
@@ -308,3 +318,22 @@ async def test_catalog_bounds_and_counts_match_item_pricing_beyond_the_page(http
         assert result == detailed
         if not query.get("in_stock") and query.get("category") != "empty":
             assert result["price"] == {"min": "3.00", "max": "210.00"}
+
+
+@pytest.mark.anyio
+async def test_catalog_cache_observes_overlapping_commits_in_commit_order(http, database):
+    params = {"view": "card", "limit": 1}
+    initial, _ = await get(http, CATALOG, params=params)
+    async with database() as first, database() as second:
+        await first.execute(update(Brand).where(Brand.id == 31).values(name="Updated brand"))
+        await second.execute(update(ShopPromotion).where(ShopPromotion.id == 301).values(
+            discount_value=Decimal("75"),
+        ))
+        await second.commit()
+        sale, _ = await get(http, CATALOG, params=params)
+        assert sale["price"]["min"] == "50.00"
+        assert sale["filters"]["brand"] == initial["filters"]["brand"]
+        await first.commit()
+    both, _ = await get(http, CATALOG, params=params)
+    assert both["price"] == sale["price"]
+    assert both["filters"]["brand"]["values"][0]["name"] == "Updated brand"

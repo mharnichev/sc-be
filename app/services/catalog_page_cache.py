@@ -24,12 +24,13 @@ _PUBLIC_PARAMS = {
     "attribute", "in_stock", "is_top", "has_discount", "priceMin", "priceMax",
 }
 
-# Read from the same REPEATABLE READ snapshot as the page. A commit anywhere
-# in this PostgreSQL cluster may invalidate a hit, including unrelated writes.
+# Read all slots in the same REPEATABLE READ snapshot as the page. A single
+# maximum would miss an older transaction that commits after a newer one.
 # Time-based promotions can change the result without a commit.
 _REVISION = text("""
     SELECT current_database(), current_schema(), pg_postmaster_start_time(),
-           pg_current_snapshot()::text, pg_current_xact_id_if_assigned() IS NOT NULL,
+           ARRAY(SELECT revision FROM catalog_cache_revision ORDER BY slot),
+           pg_current_xact_id_if_assigned() IS NOT NULL,
            (SELECT min(edge) FROM shop_promotions
             CROSS JOIN LATERAL (VALUES (starts_at), (ends_at)) AS edges(edge)
             WHERE is_active AND trigger = 'automatic' AND edge > :now)

@@ -10,9 +10,13 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from decimal import Decimal
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Integer, column, event, select, update, values
@@ -147,9 +151,19 @@ def page_golden(ids, *, total=None, page=1, page_size=20):
                 items=[product_golden(pid, catalog=True) for pid in ids])
 
 
+def install_catalog_revision(connection):
+    # The fixture creates tables from metadata. Run the actual migration for
+    # the PostgreSQL statement triggers that are not part of ORM metadata.
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic"))
+    migration = scripts.get_revision("0191_catalog_cache_revision").module
+    with Operations.context(MigrationContext.configure(connection)):
+        migration.upgrade()
+
+
 @pytest.fixture
 async def catalog(database):
     async with database() as session:
+        await (await session.connection()).run_sync(install_catalog_revision)
         session.add_all([Category(id=cid, name=name, slug=slug, parent_id=parent, is_active=active,
                                  content_updated_at=AT, created_at=AT, updated_at=AT)
                          for cid, name, slug, parent, active in CATEGORY_INPUTS])
