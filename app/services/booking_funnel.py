@@ -19,6 +19,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
+from app.core.job_metrics import job_iteration
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.booking import BarberService, Master
@@ -917,6 +918,7 @@ class BookingFunnelService:
         end: datetime,
         master_id: int | None = None,
         include_latest_digest: bool = True,
+        include_dashboard_details: bool = True,
     ) -> BookingFunnelAggregate:
         cohort_metrics, period_metrics = await _session_metric_rows(
             session, start=start, end=end, master_id=master_id,
@@ -944,7 +946,7 @@ class BookingFunnelService:
         )
         if master_id is not None:
             no_slot_statement = no_slot_statement.where(BookingFunnelEvent.master_id == master_id)
-        no_slot_rows = (await session.execute(no_slot_statement)).all()
+        no_slot_rows = (await session.execute(no_slot_statement)).all() if include_dashboard_details else []
 
         context_observations = func.count().label("observations")
         context_service_ids_key = func.coalesce(
@@ -992,7 +994,9 @@ class BookingFunnelService:
             no_slot_context_statement = no_slot_context_statement.where(
                 BookingFunnelEvent.master_id == master_id
             )
-        raw_no_slot_context_rows = (await session.execute(no_slot_context_statement)).all()
+        raw_no_slot_context_rows = (
+            (await session.execute(no_slot_context_statement)).all() if include_dashboard_details else []
+        )
         no_slot_contexts_truncated = len(raw_no_slot_context_rows) > NO_SLOT_CONTEXT_LIMIT
         no_slot_context_rows = raw_no_slot_context_rows[:NO_SLOT_CONTEXT_LIMIT]
 
@@ -1127,6 +1131,9 @@ class BookingFunnelService:
             latest_digest=latest,
         )
 
+        if not include_dashboard_details:
+            return aggregate
+
         from app.services.booking_funnel_observation import observation_metrics
         aggregate.observation_diagnostics = BookingFunnelObservationDiagnostics(
             **await observation_metrics(session, start=start, end=end, master_id=master_id)
@@ -1239,6 +1246,9 @@ class BookingFunnelService:
             start=start,
             end=end,
             include_latest_digest=False,
+            # Keep late outcome changes in recommendations without fetching
+            # calendar breakdowns, service labels or master drill-downs.
+            include_dashboard_details=False,
         )
         generated_at = now_kyiv
         digest = existing or BookingFunnelWeeklyDigest(
@@ -1291,8 +1301,9 @@ async def run_booking_funnel_digest_scheduler() -> None:
     service = BookingFunnelService()
     while True:
         try:
-            async with AsyncSessionLocal() as session:
-                await service.generate_latest_completed_week(session)
+            with job_iteration("booking-funnel-weekly-digest-scheduler"):
+                async with AsyncSessionLocal() as session:
+                    await service.generate_latest_completed_week(session)
         except asyncio.CancelledError:
             raise
         except Exception:

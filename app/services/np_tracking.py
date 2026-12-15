@@ -8,14 +8,18 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
-from sqlalchemy import or_, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import raiseload
 
+from app.core.job_metrics import job_iteration, provider_call, record_items, record_poll
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
+from app.core.poll_lease import poll_lease
 from app.models.shipment import Shipment, TrackingEvent, TrackingPollState
 
 logger = logging.getLogger(__name__)
+POLL_LOCK = 721530019
 # Official TrackingDocumentGeneral/getStatusDocuments status table. See API contract docs.
 STATUS_MAP = {
     '1': 'preparing', '2': 'cancelled', '3': 'requires_review',
@@ -177,20 +181,28 @@ async def refresh_due(session, order_id=None):
         return 0
     if session.bind.dialect.name != 'postgresql':
         return 0
-    if not await session.scalar(text('SELECT pg_try_advisory_xact_lock(721530019)')):
+    if not await session.scalar(select(func.pg_try_advisory_xact_lock(POLL_LOCK))):
         return 0
+    return await _refresh_locked(session, order_id, worker=False)
+
+
+async def _refresh_locked(session, order_id, *, worker):
     now = datetime.now(UTC)
-    await session.execute(insert(TrackingPollState).values(id=1).on_conflict_do_nothing())
     state = await session.get(TrackingPollState, 1, with_for_update=True)
+    if state is None:
+        await session.execute(insert(TrackingPollState).values(id=1).on_conflict_do_nothing())
+        state = await session.get(TrackingPollState, 1, with_for_update=True)
     if state.next_request_at and aware(state.next_request_at) > now:
         return 0
-    query = select(Shipment).where(Shipment.simulation.is_(False), Shipment.carrier == 'nova_poshta',
+    query = select(Shipment).options(raiseload("*")).where(Shipment.simulation.is_(False), Shipment.carrier == 'nova_poshta',
         Shipment.active.is_(True), Shipment.tracking_number.is_not(None),
         or_(Shipment.next_poll_at.is_(None), Shipment.next_poll_at <= now))
     if order_id is not None:
         query = query.where(Shipment.order_id == order_id)
     shipments = list((await session.scalars(query.order_by(Shipment.next_poll_at.asc().nullsfirst(), Shipment.id)
         .limit(min(settings.np_tracking_batch_size, 100)).with_for_update(skip_locked=True))).all())
+    if worker:
+        record_poll(bool(shipments))
     valid = []
     for shipment in shipments:
         if not re.fullmatch(r'[0-9]{14}', shipment.tracking_number):
@@ -199,24 +211,63 @@ async def refresh_due(session, order_id=None):
             valid.append(shipment)
     if not valid:
         return 0
+    numbers = [item.tracking_number for item in valid]
+    if worker:
+        selected = {item.id: (item.tracking_number, item.order_id, item.return_of_shipment_id) for item in valid}
+        # Only the scheduler holds a session lease across commits. A direct
+        # caller retains its original transaction and decides when to commit.
+        await session.commit()
+    failure = None
     try:
-        observations = await NovaPoshtaTracking().fetch([s.tracking_number for s in valid])
-        for shipment in valid:
-            await apply_observation(session, shipment, observations[shipment.tracking_number], now)
+        with provider_call("nova_poshta_tracking"):
+            observations = await NovaPoshtaTracking().fetch(numbers)
     except TrackingError as error:
-        for shipment in valid:
-            mark_failure(shipment, str(error), now)
+        failure = str(error)
+    if worker:
+        # A shipment may have been deactivated, renumbered or rescheduled
+        # while the provider was responding. Never write the old ORM snapshot.
+        # Validate ownership in the same round trip as the state refresh,
+        # before applying observations from the network.
+        state = await session.scalar(
+            select(TrackingPollState).where(TrackingPollState.id == 1, text(
+                "EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+                "AND pid = pg_backend_pid() AND granted AND classid = 0 "
+                "AND objid = :poll_key AND objsubid = 1)"
+            ).bindparams(poll_key=POLL_LOCK)).with_for_update().execution_options(populate_existing=True)
+        )
+        if state is None:
+            raise RuntimeError("Tracking poll lease lost")
+        current = await session.scalars(query.where(Shipment.id.in_(selected))
+            .order_by(Shipment.id).with_for_update(skip_locked=True).execution_options(populate_existing=True))
+        valid = [item for item in current
+                 if (item.tracking_number, item.order_id, item.return_of_shipment_id) == selected[item.id]]
+    for shipment in valid:
+        if failure is not None:
+            mark_failure(shipment, failure, now)
+        else:
+            await apply_observation(session, shipment, observations[shipment.tracking_number], now)
     # Space requests from completion, not start, including failed requests.
     state.next_request_at = datetime.now(UTC) + timedelta(seconds=settings.np_tracking_request_interval_seconds)
     return len(valid)
 
 
+async def poll_once(session_factory):
+    if not settings.np_tracking_enabled or not settings.nova_poshta_api_key:
+        return 0
+    async with poll_lease(session_factory, POLL_LOCK) as session:
+        if session is None:
+            return 0
+        count = await _refresh_locked(session, None, worker=True)
+        await session.commit()
+        record_items("updated", count)
+        return count
+
+
 async def run_np_tracking_scheduler():
     while True:
         try:
-            async with AsyncSessionLocal() as session:
-                await refresh_due(session)
-                await session.commit()
+            with job_iteration("nova-poshta-tracking-scheduler"):
+                await poll_once(AsyncSessionLocal)
         except asyncio.CancelledError:
             raise
         except Exception:

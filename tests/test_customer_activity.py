@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from http.cookies import SimpleCookie
@@ -17,6 +19,7 @@ from app.models.messaging import Campaign, MessageDeliveryStatus, MessageLog, Me
 from app.models.waitlist import WaitlistOffer, WaitlistOfferStatus, WaitlistRequest, WaitlistStatus
 from app.schemas.customer_activity import CustomerActivityBooking
 from app.schemas.messaging import MessageLogResponse, MessageRecipientResponse
+from app.services import customer_activity_notifications as notifications
 from app.services.customer_activity import (
     BROWSER_SESSION_COOKIE_NAME,
     BROWSER_SESSION_COOKIE_PATH,
@@ -580,6 +583,77 @@ def test_message_dtos_expose_waitlist_links_without_phone() -> None:
     assert "customer_phone" not in MessageRecipientResponse.model_fields
 
 
+@pytest.fixture
+def due_activity(monkeypatch):
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def execute(self, statement):
+            rows = [(1, 10), (2, 10), (3, 20), (4, 30)]
+            assert statement.selected_columns.keys() == ["id", "customer_id"]
+            assert "ORDER BY message_recipients.id" in str(statement)
+            return Result(rows)
+
+    monkeypatch.setattr(notifications, "AsyncSessionLocal", Session)
+    return CustomerActivityNotificationService()
+
+
+@pytest.mark.anyio
+async def test_activity_dispatch_overlaps_only_distinct_customers(due_activity, monkeypatch):
+    active = set()
+    started = []
+    peak = 0
+
+    async def dispatch(item):
+        nonlocal peak
+        if item == 2:
+            assert 1 not in active
+        started.append(item)
+        active.add(item)
+        peak = max(peak, len(active))
+        await asyncio.sleep(0)
+        active.remove(item)
+        return item != 3
+
+    monkeypatch.setattr(due_activity, "_dispatch", dispatch)
+    assert await due_activity.dispatch_due_waitlist_created() == 3
+    assert sorted(started) == [1, 2, 3, 4]
+    assert started.index(1) < started.index(2)
+    assert peak == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_activity_dispatch_drains_workers_on_exit(due_activity, monkeypatch, cancel):
+    second_started = asyncio.Event()
+    finished = []
+
+    async def dispatch(item):
+        try:
+            if item == 3:
+                second_started.set()
+            if item == 1 and not cancel:
+                await second_started.wait()
+                raise RuntimeError("synthetic failure")
+            await asyncio.Event().wait()
+        finally:
+            finished.append(item)
+
+    monkeypatch.setattr(due_activity, "_dispatch", dispatch)
+    async with asyncio.timeout(2):
+        task = asyncio.create_task(due_activity.dispatch_due_waitlist_created())
+        if cancel:
+            await second_started.wait()
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
+            await task
+    assert sorted(finished) == [1, 3]
+
+
 def test_customer_activity_sms_uses_template_positions_without_hardcoded_suffix() -> None:
     body = (
         "Запис підтверджено. Скасування: {cancel_url}. "
@@ -628,14 +702,13 @@ async def test_offer_delivery_sync_updates_linked_message_recipient_and_log(
 
     class Session:
         def __init__(self):
-            self.values = [[offer], recipient]
+            self.values = [[offer], [request], [offer], recipient]
             self.added = []
 
         async def execute(self, _stmt):
             return Result(self.values.pop(0))
 
-        async def get(self, _model, _id):
-            return request
+        begin = nullcontext
 
         def add(self, item):
             self.added.append(item)

@@ -4,12 +4,14 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 import logging
 
-from sqlalchemy import bindparam, distinct, func, select
+from sqlalchemy import distinct, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.job_metrics import job_iteration
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.booking import BaseService, BarberService, Booking, BookingServiceItem, BookingStatus
+from app.services.popularity_cache import write_popularity_cache
 
 logger = logging.getLogger(__name__)
 
@@ -117,42 +119,28 @@ class ServicePopularityService:
         }
         ranks = calculate_popularity_ranks(eligible_counts)
 
-        cache_rows: list[dict[str, object]] = []
-        for base_service in base_services:
-            cache_rows.append(
-                {
-                    "_base_service_id": base_service.id,
-                    "_popularity_rank": ranks.get(base_service.id) if base_service.is_active else None,
-                    "_popularity_booking_count": completed_booking_counts.get(base_service.id, 0),
-                    "_popularity_calculated_at": now,
-                }
-            )
-
-        if not cache_rows:
-            return
-
-        base_service_table = BaseService.__table__
-        cache_update = (
-            base_service_table.update()
-            .where(base_service_table.c.id == bindparam("_base_service_id"))
-            .values(
-                popularity_rank=bindparam("_popularity_rank"),
-                popularity_booking_count_30d=bindparam("_popularity_booking_count"),
-                popularity_calculated_at=bindparam("_popularity_calculated_at"),
-                updated_at=base_service_table.c.updated_at,
-            )
+        cache_rows = (
+            {
+                "id": service.id,
+                "popularity_rank": ranks.get(service.id),
+                "popularity_booking_count_30d": completed_booking_counts.get(service.id, 0),
+            }
+            for service in base_services
         )
-        await session.execute(cache_update, cache_rows)
+        await write_popularity_cache(
+            session, BaseService.__table__, cache_rows, calculated_at="popularity_calculated_at", now=now
+        )
 
 
 async def run_service_popularity_scheduler() -> None:
     interval_seconds = settings.service_popularity_check_interval_days * 24 * 60 * 60
     while True:
         try:
-            async with AsyncSessionLocal() as session:
-                refreshed = await service_popularity_service.refresh_if_due(session)
-                if refreshed:
-                    logger.info("Service popularity cache refreshed")
+            with job_iteration("service-popularity-cache-scheduler"):
+                async with AsyncSessionLocal() as session:
+                    refreshed = await service_popularity_service.refresh_if_due(session)
+                    if refreshed:
+                        logger.info("Service popularity cache refreshed")
         except asyncio.CancelledError:
             raise
         except Exception:

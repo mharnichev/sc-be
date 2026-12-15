@@ -13,6 +13,7 @@ from sqlalchemy import select, text
 
 from app.api.v1.routes import bookings as routes
 from app.api.v1.routes import repeat_booking as repeat_routes
+from app.core.config import settings
 from app.core.database import get_db_session
 from app.models.booking import BarberService, Booking, BookingServiceItem, BookingStatus, Master, MasterAvailabilityWindow
 from app.models.customer import Customer
@@ -70,6 +71,46 @@ async def scenario(database):
             "master_id": master.id, "service_ids": [service.id for service in services],
             "offer_id": offer.id,
         }
+
+
+@pytest.mark.anyio
+async def test_discovery_skips_full_page_of_longer_delays_and_limits_due_offers(database, scenario, monkeypatch):
+    slow, fast = scenario["service_ids"]
+    monkeypatch.setattr(settings, "messaging_batch_size", 1)
+    monkeypatch.setattr(settings, "repeat_booking_delay_days", 28)
+    monkeypatch.setattr(settings, "repeat_booking_service_delay_days", {fast: 2})
+    now = datetime(2026, 9, 12, 12, tzinfo=UTC)
+    async with database() as session:
+        visits = []
+        for days, services in [(10, [fast, slow]), (9, [fast]), (8, [fast])]:
+            completed = now - timedelta(days=days)
+            visit = Booking(
+                master_id=scenario["master_id"], customer_id=scenario["customer_id"],
+                service_id=fast, customer_name="Repeat", customer_phone=PHONE,
+                start_at=completed - timedelta(hours=1), end_at=completed,
+                completed_at=completed, status=BookingStatus.completed,
+                service_items=[
+                    BookingServiceItem(service_id=value, position=index, price_amount=500)
+                    for index, value in enumerate(services)
+                ],
+            )
+            session.add(visit)
+            await session.flush()
+            visits.append(visit.id)
+        await session.commit()
+
+    async with database() as session:
+        offers = select(RepeatBookingOffer.completed_booking_id).where(
+            RepeatBookingOffer.completed_booking_id.in_(visits)
+        ).order_by(RepeatBookingOffer.id)
+        assert await repeat_booking_service.discover_due(session, at=now) == 1
+        assert (await session.scalars(offers)).all() == visits[1:2]
+        assert await repeat_booking_service.discover_due(session, at=now) == 1
+        assert (await session.scalars(offers)).all() == visits[1:]
+        assert await repeat_booking_service.discover_due(session, at=now) == 0
+        monkeypatch.setattr(settings, "repeat_booking_service_delay_days", {})
+        assert await repeat_booking_service.discover_due(session, at=now + timedelta(days=19)) == 1
+        assert (await session.scalars(offers)).all() == [*visits[1:], visits[0]]
 
 
 @pytest.fixture

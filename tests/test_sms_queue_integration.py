@@ -1157,3 +1157,65 @@ async def test_waiting_high_priority_claim_cannot_be_overtaken_at_transport(data
     clock.advance(2)
     await marketing.process_one()
     assert [item['payload']['message'] for item in sms_transport.requests] == ['Urgent OTP', 'Marketing']
+
+
+@pytest.mark.anyio
+async def test_worker_hint_reads_once_without_locks_and_detects_recovery(database):
+    from sqlalchemy import event
+
+    from app.models.sms_queue import SmsQueueJob
+    from app.services.sms_queue import SmsQueueService
+
+    queue = SmsQueueService(session_factory=database)
+    engine = database.kw["bind"].sync_engine
+    statements = []
+
+    def record(_conn, _cursor, statement, *_args):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert await queue.ready_queue_stats() == (0, 0)
+        assert len(statements) == 1 and "FOR UPDATE" not in statements[0]
+        for check in (False, True):
+            statements.clear()
+            assert not await queue.has_due_work(check_projections=check)
+            assert len(statements) == 1
+            assert statements[0].startswith("SELECT") and "FOR UPDATE" not in statements[0]
+            assert "sms_account_throttles" not in statements[0]
+            assert ("projection_retry_at" in statements[0]) == check
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    clock = SimulatedClock()
+    queue = SmsQueueService(session_factory=database, clock=clock)
+    job = await queue.enqueue("send", sms_payload(1), priority=0)
+    assert await queue.has_due_work(check_projections=False)
+    async with database() as session:
+        row = await session.get(SmsQueueJob, job.id)
+        row.created_at = clock.value - timedelta(seconds=30)
+        await session.commit()
+        assert await queue.ready_queue_stats() == (1, 30)
+        row.available_at = clock.value + timedelta(minutes=2)
+        row.expires_at = clock.value + timedelta(minutes=1)
+        await session.commit()
+        assert not await queue.has_due_work(check_projections=True)
+        assert await queue.ready_queue_stats() == (0, 0)
+        clock.advance(60)
+        assert await queue.ready_queue_stats() == (0, 0)
+        assert await queue.has_due_work(check_projections=False)
+        row.status = "dispatching"
+        row.lease_expires_at = clock.value + timedelta(seconds=10)
+        await session.commit()
+        assert not await queue.has_due_work(check_projections=True)
+        clock.advance(10)
+        assert await queue.has_due_work(check_projections=False)
+        row.status = "accepted"
+        row.projection_retry_at = clock.value + timedelta(seconds=30)
+        await session.commit()
+        assert not await queue.has_due_work(check_projections=True)
+        clock.advance(30)
+        assert not await queue.has_due_work(check_projections=False)
+        assert await queue.has_due_work(check_projections=True)
+        assert await queue.process_one()
+        assert not await queue.has_due_work(check_projections=True)

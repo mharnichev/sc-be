@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import ExitStack, suppress
+from threading import Lock
 from time import perf_counter
 
 from prometheus_client import CollectorRegistry, Gauge, Histogram, start_http_server
@@ -12,6 +13,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.job_metrics import collect_jobs, count_job_query, create_job_metrics, current_job_name
 from app.core.tracing import RequestTrace, current, job, monitor_loop, query_id, record_sql
 
 logger = logging.getLogger(__name__)
@@ -30,6 +32,7 @@ class ApiMetrics:
         self.port = port
         self.engines = engines
         self.registry = CollectorRegistry()
+        self.jobs = create_job_metrics(self.registry)
         self.lag = Histogram("soulcuts_event_loop_lag_seconds", "Delay beyond scheduled wakeup",
                              registry=self.registry)
         self.acquire = Histogram("soulcuts_db_request_acquire_seconds", "Total pool acquisition per request",
@@ -43,6 +46,15 @@ class ApiMetrics:
             "soulcuts_db_query_duration_seconds", "SQLAlchemy cursor execution time",
             ("pool", "outcome"), registry=self.registry,
             buckets=(.0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10),
+        )
+        self.busy_by_job = Gauge(
+            "soulcuts_db_connections_checked_out_by_job", "Connections held by checkout owner",
+            ("pool", "job"), registry=self.registry,
+        )
+        self.hold = Histogram(
+            "soulcuts_db_connection_hold_seconds", "Seconds from pool checkout to return, invalidation or detach",
+            ("pool", "job"), registry=self.registry,
+            buckets=(.001, .005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60, 120, 300, 600),
         )
         busy = Gauge("soulcuts_db_connections_checked_out", "Connections held by API",
                      ("pool",), registry=self.registry)
@@ -61,7 +73,38 @@ class ApiMetrics:
             if lease and (held := perf_counter() - lease[0]) >= .5:
                 logger.warning("connection_held pool=%s ms=%.1f job=%s", name, held * 1000, lease[1])
 
+        # A cancellation may return a connection from a different task. Attribute
+        # both metrics to the owner at checkout, even when checkin has no DBAPI connection.
+        active: dict[int, tuple[str, float]] = {}
+        lock = Lock()
+
+        def job_checkout(dbapi_connection, connection_record, connection_proxy):
+            job = current_job_name() or "other"
+            with lock:
+                key = id(connection_record)
+                if key not in active:
+                    active[key] = (job, perf_counter())
+                    self.busy_by_job.labels(name, job).inc()
+
+        def release(dbapi_connection, connection_record, exception=None):
+            with lock:
+                # Hard invalidation can be followed by a second checkin event.
+                held = active.pop(id(connection_record), None)
+                if held is not None:
+                    job, started = held
+                    self.busy_by_job.labels(name, job).dec()
+                    self.hold.labels(name, job).observe(perf_counter() - started)
+
+        @stack.callback
+        def clear_active():
+            # The listener lifetime may end before a checkout does.
+            with lock:
+                for job, _ in active.values():
+                    self.busy_by_job.labels(name, job).dec()
+                active.clear()
+
         def before(conn, cursor, statement, parameters, context, executemany):
+            count_job_query()
             context._soulcuts_start = perf_counter()
 
         def after(conn, cursor, statement, parameters, context, executemany):
@@ -80,7 +123,8 @@ class ApiMetrics:
 
         for hook, callback in (("checkout", checkout), ("checkin", checkin),
                                ("before_cursor_execute", before), ("after_cursor_execute", after),
-                               ("handle_error", error)):
+                               ("handle_error", error), ("checkout", job_checkout), ("checkin", release),
+                               ("invalidate", release), ("detach", release)):
             event.listen(engine.sync_engine, hook, callback)
             stack.callback(event.remove, engine.sync_engine, hook, callback)
 
@@ -88,6 +132,8 @@ class ApiMetrics:
         if scope["type"] == "lifespan":
             with ExitStack() as stack:
                 try:
+                    if self.port is not None:
+                        stack.enter_context(collect_jobs(self.jobs))
                     for name, engine in self.engines.items():
                         self._listen(stack, name, engine)
                     server = None

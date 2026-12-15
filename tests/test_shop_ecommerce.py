@@ -22,6 +22,7 @@ from app.schemas.order import OrderCreate
 from app.services.catalog_visibility import CatalogVisibility, VisibilityState
 from app.services.product_popularity import (
     PopularitySignals,
+    _percentile_ranks,
     build_visitor_hash,
     calculate_popularity_results,
     is_refresh_due,
@@ -295,6 +296,15 @@ def test_product_volume_variant_response_includes_unavailable_options() -> None:
     assert variants[0].is_available is True
     assert variants[0].price == Decimal("90.00")
     assert variants[1].is_available is False
+
+
+def test_product_percentiles_average_ties_across_positions() -> None:
+    assert _percentile_ranks({3: 2, 1: 0, 5: 8, 4: 2, 2: 0}) == {
+        1: Decimal("0.125"), 2: Decimal("0.125"),
+        3: Decimal("0.625"), 4: Decimal("0.625"), 5: Decimal("1"),
+    }
+    assert _percentile_ranks({1: 0, 2: 0}) == {1: Decimal("0"), 2: Decimal("0")}
+    assert _percentile_ranks({1: 1}) == {1: Decimal("1")}
 
 
 def test_product_top_score_prioritizes_sales_and_limits_badges() -> None:

@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.job_metrics import job_iteration, record_items, record_poll
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.booking import Booking
@@ -24,6 +25,7 @@ from app.models.messaging import (
     MessagePurpose,
     MessageRecipient,
 )
+from app.models.sms_queue import SmsQueueJob
 from app.models.waitlist import WaitlistRequest
 from app.services.booking_sms_notifications import (
     BOOKING_CANCEL_URL_VARIABLE,
@@ -35,7 +37,7 @@ from app.services.booking_sms_notifications import (
 from app.services.customer_activity import customer_activity_service
 from app.services.messaging import MessagingService
 from app.services.sms import SmsService
-from app.services.sms_queue import use_sms_context
+from app.services.sms_queue import SmsQueueService, use_sms_context
 
 
 logger = logging.getLogger(__name__)
@@ -142,11 +144,24 @@ class CustomerActivityNotificationService:
             return await self._dispatch(recipient)
 
     async def dispatch_due_waitlist_created(self, limit: int = 50) -> int:
+        now = datetime.now(UTC)
+        # Already queued sends belong to the SMS worker. Retry outstanding
+        # projections only after new work so a failing callback cannot block it.
+        order = [MessageRecipient.id]
+        eligible = True
+        if settings.sms_provider == "smsclub":
+            order.insert(0, MessageRecipient.sms_queue_job_id.is_not(None))
+            eligible = or_(
+                MessageRecipient.sms_queue_job_id.is_(None),
+                SmsQueueService._pending_projection(now).where(
+                    SmsQueueJob.id == MessageRecipient.sms_queue_job_id
+                ).exists(),
+            )
         async with AsyncSessionLocal() as session:
             rows = list(
                 (
                     await session.execute(
-                        select(MessageRecipient.id)
+                        select(MessageRecipient.id, MessageRecipient.customer_id)
                         .join(Campaign)
                         .where(
                             or_(
@@ -167,14 +182,43 @@ class CustomerActivityNotificationService:
                                 ),
                             ),
                             MessageRecipient.status == MessageDeliveryStatus.pending,
-                            or_(MessageRecipient.scheduled_at.is_(None), MessageRecipient.scheduled_at <= datetime.now(UTC)),
-                            or_(MessageRecipient.next_retry_at.is_(None), MessageRecipient.next_retry_at <= datetime.now(UTC)),
+                            or_(MessageRecipient.appointment_id.is_not(None),
+                                MessageRecipient.waitlist_request_id.is_not(None)),
+                            eligible,
+                            or_(MessageRecipient.scheduled_at.is_(None), MessageRecipient.scheduled_at <= now),
+                            or_(MessageRecipient.next_retry_at.is_(None), MessageRecipient.next_retry_at <= now),
                         )
+                        .order_by(*order)
                         .limit(limit)
                     )
-                ).scalars()
+                )
             )
-        return sum([await self._dispatch(item) for item in rows])
+        record_poll(bool(rows))
+        record_items("selected", len(rows))
+        by_customer: dict[int, list[int]] = {}
+        for recipient_id, customer_id in rows:
+            by_customer.setdefault(customer_id, []).append(recipient_id)
+
+        # Each worker takes a whole customer before yielding.
+        groups = iter(by_customer.values())
+
+        async def worker() -> int:
+            sent = 0
+            for group in groups:
+                for recipient_id in group:
+                    sent += await self._dispatch(recipient_id)
+            return sent
+
+        if len(by_customer) < 2:
+            return await worker()
+        workers = [asyncio.create_task(worker()) for _ in range(2)]
+        try:
+            return sum(await asyncio.gather(*workers))
+        except BaseException:
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
 
     async def _campaign(self, session: AsyncSession, location_key: str) -> Campaign | None:
         return (
@@ -353,13 +397,18 @@ class CustomerActivityNotificationService:
                 await session.commit()
                 return False
             if settings.sms_provider == "smsclub":
-                existing_job = await self.sms_service._get_queue().find_by_key(f"recipient:{recipient.id}:sms")
+                queue = self.sms_service._get_queue()
+                existing_job = (await session.execute(
+                    select(SmsQueueJob.id, SmsQueueJob.status).where(
+                        SmsQueueJob.idempotency_key == queue.idempotency_key(f"recipient:{recipient.id}:sms")
+                    )
+                )).one_or_none()
                 if existing_job is not None:
                     # Preserve the access token in the original durable payload.
                     # Retrying must not mint a token that revokes the queued link.
                     recipient.sms_queue_job_id = existing_job.id
                     await session.commit()
-                    await self.sms_service._get_queue()._project(existing_job.id)
+                    await queue._project(existing_job.id)
                     return existing_job.status in {"accepted", "delivered"}
             source = (
                 "booking_reminder"
@@ -476,7 +525,9 @@ async def run_customer_activity_notification_scheduler() -> None:
     """Delivers waitlist-created notifications deferred by quiet hours."""
     while True:
         try:
-            await customer_activity_notification_service.dispatch_due_waitlist_created()
+            with job_iteration("customer-activity-notification-scheduler"):
+                sent = await customer_activity_notification_service.dispatch_due_waitlist_created()
+                record_items("dispatched", sent)
         except Exception:
             logger.exception("Customer activity notification scheduler failed")
         await asyncio.sleep(60)

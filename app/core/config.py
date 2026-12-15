@@ -266,7 +266,7 @@ class Settings(BaseSettings):
         default=date(2026, 10, 11), alias="BOOKING_AUTO_COMPLETION_STARTS_ON",
     )
     booking_auto_completion_interval_seconds: int = Field(
-        default=60, ge=10, le=3600, alias="BOOKING_AUTO_COMPLETION_INTERVAL_SECONDS",
+        default=3600, ge=10, le=3600, alias="BOOKING_AUTO_COMPLETION_INTERVAL_SECONDS",
     )
     booking_sms_reminders_enabled: bool = Field(default=False, alias="BOOKING_SMS_REMINDERS_ENABLED")
     booking_sms_two_hour_reminders_enabled: bool = Field(default=True, alias="BOOKING_SMS_TWO_HOUR_REMINDERS_ENABLED")

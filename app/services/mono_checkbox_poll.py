@@ -3,6 +3,7 @@
 The scheduler uses the original operator's current permissions. Provider requests
 are GET-only; existing ledgers own locking, provenance and idempotency.
 """
+from app.core.job_metrics import job_iteration
 from app.core import error_reporting
 from app.models.pos import POSCheckoutIntent
 from app.schemas.pos import RevisionCommand
@@ -14,8 +15,12 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import select, text
+from sqlalchemy.orm import joinedload, raiseload, selectinload
 
 from app.core.config import settings
+from app.core.poll_lease import poll_lease
+from app.models.order import Order
+from app.models.shop_payments import ShopPaymentEvidence
 from app.schemas.shop_mono_checkbox import RefreshReceiptCommand
 from app.schemas.shop_payments import VerifyInvoiceCommand
 from app.services import shop_payments as payments, shop_sales as sales, shop_mono_checkbox as direct, master_mono, sales_access
@@ -24,8 +29,23 @@ from app.services import master_mono_refunds, order_archive_payments, pos
 logger = logging.getLogger(__name__)
 
 
+async def _payment_order(session, order_id):
+    # Only the evidence used by canonical_payment. The commands reload the
+    # complete order, permissions and revision before acting on this snapshot.
+    order = (await session.scalars(select(Order).where(Order.id == order_id).options(
+        raiseload("*"),
+        joinedload(Order.shop_payment_intent),
+        joinedload(Order.shop_payment_confirmation),
+        joinedload(Order.shop_payment_evidence).joinedload(ShopPaymentEvidence.correction),
+        selectinload(Order.payments),
+    ).execution_options(populate_existing=True))).one_or_none()
+    if order is None:
+        raise HTTPException(404, "Order not found")
+    return order
+
+
 async def poll_once(session_factory):
-    """One bounded provider batch, serialized across processes with a transaction lease."""
+    """One bounded provider batch, serialized across processes with a session lease."""
     if not settings.mono_checkbox_auto_enabled:
         return {"checked": 0, "blocked": 0}
     provider = payments.gateway()
@@ -38,10 +58,11 @@ async def poll_once(session_factory):
     if not shop_available and not master_available:
         return {"checked": 0, "blocked": 0}
     checked = blocked = 0
-    async with session_factory() as lease:
-        if (shop_available and provider.test_only) or (master_available and master_provider.test_only):
-            await sales.require_test_database(lease, "mono_auto_test_unsafe")
-        if not await lease.scalar(text("SELECT pg_try_advisory_xact_lock(1396919372, 13)")):
+    if (shop_available and provider.test_only) or (master_available and master_provider.test_only):
+        async with session_factory() as check:
+            await sales.require_test_database(check, "mono_auto_test_unsafe")
+    async with poll_lease(session_factory, 1396919372, 13) as lease:
+        if lease is None:
             return {"checked": 0, "blocked": 0}
         now = datetime.now(UTC)
         cutoff = now - timedelta(seconds=settings.mono_checkbox_poll_seconds)
@@ -82,16 +103,25 @@ async def poll_once(session_factory):
                    COALESCE(p.last_attempt_at,i.created_at),i.kind,i.order_id LIMIT :limit
         """), {"cutoff":cutoff, "archive_cutoff":archive_cutoff, "limit":settings.mono_checkbox_poll_batch_size,
             "shop_available":shop_available, "master_available":master_available})).mappings().all()
+        await lease.commit()
         for row in candidates:
+            if lease.bind.invalidated:
+                raise RuntimeError("Provider poll lease lost")
             attempted_at = datetime.now(UTC)
             telemetry_token = error_reporting.poll_context.set(True)
             try:
-                async with session_factory() as session:
+                # The candidate read is committed. Reuse the pinned connection
+                # sequentially, with a fresh identity map and transaction per order.
+                async with session_factory(bind=lease.bind) as session:
                     actor = await sales_access.load_active_poller_operator(session, row["operator_id"])
                     if row['kind'] == 'master_refund':
                         await master_mono_refunds.reconcile(session, actor, row['order_id'])
                     elif row['kind'] == 'master':
-                        order = await sales.load_order(session, row['order_id'])
+                        order = (await session.execute(
+                            select(Order.id, Order.status, Order.revision).where(Order.id == row['order_id'])
+                        )).one_or_none()
+                        if order is None:
+                            raise HTTPException(404, "Order not found")
                         if order.status.value == "cancelled":
                             await master_mono.refresh_archived(session, actor, order.id)
                             checked += 1
@@ -108,8 +138,11 @@ async def poll_once(session_factory):
                                 await pos.close_checkout(session, actor, root.id,
                                     RevisionCommand(expected_revision=refreshed.revision), str(uuid4()))
                     else:
-                        order = await sales.load_order(session, row['order_id'])
+                        order = await _payment_order(session, row['order_id'])
                         if order.status.value == "cancelled":
+                            # Archived reconciliation also checks fiscal conflicts
+                            # outside the narrow payment evidence snapshot.
+                            order = await sales.load_order(session, order.id)
                             await order_archive_payments.refresh(session, actor, order)
                             checked += 1
                             continue
@@ -123,7 +156,7 @@ async def poll_once(session_factory):
                             if not result.payment:
                                 checked += 1
                                 continue
-                            order = await sales.load_order(session, order.id)
+                            order = await _payment_order(session, order.id)
                             binding = order.shop_payment_intent
                         await direct.refresh(session, actor, order.id, RefreshReceiptCommand(
                             expected_revision=order.revision, expected_profile_id=binding.profile_id,
@@ -133,6 +166,9 @@ async def poll_once(session_factory):
                 # Current permissions, profile pins and revisions fail closed.
                 blocked += 1
             except Exception as error:
+                if lease.bind.invalidated:
+                    # Reconnecting would continue the batch without its lock.
+                    raise
                 if not getattr(error, "_technical_reported", False):
                     error_reporting.report("poll", "poll_failed", order_id=row["order_id"], repeated=True)
                 # Do not log tokens, provider payloads or bank error bodies.
@@ -140,11 +176,12 @@ async def poll_once(session_factory):
                 logger.warning("mono_checkbox_poll_failed order_id=%s", row['order_id'])
             finally:
                 error_reporting.poll_context.reset(telemetry_token)
-                await lease.execute(text("""INSERT INTO mono_checkbox_poll_state(kind,order_id,last_attempt_at)
-                    VALUES(:kind,:order_id,:now) ON CONFLICT(kind,order_id)
-                    DO UPDATE SET last_attempt_at=EXCLUDED.last_attempt_at"""),
-                    {"kind":row['kind'],"order_id":row['order_id'],"now":attempted_at})
-        await lease.commit()
+                if not lease.bind.invalidated:
+                    await lease.execute(text("""INSERT INTO mono_checkbox_poll_state(kind,order_id,last_attempt_at)
+                        VALUES(:kind,:order_id,:now) ON CONFLICT(kind,order_id)
+                        DO UPDATE SET last_attempt_at=EXCLUDED.last_attempt_at"""),
+                        {"kind":row['kind'],"order_id":row['order_id'],"now":attempted_at})
+                    await lease.commit()
     return {"checked": checked, "blocked": blocked}
 
 
@@ -152,7 +189,8 @@ async def run_mono_checkbox_scheduler():
     from app.core.database import AsyncSessionLocal
     while True:
         try:
-            await poll_once(AsyncSessionLocal)
+            with job_iteration("mono-checkbox-payment-receipt-scheduler"):
+                await poll_once(AsyncSessionLocal)
         except asyncio.CancelledError:
             raise
         except Exception:

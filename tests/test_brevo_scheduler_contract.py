@@ -6,12 +6,87 @@ import pytest
 
 from app import main
 from app.services import brevo_scheduler
+from app.services.brevo import BrevoContactSyncService
 from tests.test_lifespan_scheduler_contract import (
     FLAGS, anyio_backend, schedulers, shutdown_trace, startup_trace,
 )
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+def sync_service(monkeypatch):
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def execute(self, statement):
+            sql = str(statement.compile(compile_kwargs={"literal_binds": True}))
+            size = int(sql.rsplit("LIMIT ", 1)[1])
+            return SimpleNamespace(all=lambda: [(i, f"{i}@example.test") for i in range(size)])
+
+    service = BrevoContactSyncService(session_factory=Session)
+    monkeypatch.setattr(service, "is_configured", lambda: True)
+    return service
+
+
+@pytest.mark.parametrize("limit,expected", [(0, 0), (1, 1), (5, 5), (100, 20)])
+async def test_pending_contacts_bound_parallelism_and_isolate_errors(sync_service, monkeypatch, limit, expected):
+    calls = []
+    active = peak = 0
+
+    async def sync(subscription_id, *, wait_for_lock, email_hint):
+        assert email_hint == f"{subscription_id}@example.test"
+        nonlocal active, peak
+        calls.append((subscription_id, wait_for_lock))
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        if subscription_id == 2:
+            raise RuntimeError("synthetic contact failure")
+        return subscription_id != 1  # busy contact
+
+    monkeypatch.setattr(sync_service, "_sync_subscription", sync)
+    processed = await sync_service.sync_pending(limit)
+    assert sorted(calls) == [(contact, False) for contact in range(expected)]
+    assert processed == len(set(range(expected)) - {1, 2})
+    assert peak == min(2, expected)
+
+
+@pytest.mark.parametrize("cancel_worker", [False, True])
+async def test_pending_contacts_drain_on_cancellation(sync_service, monkeypatch, cancel_worker):
+    started = []
+    finished = []
+    ready = asyncio.Event()
+
+    async def sync(subscription_id, *, wait_for_lock, email_hint):
+        assert email_hint == f"{subscription_id}@example.test"
+        started.append(subscription_id)
+        if len(started) == 2:
+            ready.set()
+        try:
+            if cancel_worker and subscription_id == 0:
+                await ready.wait()
+                raise asyncio.CancelledError
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            finished.append(subscription_id)
+
+    monkeypatch.setattr(sync_service, "_sync_subscription", sync)
+    async with asyncio.timeout(2):
+        task = asyncio.create_task(sync_service.sync_pending())
+        await ready.wait()
+        if not cancel_worker:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert sorted(started) == sorted(finished) == [0, 1]
 
 
 @pytest.mark.parametrize("configured,first_failure", [(False, False), (True, False), (True, True)])

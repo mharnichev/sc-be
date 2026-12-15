@@ -338,6 +338,32 @@ async def sync_job(database, subscription_id):
         return await session.get(BlogBrevoSyncJob, subscription_id)
 
 
+async def test_pending_contact_rechecks_email_after_batch_selection(database, monkeypatch):
+    contact = SyntheticContact("new@example.test")
+    service = install_provider(database, monkeypatch, contact)
+    subscription_id, _, _ = await seed_subscribed(database, "old@example.test")
+    async with database() as session:
+        session.add(BlogBrevoSyncJob(subscription_id=subscription_id, next_attempt_at=datetime.now(UTC)))
+        await session.commit()
+
+    original = service._sync_subscription
+
+    async def change_address(*args, **kwargs):
+        async with database() as session:
+            row = await session.get(BlogSubscription, subscription_id)
+            row.email = contact.email
+            await session.commit()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_sync_subscription", change_address)
+    assert await service.sync_pending() == 0
+    assert contact.calls == []
+    assert (await sync_job(database, subscription_id)).attempts == 0
+    monkeypatch.setattr(service, "_sync_subscription", original)
+    assert await service.sync_pending() == 1
+    assert len(contact.calls) == 1 and contact.calls[0]["completed"]
+
+
 async def test_failed_intent_retries_latest_committed_state_once_after_restart(database, monkeypatch):
     email = "synthetic-retry-latest@example.test"
     contact = SyntheticContact(email, fail=True)

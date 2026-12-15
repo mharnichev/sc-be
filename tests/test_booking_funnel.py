@@ -916,6 +916,22 @@ class StubAggregateService(BookingFunnelService):
 
 
 @pytest.mark.anyio
+async def test_weekly_digest_only_reads_summary_metrics_and_late_outcomes():
+    session = RecordingSession([
+        FakeResult(scalar=None),
+        FakeResult(rows=[(0,) * 17]),
+        FakeResult(rows=[(0,) * 8]),
+        FakeResult(rows=[(0,) * 6]),
+    ])
+    result = await BookingFunnelService(thresholds()).generate_latest_completed_week(
+        session, now=datetime(2026, 7, 22, 12, tzinfo=KYIV_TZ),
+    )
+    assert result.digest.data_status == "empty"
+    assert not session.results
+    assert len(session.statements) == 4
+
+
+@pytest.mark.anyio
 async def test_weekly_digest_persists_recommendation_and_completed_kyiv_week() -> None:
     aggregate = build_funnel_aggregate(
         funnel_counts(

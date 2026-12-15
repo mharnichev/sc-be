@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.job_metrics import job_iteration
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.booking import Booking, BookingServiceItem, BookingStatus
@@ -28,12 +29,17 @@ def completion_bounds(now: datetime, starts_on: date) -> tuple[datetime, datetim
 
 
 async def complete_closed_workday_bookings(session: AsyncSession, *, now: datetime | None = None) -> int:
+    completed, _ = await _completion_pass(session, now=now)
+    return completed
+
+
+async def _completion_pass(session: AsyncSession, *, now: datetime | None = None) -> tuple[int, bool]:
     if not settings.booking_auto_completion_enabled:
-        return 0
+        return 0, False
     at = now or datetime.now(KYIV_TZ)
     lower, cutoff = completion_bounds(at, settings.booking_auto_completion_starts_on)
     if cutoff < lower:
-        return 0
+        return 0, False
     criteria = (
         Booking.status == BookingStatus.confirmed,
         Booking.start_at >= lower,
@@ -72,18 +78,33 @@ async def complete_closed_workday_bookings(session: AsyncSession, *, now: dateti
         except Exception:
             await session.rollback()
             logger.exception("Automatic completion failed for booking %s", booking_id)
-    return completed
+    return completed, completed < len(ids)
+
+
+def next_completion_delay(started: datetime, finished: datetime, retry: bool) -> float:
+    local = started.astimezone(KYIV_TZ)
+    closing = datetime.combine(local.date(), WORK_END, tzinfo=KYIV_TZ)
+    if local >= closing:
+        closing += timedelta(days=1)
+    interval = settings.booking_auto_completion_interval_seconds
+    if retry:
+        interval = min(interval, 60)
+    # A pass spanning closing time must immediately revisit the new workday.
+    return min(interval, max(0.0, closing.timestamp() - finished.timestamp()))
 
 
 async def run_booking_completion_scheduler() -> None:
     while True:
+        started = datetime.now(KYIV_TZ)
+        retry = True
         try:
-            async with AsyncSessionLocal() as session:
-                completed = await complete_closed_workday_bookings(session)
-                if completed:
-                    logger.info("Automatically completed %s bookings", completed)
+            with job_iteration("booking-auto-completion-scheduler"):
+                async with AsyncSessionLocal() as session:
+                    completed, retry = await _completion_pass(session, now=started)
+                    if completed:
+                        logger.info("Automatically completed %s bookings", completed)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Booking completion scheduler iteration failed")
-        await asyncio.sleep(settings.booking_auto_completion_interval_seconds)
+        await asyncio.sleep(next_completion_delay(started, datetime.now(KYIV_TZ), retry))

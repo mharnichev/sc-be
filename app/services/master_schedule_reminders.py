@@ -8,11 +8,12 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import String, and_, case, cast, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, joinedload
 
+from app.core.job_metrics import job_iteration
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.booking import Master, MasterAvailabilityWindow, MasterTimeBlock
@@ -30,6 +31,7 @@ from app.services.messaging import MessagingService, TelegramMessageProvider
 
 logger = logging.getLogger(__name__)
 _SCHEDULER_LOCK_ID = 1_397_966_937
+_RECOVERY_BATCH_SIZE = 100
 
 DEFAULT_TEMPLATE = (
     "Привіт, {master_name}! Нагадуємо відкрити робочий час на {month_name}. "
@@ -344,7 +346,7 @@ class MasterScheduleReminderService:
         return (
             await session.execute(
                 select(Campaign)
-                .options(selectinload(Campaign.template))
+                .options(joinedload(Campaign.template))
                 .where(
                     Campaign.type == CampaignType.master_schedule_reminder,
                     Campaign.status == CampaignStatus.active,
@@ -411,11 +413,13 @@ class MasterScheduleReminderService:
                             MasterScheduleReminder.master_id == master.id,
                             MasterScheduleReminder.target_month == initial_month))).scalar_one()
                     records_by_key[key] = record
-                record = (await session.execute(select(MasterScheduleReminder).where(
-                    MasterScheduleReminder.id == record.id).with_for_update()
-                    .execution_options(populate_existing=True))).scalar_one()
+                record = await self._lock_reminder(session, record.id)
+                if record is None:
+                    continue
                 attempt_key = f"master-schedule:{campaign.id}:{master.id}:{initial_month.isoformat()}:initial"
                 attempt = await session.get(TelegramDeliveryAttempt, attempt_key)
+                if record.initial_sent_at is None and attempt is not None and attempt.state == "accepted":
+                    self._apply_accepted(record, "initial", attempt)
                 if record.initial_sent_at is not None or (attempt is not None and attempt.state in {"attempting", "ambiguous"}):
                     await session.commit()
                     continue
@@ -457,11 +461,13 @@ class MasterScheduleReminderService:
                     or int(record.follow_up_attempts or 0) >= settings.messaging_max_retry_attempts
                 ):
                     continue
-                record = (await session.execute(select(MasterScheduleReminder).where(
-                    MasterScheduleReminder.id == record.id).with_for_update()
-                    .execution_options(populate_existing=True))).scalar_one()
+                record = await self._lock_reminder(session, record.id)
+                if record is None:
+                    continue
                 attempt_key = f"master-schedule:{campaign.id}:{master.id}:{follow_up_month.isoformat()}:follow-up"
                 attempt = await session.get(TelegramDeliveryAttempt, attempt_key)
+                if record.follow_up_sent_at is None and attempt is not None and attempt.state == "accepted":
+                    self._apply_accepted(record, "follow_up", attempt)
                 if record.follow_up_sent_at is not None or (attempt is not None and attempt.state in {"attempting", "ambiguous"}):
                     await session.commit()
                     continue
@@ -500,24 +506,81 @@ class MasterScheduleReminderService:
         await session.commit()
         return sent
 
+    @staticmethod
+    async def _lock_reminder(session: AsyncSession, record_id: int) -> MasterScheduleReminder | None:
+        # Do not wait again on a busy row skipped during recovery.
+        return (await session.execute(select(MasterScheduleReminder).where(
+            MasterScheduleReminder.id == record_id).with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True))).scalar_one_or_none()
+
+    @staticmethod
+    def _apply_accepted(record: MasterScheduleReminder, prefix: str, attempt) -> None:
+        setattr(record, f"{prefix}_sent_at", attempt.completed_at or attempt.started_at)
+        setattr(record, f"{prefix}_channel", MessageChannel.telegram)
+        setattr(record, f"{prefix}_provider_message_id", attempt.provider_message_id)
+        record.last_error = None
+
     async def _reconcile_accepted(self, session: AsyncSession) -> None:
-        records = (await session.execute(select(MasterScheduleReminder).where(
-            or_(and_(MasterScheduleReminder.initial_attempts > 0, MasterScheduleReminder.initial_sent_at.is_(None)),
-                and_(MasterScheduleReminder.follow_up_attempts > 0, MasterScheduleReminder.follow_up_sent_at.is_(None))),
-        ).with_for_update().execution_options(populate_existing=True))).scalars().all()
-        for record in records:
-            for stage, prefix in (("initial", "initial"), ("follow-up", "follow_up")):
-                if getattr(record, f"{prefix}_sent_at") is not None:
-                    continue
-                attempt = await session.get(TelegramDeliveryAttempt,
-                    f"master-schedule:{record.campaign_id}:{record.master_id}:{record.target_month.isoformat()}:{stage}")
-                if attempt is None or attempt.state != "accepted":
-                    continue
-                setattr(record, f"{prefix}_sent_at", attempt.completed_at or attempt.started_at)
-                setattr(record, f"{prefix}_channel", MessageChannel.telegram)
-                setattr(record, f"{prefix}_provider_message_id", attempt.provider_message_id)
-                record.last_error = None
+        reminder = MasterScheduleReminder
+        initial = aliased(TelegramDeliveryAttempt)
+        follow_up = aliased(TelegramDeliveryAttempt)
+        # Match the same keys as dispatch. Two indexed joins keep one row per
+        # reminder even when both outcomes are available. Never read message bodies.
+        key = (
+            "master-schedule:" + reminder.campaign_id.cast(String) + ":"
+            + reminder.master_id.cast(String) + ":" + func.to_char(reminder.target_month, "YYYY-MM-DD") + ":"
+        )
+        query = (
+            select(
+                reminder.id,
+                initial.provider_message_id.label("first_id"),
+                func.coalesce(initial.completed_at, initial.started_at).label("first_at"),
+                follow_up.provider_message_id.label("second_id"),
+                func.coalesce(follow_up.completed_at, follow_up.started_at).label("second_at"),
+            )
+            .outerjoin(initial, and_(
+                reminder.initial_sent_at.is_(None), initial.key == key + "initial", initial.state == "accepted",
+            ))
+            .outerjoin(follow_up, and_(
+                reminder.follow_up_sent_at.is_(None), follow_up.key == key + "follow-up", follow_up.state == "accepted",
+            ))
+            .where(
+                or_(initial.key.is_not(None), follow_up.key.is_not(None)),
+                or_(and_(reminder.initial_attempts > 0, reminder.initial_sent_at.is_(None)),
+                    and_(reminder.follow_up_attempts > 0, reminder.follow_up_sent_at.is_(None))),
+            )
+            .order_by(reminder.id).limit(_RECOVERY_BATCH_SIZE)
+            .with_for_update(of=reminder, skip_locked=True)
+        )
+        last_id = None
+        while True:
+            # Lock and update a page in one statement. Busy rows can wait
+            # until the next run; completed pages survive cancellation.
+            stmt = query if last_id is None else query.where(reminder.id > last_id)
+            page = stmt.cte("accepted")
+            changes = {"last_error": None}
+            for stage, sent_at, message_id in (
+                ("initial", page.c.first_at, page.c.first_id),
+                ("follow_up", page.c.second_at, page.c.second_id),
+            ):
+                channel = getattr(reminder, f"{stage}_channel")
+                changes[f"{stage}_sent_at"] = func.coalesce(sent_at, getattr(reminder, f"{stage}_sent_at"))
+                changes[f"{stage}_provider_message_id"] = case(
+                    (sent_at.is_not(None), message_id), else_=getattr(reminder, f"{stage}_provider_message_id"),
+                )
+                changes[f"{stage}_channel"] = case(
+                    (sent_at.is_not(None), cast(MessageChannel.telegram.value, channel.type)), else_=channel,
+                )
+            records = (await session.execute(
+                update(reminder).where(reminder.id == page.c.id).values(**changes).returning(reminder)
+                .execution_options(synchronize_session=False, populate_existing=True)
+            )).scalars().all()
+            if not records:
+                return
+            last_id = max(record.id for record in records)
             await session.commit()
+            if len(records) < _RECOVERY_BATCH_SIZE:
+                return
 
 
 master_schedule_reminder_service = MasterScheduleReminderService()
@@ -536,9 +599,10 @@ async def _try_scheduler_lock(session: AsyncSession) -> bool:
 async def run_master_schedule_reminder_scheduler() -> None:
     while True:
         try:
-            async with AsyncSessionLocal() as session:
-                if await _try_scheduler_lock(session):
-                    await master_schedule_reminder_service.process_due(session)
+            with job_iteration("master-schedule-reminder-scheduler"):
+                async with AsyncSessionLocal() as session:
+                    if await _try_scheduler_lock(session):
+                        await master_schedule_reminder_service.process_due(session)
         except asyncio.CancelledError:
             raise
         except Exception:

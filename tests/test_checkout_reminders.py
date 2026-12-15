@@ -23,6 +23,7 @@ from app.models.messaging import ClientCommunicationPreference, ConsentStatus
 from app.models.order import Order
 from app.models.product import Product
 from app.models.shop import CustomerCartItem
+from app.models.shop_ingress_limits import ShopIngressAdmission
 from app.schemas.checkout_reminder import CheckoutReminderCheckpoint
 from app.schemas.order import OrderCreate
 from app.services import checkout_reminders as service
@@ -270,7 +271,7 @@ def test_disabled_and_key_validation(monkeypatch):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("locale", ["uk", "en"])
-async def test_happy_path_one_send_recovery_is_read_only(database, renderer, locale):
+async def test_happy_path_one_send_recovery_is_read_only(database, renderer, locale, monkeypatch):
     product_id, _ = await seed(database)
     key = await request_reminder(database, product_id, locale=locale)
     original = await record(database)
@@ -281,7 +282,12 @@ async def test_happy_path_one_send_recovery_is_read_only(database, renderer, loc
     assert await service.process_due(session_factory=database, provider=service.FakeCheckoutReminderProvider(), dry_run=False) == 0
     await due(database)
     provider = service.FakeCheckoutReminderProvider()
-    assert await service.process_due(session_factory=database, provider=provider, dry_run=False) == 1
+    with monkeypatch.context() as patch:
+        def unexpected_response(*args, **kwargs):
+            pytest.fail("Email delivery must not assemble a recovery page response")
+
+        patch.setattr(service, "build_shop_product_response", unexpected_response)
+        assert await service.process_due(session_factory=database, provider=provider, dry_run=False) == 1
     assert await service.process_due(session_factory=database, provider=provider, dry_run=False) == 0
     assert len(provider.messages) == 1
     row = await record(database)
@@ -421,6 +427,24 @@ async def test_recovery_revalidates_price_variant_stock_and_isolated_account(dat
     async with database() as session:
         result = await service.recover(session, token, owner)
         assert result["items"] == [] and result["changes"] == [f"unavailable:{product_id}"]
+
+
+@pytest.mark.anyio
+async def test_purge_respects_independent_admission_windows(database):
+    now = datetime.now(UTC)
+    window = settings.source_limit_window_seconds
+    events = [("reminder", window), ("reminder", window - 1),
+              ("reminder_email", 86400), ("reminder_email", 86399), ("checkout", 86401)]
+    async with database() as session:
+        session.add_all([
+            ShopIngressAdmission(source_key=f"{i:064x}", action=action, admitted_at=now - timedelta(seconds=age))
+            for i, (action, age) in enumerate(events, 1)
+        ])
+        await session.commit()
+        await service.purge(session, now=now)
+    async with database() as session:
+        retained = set(await session.scalars(select(ShopIngressAdmission.source_key)))
+        assert retained == {f"{i:064x}" for i in (2, 4, 5)}
 
 
 @pytest.mark.anyio
@@ -1164,3 +1188,55 @@ async def test_cancel_after_durable_reservation_blocks_final_dispatch(database, 
         with pytest.raises(HTTPException) as error:
             await service.checkpoint(session, key, payload(product_id), revision=3)
         assert error.value.status_code == 409
+
+
+@pytest.mark.anyio
+async def test_purge_skips_locked_history_and_erases_one_page(database):
+    now = datetime.now(UTC)
+    async with database() as session:
+        rows = [
+            CheckoutReminder(
+                management_hash=f"{i:064x}", email="fixture@example.test", email_hash="a" * 64,
+                token_hash=f"{i:064x}", recovery_management_hash=f"{i:064x}", payload_hash="b" * 64,
+                snapshot=[{"quantity": 1}], checkpoint_at=now, checkpoint_version="fixture",
+                due_at=now - timedelta(days=60), expires_at=now - timedelta(days=40 if i == 0 else 0, minutes=1),
+            )
+            for i in range(102)
+        ]
+        session.add_all(rows)
+        await session.commit()
+        locked_id = rows[0].id
+
+    async with database() as owner, database() as worker:
+        await owner.get(CheckoutReminder, locked_id, with_for_update=True)
+        await asyncio.wait_for(service.purge(worker, now=now, skip_locked_history=True), timeout=5)
+        expired = list(await worker.scalars(select(CheckoutReminder).where(CheckoutReminder.state == "expired")))
+        assert len(expired) == 100
+        for row in expired:
+            assert row.snapshot == []
+            assert all(value is None for value in (
+                row.email, row.email_hash, row.payload_hash, row.token_hash,
+                row.recovery_management_hash, row.checkpoint_at, row.checkpoint_version,
+            ))
+        await owner.rollback()
+        await service.purge(worker, now=now)
+        assert await worker.get(CheckoutReminder, locked_id) is None
+        assert await worker.scalar(select(CheckoutReminder.id).where(CheckoutReminder.state != "expired")) is None
+
+
+@pytest.mark.anyio
+async def test_mail_image_join_preserves_one_item_and_first_active_image(database):
+    from app.models.shop import ProductImage
+
+    product_id, _ = await seed(database)
+    async with database() as session:
+        session.add_all(ProductImage(
+            product_id=product_id, sort_order=i, is_active=i != 0,
+            image_url=f"https://shop.example.test/{i}.webp",
+        ) for i in (2, 0, 1))
+        await session.commit()
+        items, _, _ = await service.products_snapshot(
+            session, [{"product_id": product_id, "quantity": 1}], include_recovery=False,
+        )
+        assert len(items) == 1
+        assert items[0]["image_url"] == "https://shop.example.test/1.webp"

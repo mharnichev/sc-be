@@ -10,9 +10,11 @@ from datetime import datetime, timedelta
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.job_metrics import job_iteration, job_stage, record_items
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.booking import (
@@ -707,7 +709,7 @@ class WaitlistOfferService:
                 await session.commit()
                 continue
             offer = (await session.execute(
-                select(WaitlistOffer).options(selectinload(WaitlistOffer.master))
+                select(WaitlistOffer)
                 .where(WaitlistOffer.id == offer_id).with_for_update(skip_locked=True)
                 .execution_options(populate_existing=True)
             )).scalar_one_or_none()
@@ -774,37 +776,93 @@ class WaitlistOfferService:
                 )
         return sent
 
+    @staticmethod
+    async def _delivery_recipients(session: AsyncSession, offer_ids: list[int]) -> dict[int, MessageRecipient]:
+        recipients = {}
+        for offset in range(0, len(offer_ids), 100):
+            batch = offer_ids[offset:offset + 100]
+            result = await session.execute(
+                select(MessageRecipient).where(MessageRecipient.waitlist_offer_id.in_(batch))
+            )
+            if len(batch) == 1:
+                recipient = result.scalar_one_or_none()
+                if recipient is not None:
+                    recipients[batch[0]] = recipient
+                continue
+            for recipient in result.scalars():
+                # waitlist_offer_id has an index but no uniqueness constraint.
+                if recipient.waitlist_offer_id in recipients:
+                    raise MultipleResultsFound("Multiple message recipients for one waitlist offer")
+                recipients[recipient.waitlist_offer_id] = recipient
+        return recipients
+
     async def sync_delivery_statuses(self, session: AsyncSession) -> int:
-        offers = list(
-            (
-                await session.execute(
-                    select(WaitlistOffer).where(
-                        WaitlistOffer.status == WaitlistOfferStatus.sent,
-                        WaitlistOffer.provider_message_id.is_not(None),
-                    )
-                )
-            ).scalars()
-        )
-        if not offers:
+        # The scheduler supplies a fresh session. End the read transaction
+        # before waiting for the SMS worker, which needs its own connection.
+        async with session.begin():
+            candidates = (await session.execute(
+                select(WaitlistOffer.id, WaitlistOffer.request_id, WaitlistOffer.provider_message_id)
+                .where(WaitlistOffer.status == WaitlistOfferStatus.sent,
+                       WaitlistOffer.provider_message_id.is_not(None))
+            )).all()
+        if not candidates:
             return 0
         statuses = {}
-        for offset in range(0, len(offers), 100):
+        for offset in range(0, len(candidates), 100):
             statuses.update(await self.sms_service.get_message_statuses(
-                [str(item.provider_message_id) for item in offers[offset:offset + 100]]
+                [str(item.provider_message_id) for item in candidates[offset:offset + 100]]
             ))
+        failures = (SmsDeliveryStatus.expired, SmsDeliveryStatus.undeliverable, SmsDeliveryStatus.rejected)
+        terminal = [item for item in candidates
+                    if statuses.get(str(item.provider_message_id)) in (SmsDeliveryStatus.delivered, *failures)]
+        if not terminal:
+            return 0
+
+        # Cancellation and claim lock request first. Recheck both identities
+        # under lock, since the queue response can outlive the original offer.
+        requests = {}
+        by_id = {}
+        # A failure projection can be committing the cancellation right now.
+        # Wait for that writer, otherwise a cancelled offer disappears from
+        # future polls before its slot can be passed to the next customer.
+        ordered = sorted(terminal, key=lambda item: (item.request_id, item.id))
+        for offset in range(0, len(ordered), 100):
+            batch = ordered[offset:offset + 100]
+            locked = (await session.execute(
+                select(WaitlistRequest).where(WaitlistRequest.id.in_({item.request_id for item in batch}))
+                .order_by(WaitlistRequest.id).with_for_update(key_share=True)
+                .execution_options(populate_existing=True)
+            )).scalars()
+            requests.update((row.id, row) for row in locked)
+            current = (await session.execute(
+                select(WaitlistOffer).where(WaitlistOffer.id.in_([item.id for item in batch]))
+                .order_by(WaitlistOffer.id).with_for_update().execution_options(populate_existing=True)
+            )).scalars()
+            by_id.update((row.id, row) for row in current)
+
+        offers = []
+        for item in terminal:
+            row = by_id.get(item.id)
+            if (row is None or row.request_id != item.request_id or row.request_id not in requests
+                    or row.provider_message_id != item.provider_message_id):
+                continue
+            if row.status == WaitlistOfferStatus.sent or (
+                row.status == WaitlistOfferStatus.cancelled and row.close_reason == "provider_delivery_failed"
+                and statuses[str(row.provider_message_id)] in failures
+            ):
+                offers.append(row)
+        recipients = await self._delivery_recipients(
+            session, [offer.id for offer in offers if offer.status == WaitlistOfferStatus.sent]
+        )
         updated = 0
         retry_slots: list[FreedBookingSlot] = []
         now = self._now()
         for offer in offers:
             delivery = statuses.get(str(offer.provider_message_id))
+            recipient = recipients.get(offer.id)
             if delivery == SmsDeliveryStatus.delivered:
                 offer.status = WaitlistOfferStatus.delivered
                 offer.delivered_at = now
-                recipient = (
-                    await session.execute(
-                        select(MessageRecipient).where(MessageRecipient.waitlist_offer_id == offer.id)
-                    )
-                ).scalar_one_or_none()
                 if recipient is not None and recipient.status == MessageDeliveryStatus.sent:
                     recipient.status = MessageDeliveryStatus.delivered
                     recipient.delivered_at = now
@@ -832,19 +890,12 @@ class WaitlistOfferService:
                     occurred_at=now,
                 )
                 updated += 1
-            elif delivery in (
-                SmsDeliveryStatus.expired,
-                SmsDeliveryStatus.undeliverable,
-                SmsDeliveryStatus.rejected,
-            ):
+            elif delivery in failures:
+                projected = offer.status == WaitlistOfferStatus.cancelled
                 offer.status = WaitlistOfferStatus.cancelled
-                offer.closed_at = now
+                if not projected:
+                    offer.closed_at = now
                 offer.close_reason = f"sms_{delivery.value.lower()}"
-                recipient = (
-                    await session.execute(
-                        select(MessageRecipient).where(MessageRecipient.waitlist_offer_id == offer.id)
-                    )
-                ).scalar_one_or_none()
                 if recipient is not None and recipient.status in (MessageDeliveryStatus.pending, MessageDeliveryStatus.sent):
                     recipient.status = MessageDeliveryStatus.failed
                     recipient.last_error = f"SMS delivery status: {delivery.value}"
@@ -862,8 +913,8 @@ class WaitlistOfferService:
                             error_reason=recipient.last_error,
                         )
                     )
-                request = await session.get(WaitlistRequest, offer.request_id)
-                if request and request.status == WaitlistStatus.offered:
+                request = requests[offer.request_id]
+                if not projected and request.status == WaitlistStatus.offered:
                     request.status = WaitlistStatus.active
                     request.offered_at = None
                 retry_slots.append(
@@ -875,16 +926,17 @@ class WaitlistOfferService:
                         source_master_id=offer.source_master_id or offer.master_id,
                     )
                 )
-                await booking_recovery_analytics_service.record(
-                    session,
-                    event_type=BookingRecoveryEventType.waitlist_offer_expired,
-                    event_key=f"waitlist-offer-delivery-failed:{offer.id}",
-                    master_id=offer.master_id,
-                    waitlist_request_id=offer.request_id,
-                    waitlist_offer_id=offer.id,
-                    source_booking_id=offer.source_booking_id,
-                    occurred_at=now,
-                )
+                if not projected:
+                    await booking_recovery_analytics_service.record(
+                        session,
+                        event_type=BookingRecoveryEventType.waitlist_offer_expired,
+                        event_key=f"waitlist-offer-delivery-failed:{offer.id}",
+                        master_id=offer.master_id,
+                        waitlist_request_id=offer.request_id,
+                        waitlist_offer_id=offer.id,
+                        source_booking_id=offer.source_booking_id,
+                        occurred_at=now,
+                    )
                 updated += 1
         if updated:
             await session.commit()
@@ -1137,13 +1189,23 @@ async def offer_freed_booking_slot(slot: FreedBookingSlot) -> None:
 async def run_waitlist_offer_scheduler() -> None:
     while True:
         try:
-            async with AsyncSessionLocal() as session:
-                from app.services.waitlist import WaitlistService
+            with job_iteration("waitlist-offer-scheduler"):
+                async with AsyncSessionLocal() as session:
+                    from app.services.waitlist import WaitlistService
 
-                await WaitlistService().expire_due_requests(session)
-                await waitlist_offer_service.send_due_offers(session)
-                await waitlist_offer_service.sync_delivery_statuses(session)
-                await waitlist_offer_service.expire_and_offer_next(session)
+                    with job_stage("expire_requests"):
+                        record_items("requests_expired", await WaitlistService().expire_due_requests(session))
+                    with job_stage("send_due"):
+                        record_items("offers_sent", await waitlist_offer_service.send_due_offers(session))
+                if settings.sms_provider == "smsclub":
+                    with job_stage("sync_delivery"):
+                        async with AsyncSessionLocal() as session:
+                            updated = await waitlist_offer_service.sync_delivery_statuses(session)
+                            record_items("delivery_updated", updated)
+                with job_stage("expire_holds"):
+                    async with AsyncSessionLocal() as session:
+                        offered = await waitlist_offer_service.expire_and_offer_next(session)
+                        record_items("reoffered", offered)
         except Exception:
             logger.exception("Waitlist offer scheduler iteration failed")
         await asyncio.sleep(settings.waitlist_offer_scheduler_interval_seconds)

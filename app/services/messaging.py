@@ -18,8 +18,9 @@ from fastapi import HTTPException, status
 from sqlalchemy import String, and_, cast, func, literal, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 
+from app.core.job_metrics import job_iteration
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.booking import Booking, BookingServiceItem, BookingStatus
@@ -132,12 +133,47 @@ def _review_request_is_within_frequency_cap(
     return reference_at > now - timedelta(days=cap_days)
 
 
-async def _try_acquire_scheduler_lock(session: AsyncSession, lock_id: int) -> bool:
+async def _review_capped_customers(
+    session: AsyncSession, customer_ids: set[int], *, now: datetime, unanswered_days: int, submitted_days: int,
+) -> set[int]:
+    lookback = max(unanswered_days, submitted_days)
+    if not lookback or not customer_ids:
+        return set()
+    cutoff = now - timedelta(days=lookback)
+    ids = list(customer_ids)
+    capped = set()
+    # Keep IN clauses bounded even when recovering a large backlog.
+    for offset in range(0, len(ids), 500):
+        requests = await session.scalars(
+            select(ReviewRequest)
+            .options(load_only(
+                ReviewRequest.customer_id, ReviewRequest.status, ReviewRequest.review_id,
+                ReviewRequest.created_at, ReviewRequest.reviewed_at, ReviewRequest.failure_reason,
+            ))
+            .where(
+                ReviewRequest.customer_id.in_(ids[offset:offset + 500]),
+                ReviewRequest.status != ReviewRequestStatus.failed,
+                or_(ReviewRequest.created_at >= cutoff, ReviewRequest.reviewed_at >= cutoff),
+            )
+        )
+        capped.update(
+            item.customer_id for item in requests
+            if _review_request_is_within_frequency_cap(
+                item, now=now, unanswered_days=unanswered_days, submitted_days=submitted_days,
+            )
+        )
+    return capped
+
+
+async def _try_acquire_scheduler_lock(session: AsyncSession, lock_id: int, *, when=None) -> bool:
     if session.get_bind().dialect.name != "postgresql":
         return True
-    locked = (
-        await session.execute(select(func.pg_try_advisory_xact_lock(lock_id)))
-    ).scalar_one()
+    statement = select(func.pg_try_advisory_xact_lock(lock_id))
+    if when is not None:
+        statement = statement.where(when)
+    locked = (await session.execute(statement)).scalar_one_or_none()
+    if locked is None:
+        return False
     if not locked:
         await session.rollback()
     return bool(locked)
@@ -1250,8 +1286,6 @@ class MessagingService:
     async def sync_sms_delivery_statuses(self, session: AsyncSession, limit: int | None = None) -> int:
         if settings.sms_provider != "smsclub":
             return 0
-        if not await _try_acquire_scheduler_lock(session, _SMS_DELIVERY_SCHEDULER_LOCK_ID):
-            return 0
 
         provider = self.providers.get(MessageChannel.sms)
         if provider is None:
@@ -1261,20 +1295,27 @@ class MessagingService:
         stale_before = now - timedelta(seconds=settings.sms_delivery_status_poll_interval_seconds)
         sent_after = now - timedelta(hours=settings.sms_delivery_status_max_age_hours)
         batch_size = min(limit or settings.messaging_batch_size, 100)
+        due = (
+            MessageRecipient.channel == MessageChannel.sms,
+            MessageRecipient.status == MessageDeliveryStatus.sent,
+            MessageRecipient.provider_message_id.is_not(None),
+            MessageRecipient.sent_at.is_not(None),
+            MessageRecipient.sent_at >= sent_after,
+            or_(
+                MessageRecipient.delivery_status_checked_at.is_(None),
+                MessageRecipient.delivery_status_checked_at <= stale_before,
+            ),
+        )
+        # Empty polls avoid the advisory lock and sorted recipient query.
+        # Re-read after acquisition so a competing poll cannot leave stale rows.
+        if not await _try_acquire_scheduler_lock(
+            session, _SMS_DELIVERY_SCHEDULER_LOCK_ID, when=select(1).where(*due).exists(),
+        ):
+            return 0
         recipients = (
             await session.execute(
                 select(MessageRecipient)
-                .where(
-                    MessageRecipient.channel == MessageChannel.sms,
-                    MessageRecipient.status == MessageDeliveryStatus.sent,
-                    MessageRecipient.provider_message_id.is_not(None),
-                    MessageRecipient.sent_at.is_not(None),
-                    MessageRecipient.sent_at >= sent_after,
-                    or_(
-                        MessageRecipient.delivery_status_checked_at.is_(None),
-                        MessageRecipient.delivery_status_checked_at <= stale_before,
-                    ),
-                )
+                .where(*due)
                 .order_by(MessageRecipient.delivery_status_checked_at.asc().nullsfirst(), MessageRecipient.id.asc())
                 .limit(batch_size)
             )
@@ -1291,7 +1332,8 @@ class MessagingService:
         terminal_recipients = [
             recipient
             for recipient in recipients
-            if statuses.get(recipient.provider_message_id) not in {None, SmsDeliveryStatus.enroute}
+            if recipient.sms_queue_job_id is None
+            and statuses.get(recipient.provider_message_id) not in {None, SmsDeliveryStatus.enroute}
         ]
         requests_by_recipient_id: dict[int, ReviewRequest] = {}
         if terminal_recipients:
@@ -1496,41 +1538,21 @@ class MessagingService:
             .order_by(Booking.completed_at.asc())
         )
         bookings = (await session.execute(stmt)).scalars().all()
+        capped = await _review_capped_customers(
+            session, {booking.customer_id for booking in bookings if booking.customer_id is not None},
+            now=now, unanswered_days=frequency_cap_days, submitted_days=submitted_frequency_cap_days,
+        )
         for booking in bookings:
             if booking.customer is None:
                 continue
             public_master_id = booking.public_master_id
             if (
                 public_master_id in excluded_master_ids
+                or booking.customer.id in capped
                 or booking.customer.id in excluded_customer_ids
                 or excluded_service_ids.intersection(booking.service_ids)
             ):
                 continue
-            frequency_lookback_days = max(frequency_cap_days, submitted_frequency_cap_days)
-            if frequency_lookback_days > 0:
-                cutoff = now - timedelta(days=frequency_lookback_days)
-                recent_requests = (
-                    await session.execute(
-                        select(ReviewRequest).where(
-                            ReviewRequest.customer_id == booking.customer.id,
-                            ReviewRequest.status != ReviewRequestStatus.failed,
-                            or_(
-                                ReviewRequest.created_at >= cutoff,
-                                ReviewRequest.reviewed_at >= cutoff,
-                            ),
-                        )
-                    )
-                ).scalars().all()
-                if any(
-                    _review_request_is_within_frequency_cap(
-                        request_item,
-                        now=now,
-                        unanswered_days=frequency_cap_days,
-                        submitted_days=submitted_frequency_cap_days,
-                    )
-                    for request_item in recent_requests
-                ):
-                    continue
             completed_at = booking.completed_at
             if completed_at is None:
                 continue
@@ -1595,10 +1617,13 @@ class MessagingService:
                     )
                     session.add(request_item)
                     await session.flush()
-                    created += 1
             except IntegrityError:
                 # Another worker won either booking/request idempotency constraint.
                 continue
+            created += 1
+            # The initial history snapshot does not include earlier visits in this batch.
+            if request_status == ReviewRequestStatus.scheduled and frequency_cap_days > 0:
+                capped.add(booking.customer.id)
         await session.commit()
         return created
 
@@ -1830,9 +1855,10 @@ async def run_review_request_scheduler() -> None:
     while True:
         await asyncio.sleep(settings.review_request_scheduler_interval_seconds)
         try:
-            async with AsyncSessionLocal() as session:
-                await service.create_review_requests_for_completed_appointments(session)
-                await service.process_pending_review_requests(session)
+            with job_iteration("review-request-scheduler"):
+                async with AsyncSessionLocal() as session:
+                    await service.create_review_requests_for_completed_appointments(session)
+                    await service.process_pending_review_requests(session)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1846,8 +1872,9 @@ async def run_sms_delivery_status_scheduler() -> None:
     while True:
         await asyncio.sleep(settings.sms_delivery_status_poll_interval_seconds)
         try:
-            async with AsyncSessionLocal() as session:
-                await service.sync_sms_delivery_statuses(session)
+            with job_iteration("sms-delivery-status-scheduler"):
+                async with AsyncSessionLocal() as session:
+                    await service.sync_sms_delivery_statuses(session)
         except asyncio.CancelledError:
             raise
         except Exception:
