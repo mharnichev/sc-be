@@ -346,14 +346,16 @@ def master_response_options(*, include_login: bool = False):
     return options
 
 
-def public_barber_service_filter():
+def public_barber_services_query():
     return (
-        BarberService.is_active.is_(True),
-        BarberService.master.has(Master.is_active.is_(True)),
-        or_(
-            BarberService.base_service_id.is_(None),
-            BarberService.base_service.has(BaseService.is_active.is_(True)),
-        ),
+        select(BarberService)
+        .join(BarberService.master)
+        .outerjoin(BarberService.base_service)
+        .where(
+            BarberService.is_active.is_(True),
+            Master.is_active.is_(True),
+            or_(BarberService.base_service_id.is_(None), BaseService.is_active.is_(True)),
+        )
     )
 
 
@@ -802,9 +804,8 @@ async def list_public_masters(session: AsyncSession = Depends(get_db_session)) -
 @public_router.get("/services", response_model=list[BarberServiceResponse])
 async def list_public_services(session: AsyncSession = Depends(get_db_session)) -> list[BarberServiceResponse]:
     stmt = (
-        select(BarberService)
-        .options(selectinload(BarberService.base_service))
-        .where(*public_barber_service_filter())
+        public_barber_services_query()
+        .options(contains_eager(BarberService.base_service))
         .order_by(BarberService.name.asc())
     )
     services = (await session.execute(stmt)).scalars().all()
@@ -834,10 +835,8 @@ def _catalog_key(service: BarberService) -> tuple[str, int | None, str, str | No
 @public_router.get("/service-catalog", response_model=list[PublicServiceCatalogItem])
 async def list_public_service_catalog(session: AsyncSession = Depends(get_db_session)) -> list[PublicServiceCatalogItem]:
     stmt = (
-        select(BarberService)
-        .outerjoin(BaseService, BarberService.base_service_id == BaseService.id)
-        .options(contains_eager(BarberService.base_service))
-        .where(*public_barber_service_filter())
+        public_barber_services_query()
+        .options(contains_eager(BarberService.base_service).load_only(BaseService.is_active))
         .order_by(
             BaseService.popularity_rank.asc().nulls_last(),
             BarberService.name.asc(),
