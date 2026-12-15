@@ -35,6 +35,25 @@ async def seed(database):
 
 
 @pytest.mark.anyio
+async def test_worker_refuses_observation_after_losing_lease(database, monkeypatch):
+    _, real_id, _ = await seed(database)
+
+    async def fetch(self, numbers):
+        assert not owner.in_transaction()
+        assert await owner.scalar(select(func.pg_advisory_unlock(tracking.POLL_LOCK)))
+        await owner.commit()
+        return {NUMBER: tracking.Observation(NUMBER, "9", datetime.now(UTC))}
+
+    monkeypatch.setattr(tracking.NovaPoshtaTracking, "fetch", fetch)
+    with pytest.raises(RuntimeError, match="Tracking poll lease lost"):
+        async with tracking.poll_lease(database, tracking.POLL_LOCK) as owner:
+            await tracking._refresh_locked(owner, None, worker=True)
+    async with database() as session:
+        assert (await session.get(Shipment, real_id)).tracking_status is None
+        assert await session.scalar(select(func.count()).select_from(TrackingEvent)) == 0
+
+
+@pytest.mark.anyio
 async def test_concurrent_poll_deduplicates_and_durable_spacing(database, monkeypatch):
     monkeypatch.setattr(tracking.settings, 'np_tracking_enabled', True)
     monkeypatch.setattr(tracking.settings, 'nova_poshta_api_key', 'FIXTURE-SECRET')
@@ -109,4 +128,33 @@ async def test_error_backoff_preserves_status_then_retry_is_idempotent(database,
     await asyncio.gather(repeat(), repeat())
     async with database() as session:
         assert await session.scalar(select(func.count()).select_from(TrackingEvent)) == 1
+        assert (await session.get(TrackingPollState, 1)).next_request_at is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("deactivate", [True, False])
+async def test_worker_rechecks_shipment_after_unlocked_fetch(database, monkeypatch, deactivate):
+    monkeypatch.setattr(tracking.settings, "np_tracking_enabled", True)
+    monkeypatch.setattr(tracking.settings, "nova_poshta_api_key", "fixture")
+    _, real_id, _ = await seed(database)
+    calls = []
+
+    async def fetch(self, numbers):
+        calls.append(numbers)
+        assert len(calls) == 1
+        assert await asyncio.wait_for(tracking.poll_once(database), timeout=5) == 0
+        async with database() as other:
+            shipment = await other.get(Shipment, real_id, with_for_update={"nowait": True})
+            if deactivate:
+                shipment.active = False
+            await other.commit()
+        return {NUMBER: tracking.Observation(NUMBER, "9", datetime.now(UTC))}
+
+    monkeypatch.setattr(tracking.NovaPoshtaTracking, "fetch", fetch)
+    assert await tracking.poll_once(database) == (0 if deactivate else 1)
+    assert calls == [[NUMBER]]
+    async with database() as session:
+        shipment = await session.get(Shipment, real_id)
+        assert shipment.tracking_status == (None if deactivate else "delivered")
+        assert await session.scalar(select(func.count()).select_from(TrackingEvent)) == (0 if deactivate else 1)
         assert (await session.get(TrackingPollState, 1)).next_request_at is not None

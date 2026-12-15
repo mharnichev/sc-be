@@ -9,6 +9,7 @@ import logging
 from typing import Any, Literal
 from urllib import error, parse, request
 
+from app.core.job_metrics import provider_call, record_items, record_poll
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.blog import BlogBrevoSyncJob, BlogSubscription, BlogSubscriptionStatus
@@ -17,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
 BREVO_SYNC_BATCH_SIZE = 20
+BREVO_SYNC_CONCURRENCY = 2
 BREVO_SYNC_POLL_SECONDS = 30
 BREVO_SYNC_RETRY_BASE_SECONDS = 30
 BREVO_SYNC_RETRY_MAX_SECONDS = 3600
@@ -93,8 +95,9 @@ class BrevoContactSyncService:
         if not self.is_configured():
             return BrevoSyncOutcome("disabled")
         try:
-            task = asyncio.create_task(asyncio.to_thread(self._request_json, method, path, payload))
-            await self._wait_for_task(task)
+            with provider_call("brevo"):
+                task = asyncio.create_task(asyncio.to_thread(self._request_json, method, path, payload))
+                await self._wait_for_task(task)
             return BrevoSyncOutcome("success")
         except Exception as exc:
             # Failure includes ambiguous remote outcomes; it never acknowledges intent.
@@ -110,14 +113,17 @@ class BrevoContactSyncService:
             # The public transition is already committed; durable intent survives.
             logger.warning("Brevo sync coordination failed", extra={"error_type": type(exc).__name__})
 
-    async def _sync_subscription(self, subscription_id: int, *, wait_for_lock: bool) -> bool:
+    async def _sync_subscription(
+        self, subscription_id: int, *, wait_for_lock: bool, email_hint: str | None = None,
+    ) -> bool:
         if not self.is_configured():
             return False
         engine = self.session_factory.kw["bind"]
         async with engine.connect() as connection:
-            async with AsyncSession(bind=connection, expire_on_commit=False) as session:
-                email = await session.scalar(select(BlogSubscription.email).where(BlogSubscription.id == subscription_id))
-                await session.commit()
+            email = email_hint
+            if email is None:
+                email = await connection.scalar(select(BlogSubscription.email).where(BlogSubscription.id == subscription_id))
+                await connection.commit()
                 if email is None:
                     return False
             key = int.from_bytes(hashlib.sha256(f"brevo-contact:{email.strip().lower()}".encode()).digest()[:8],
@@ -144,7 +150,10 @@ class BrevoContactSyncService:
                     ).join(BlogSubscription, BlogSubscription.id == BlogBrevoSyncJob.subscription_id)
                         .where(BlogBrevoSyncJob.subscription_id == subscription_id))).first()
                     now = datetime.now(UTC)
-                    if (snapshot is None or snapshot.desired_version <= snapshot.synced_version
+                    # A queued address only selects the lock. Never send under
+                    # another address's lock if the subscription changed meanwhile.
+                    if (snapshot is None or snapshot.email.strip().lower() != email.strip().lower()
+                            or snapshot.desired_version <= snapshot.synced_version
                             or snapshot.next_attempt_at > now):
                         await session.commit()
                         return False
@@ -172,6 +181,7 @@ class BrevoContactSyncService:
                         BlogBrevoSyncJob.desired_version == snapshot.desired_version,
                     ).values(**values))
                     await session.commit()
+                    record_items("provider_success" if outcome.status == "success" else "provider_failure")
                     return True
             except BaseException as exc:
                 primary_error = exc
@@ -206,18 +216,45 @@ class BrevoContactSyncService:
         if not self.is_configured() or limit <= 0:
             return 0
         async with self.session_factory() as session:
-            ids = list(await session.scalars(select(BlogBrevoSyncJob.subscription_id).where(
-                BlogBrevoSyncJob.desired_version > BlogBrevoSyncJob.synced_version,
-                BlogBrevoSyncJob.next_attempt_at <= datetime.now(UTC),
-            ).order_by(BlogBrevoSyncJob.next_attempt_at, BlogBrevoSyncJob.subscription_id)
-                .limit(min(limit, BREVO_SYNC_BATCH_SIZE))))
-        processed = 0
-        for subscription_id in ids:
-            try:
-                processed += bool(await self._sync_subscription(subscription_id, wait_for_lock=False))
-            except Exception as exc:
-                logger.warning("Brevo queued sync failed", extra={"error_type": type(exc).__name__})
-        return processed
+            contacts = (await session.execute(
+                select(BlogBrevoSyncJob.subscription_id, BlogSubscription.email)
+                .join(BlogSubscription, BlogSubscription.id == BlogBrevoSyncJob.subscription_id)
+                .where(
+                    BlogBrevoSyncJob.desired_version > BlogBrevoSyncJob.synced_version,
+                    BlogBrevoSyncJob.next_attempt_at <= datetime.now(UTC),
+                )
+                .order_by(BlogBrevoSyncJob.next_attempt_at, BlogBrevoSyncJob.subscription_id)
+                .limit(min(limit, BREVO_SYNC_BATCH_SIZE))
+            )).all()
+
+        # Each in-flight request keeps one connection for its per-email lock.
+        # Workers take the next ID synchronously before yielding to the event loop.
+        record_poll(bool(contacts))
+        record_items("selected", len(contacts))
+        pending = iter(contacts)
+
+        async def worker() -> int:
+            processed = 0
+            for subscription_id, email in pending:
+                try:
+                    processed += bool(await self._sync_subscription(
+                        subscription_id, wait_for_lock=False, email_hint=email,
+                    ))
+                except Exception as exc:
+                    logger.warning("Brevo queued sync failed", extra={"error_type": type(exc).__name__})
+            return processed
+
+        if len(contacts) < 2:
+            return await worker()
+        workers = [asyncio.create_task(worker()) for _ in range(min(len(contacts), BREVO_SYNC_CONCURRENCY))]
+        try:
+            return sum(await asyncio.gather(*workers))
+        except BaseException:
+            for task in workers:
+                if not task.cancelling():
+                    task.cancel()
+            await self._wait_for_task(asyncio.gather(*workers, return_exceptions=True))
+            raise
 
     def _request_json(self, method: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not settings.brevo_api_key:

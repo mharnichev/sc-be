@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import select, func, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import settings
 from app.models.admin_user import AdminUser
@@ -72,6 +73,18 @@ async def test_concurrent_batches_share_lease_and_cooldown(database, flags):
     await pending(database, flags)
     results = await asyncio.gather(poll.poll_once(database), poll.poll_once(database))
     assert sum(result['checked'] for result in results) == 1
+
+
+async def test_poll_needs_only_one_pool_connection(database, flags):
+    await pending(database, flags)
+    engine = create_async_engine(database.kw["bind"].url, pool_size=1, max_overflow=0, pool_timeout=1)
+    try:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        assert await poll.poll_once(sessions) == {"checked": 1, "blocked": 0}
+        assert engine.pool.checkedout() == 0
+        assert await poll.poll_once(sessions) == {"checked": 0, "blocked": 0}
+    finally:
+        await engine.dispose()
 
 
 async def test_revoked_operator_no_provider_reads_and_no_payments(database, flags):

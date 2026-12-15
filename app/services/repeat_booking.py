@@ -13,8 +13,9 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
+from app.core.job_metrics import job_iteration
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.booking import BarberService, Booking, BookingServiceItem, BookingStatus, Master
@@ -325,35 +326,51 @@ class RepeatBookingService:
         earliest_days = min(
             [settings.repeat_booking_delay_days, *settings.repeat_booking_service_delay_days.values()]
         )
-        rows = list(
-            (
-                await session.execute(
-                    select(Booking)
-                    .outerjoin(RepeatBookingOffer, RepeatBookingOffer.completed_booking_id == Booking.id)
-                    .options(*self._booking_load_options())
-                    .where(
-                        Booking.status == BookingStatus.completed,
-                        Booking.customer_id.is_not(None),
-                        Booking.completed_at.is_not(None),
-                        Booking.completed_at <= now - timedelta(days=earliest_days),
-                        RepeatBookingOffer.id.is_(None),
-                    )
-                    .order_by(Booking.completed_at.asc(), Booking.id.asc())
-                    .limit(settings.messaging_batch_size)
-                )
-            ).scalars()
+        # Different service delays can leave a whole page of older visits
+        # ineligible. Stream candidates once and limit actual offers instead.
+        batch_size = settings.messaging_batch_size
+        if batch_size <= 0:
+            return 0
+        candidates = (
+            select(Booking)
+            .outerjoin(RepeatBookingOffer, RepeatBookingOffer.completed_booking_id == Booking.id)
+            .options(
+                joinedload(Booking.master).selectinload(Master.services),
+                joinedload(Booking.redirected_from_master).selectinload(Master.services),
+                joinedload(Booking.service),
+                selectinload(Booking.service_items).joinedload(BookingServiceItem.service),
+            )
+            .where(
+                Booking.status == BookingStatus.completed,
+                Booking.customer_id.is_not(None),
+                Booking.completed_at.is_not(None),
+                Booking.completed_at <= now - timedelta(days=earliest_days),
+                RepeatBookingOffer.id.is_(None),
+            )
+            .order_by(Booking.completed_at.asc(), Booking.id.asc())
+            .execution_options(yield_per=batch_size)
         )
+        # With one cadence, later visits cannot become due before earlier
+        # ones. Avoid streaming the entire quiet-hours backlog every minute.
+        if not settings.repeat_booking_service_delay_days:
+            candidates = candidates.limit(batch_size)
+        rows = await session.stream_scalars(candidates)
         created = 0
-        for booking in rows:
-            service_ids = self.snapshot_service_ids(booking)
-            if self.scheduled_time(booking.completed_at, service_ids) > now:
-                continue
-            try:
-                async with session.begin_nested():
-                    await self.schedule_booking(session, booking, at=now)
-                    created += 1
-            except IntegrityError:
-                continue
+        try:
+            async for booking in rows:
+                service_ids = self.snapshot_service_ids(booking)
+                if self.scheduled_time(booking.completed_at, service_ids) > now:
+                    continue
+                try:
+                    async with session.begin_nested():
+                        await self.schedule_booking(session, booking, at=now)
+                except IntegrityError:
+                    continue
+                created += 1
+                if created == batch_size:
+                    break
+        finally:
+            await rows.close()
         return created
 
     async def _skip(
@@ -413,7 +430,7 @@ class RepeatBookingService:
             return False
         booking = (
             await session.execute(
-                select(Booking).options(*self._booking_load_options()).where(Booking.id == offer.completed_booking_id)
+                select(Booking).options(joinedload(Booking.customer)).where(Booking.id == offer.completed_booking_id)
             )
         ).scalar_one_or_none()
         if booking is None:
@@ -852,9 +869,10 @@ async def _try_scheduler_lock(session: AsyncSession) -> bool:
 async def run_repeat_booking_scheduler() -> None:
     while True:
         try:
-            async with AsyncSessionLocal() as session:
-                if await _try_scheduler_lock(session):
-                    await repeat_booking_service.process_due(session)
+            with job_iteration("repeat-booking-scheduler"):
+                async with AsyncSessionLocal() as session:
+                    if await _try_scheduler_lock(session):
+                        await repeat_booking_service.process_due(session)
         except asyncio.CancelledError:
             raise
         except Exception:

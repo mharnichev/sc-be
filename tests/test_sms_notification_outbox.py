@@ -61,3 +61,59 @@ async def test_concurrent_secure_link_enqueues_commit_one_token_and_one_job(data
         assert recipient.status == MessageDeliveryStatus.sent
         assert await session.scalar(select(func.count()).select_from(SmsQueueJob)) == 1
         assert await session.scalar(select(func.count()).select_from(CustomerActivityAccessToken)) == 1
+
+
+@pytest.mark.anyio
+async def test_activity_page_skips_queued_sms_but_recovers_pending_outcomes(database, sms_transport, monkeypatch):
+    from app.services import customer_activity_notifications as notifications
+    from app.services.sms_queue import SmsQueueService
+
+    monkeypatch.setattr(notifications, "AsyncSessionLocal", database)
+    queue = SmsQueueService(session_factory=database)
+    service = notifications.CustomerActivityNotificationService(SmsService(queue=queue))
+    async with database() as session:
+        campaign = await add_campaign(session, [])
+        campaign.location_key = notifications.SMS_BOOKING_CONFIRMATION_LOCATION_KEY
+        recipients = []
+        for suffix in (1, 2, 3):
+            customer = await add_customer(session, suffix)
+            booking = await add_booking(session, customer, datetime.now(UTC) + timedelta(days=2))
+            recipient = MessageRecipient(
+                campaign_id=campaign.id, customer_id=customer.id, appointment_id=booking.id,
+                channel=MessageChannel.sms, status=MessageDeliveryStatus.pending,
+                idempotency_key=f"customer-activity:booking_confirmation:booking:{booking.id}",
+                rendered_message="Appointment {manage_url}",
+            )
+            if suffix == 1:
+                session.add(MessageRecipient(
+                    campaign_id=campaign.id, customer_id=customer.id, channel=MessageChannel.sms,
+                    idempotency_key="customer-activity:booking_confirmation:booking:deleted",
+                ))
+            session.add(recipient)
+            recipients.append(recipient)
+        await session.commit()
+
+    for _ in range(2):
+        await service.dispatch_due_waitlist_created(limit=1)
+    async with database() as session:
+        assert await session.scalar(select(func.count()).select_from(SmsQueueJob)) == 2
+        assert await session.scalar(select(func.count()).select_from(CustomerActivityAccessToken)) == 2
+        first = await session.get(MessageRecipient, recipients[0].id)
+        job = await session.get(SmsQueueJob, first.sms_queue_job_id)
+        job.status = "accepted"
+        await session.commit()
+        job_id = job.id
+
+    projected = []
+
+    async def project(identifier):
+        projected.append(identifier)
+
+    monkeypatch.setattr(queue, "_project", project)
+    await service.dispatch_due_waitlist_created(limit=1)
+    assert projected == []
+    async with database() as session:
+        assert (await session.get(MessageRecipient, recipients[2].id)).sms_queue_job_id is not None
+    await service.dispatch_due_waitlist_created(limit=1)
+    assert projected == [job_id]
+    assert not sms_transport.requests

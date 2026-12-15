@@ -1,20 +1,23 @@
 import asyncio
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 
 import pytest
 from fastapi import BackgroundTasks, HTTPException
+from sqlalchemy.exc import MultipleResultsFound
 
 from app.api.v1.routes.bookings import schedule_waitlist_offer
 from app.api.v1.routes.waitlist_offers import WaitlistOfferClaimResponse
 from app.models.booking import BarberService, Booking, Master, MasterPosition
 from app.models.customer import Customer
-from app.models.messaging import ClientCommunicationPreference, ConsentStatus
+from app.models.messaging import ClientCommunicationPreference, ConsentStatus, MessageDeliveryStatus, MessageRecipient
 from app.models.waitlist import WaitlistOffer, WaitlistOfferStatus, WaitlistRequest, WaitlistStatus
 from app.schemas.waitlist import PublicWaitlistOfferClaim
 from app.services.waitlist_offers import FreedBookingSlot, WaitlistOfferService
 from app.services.booking_recovery_analytics import booking_recovery_analytics_service
 from app.services.booking import KYIV_TZ, BookingServiceLayer
+from app.services.sms import SmsDeliveryStatus
 
 
 def _request(**changes):
@@ -414,6 +417,54 @@ async def test_waitlist_offer_sms_names_public_source_not_private_target(monkeyp
     assert len(sent_bodies) == 1
     assert "Глеб Аноцький" in sent_bodies[0]
     assert "Технічний календар" not in sent_bodies[0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_delivery_sync_batches_terminal_recipients_without_masking_duplicates(monkeypatch, duplicate):
+    offers = [
+        WaitlistOffer(id=i, request_id=i, master_id=1, status=WaitlistOfferStatus.sent, provider_message_id=str(i))
+        for i in range(1, 5)
+    ]
+    recipients = [
+        MessageRecipient(id=i, waitlist_offer_id=i, channel="sms", status=MessageDeliveryStatus.sent)
+        for i in (2, 1)
+    ]
+    if duplicate:
+        recipients.append(MessageRecipient(id=3, waitlist_offer_id=1, status=MessageDeliveryStatus.sent))
+    requests = [_request(id=i, status=WaitlistStatus.offered) for i in (1, 2, 4)]
+    session = OfferFlowSession([offers, requests, [offers[3], offers[1], offers[0]], recipients])
+    session.begin = nullcontext
+    events = []
+    retried = []
+
+    async def statuses(ids):
+        assert ids == ["1", "2", "3", "4"]
+        return {"1": SmsDeliveryStatus.delivered, "2": SmsDeliveryStatus.rejected,
+                "3": SmsDeliveryStatus.enroute, "4": SmsDeliveryStatus.delivered}
+
+    async def record(_session, **kwargs):
+        events.append(kwargs["waitlist_offer_id"])
+
+    async def retry(_session, **kwargs):
+        assert session.commits == 1
+        retried.append(kwargs["master_id"])
+
+    monkeypatch.setattr(booking_recovery_analytics_service, "record", record)
+    service = WaitlistOfferService(sms_service=SimpleNamespace(get_message_statuses=statuses))
+    service.offer_slot = retry
+    if duplicate:
+        with pytest.raises(MultipleResultsFound):
+            await service.sync_delivery_statuses(session)
+        assert session.commits == 0 and not retried
+        return
+    assert await service.sync_delivery_statuses(session) == 3
+    assert not session.values
+    assert [recipient.status for recipient in recipients] == [MessageDeliveryStatus.failed, MessageDeliveryStatus.delivered]
+    assert [log.waitlist_offer_id for log in session.added] == [1, 2]
+    assert offers[2].status == WaitlistOfferStatus.sent
+    assert events == [1, 2, 4]
+    assert retried == [1]
 
 
 @pytest.mark.anyio

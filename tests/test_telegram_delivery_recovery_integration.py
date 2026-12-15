@@ -539,3 +539,102 @@ async def test_review_refresh_preserves_services_and_public_master_for_rendering
         expected_services = "Synthetic, Second service" if multi_service else "Synthetic"
         assert recipient.rendered_message.startswith(f"Public review master: {expected_services}. ")
     assert provider.calls == 1
+
+
+async def test_schedule_recovery_skips_busy_row_and_advances_past_ambiguous_page(database, monkeypatch):
+    from app.services import master_schedule_reminders as reminders
+
+    monkeypatch.setattr(reminders, "_RECOVERY_BATCH_SIZE", 2)
+    async with database() as session:
+        master = Master(full_name="Synthetic", telegram_chat_id="synthetic-chat")
+        campaign = Campaign(name="Synthetic active", type=CampaignType.master_schedule_reminder,
+            status=CampaignStatus.active, channel=MessageChannel.telegram, purpose=MessagePurpose.transactional)
+        session.add_all([master, campaign])
+        await session.flush()
+        rows = []
+        for month, state in enumerate(("accepted", "ambiguous", "attempting", "accepted"), 1):
+            target = date(2026, month, 1)
+            record = MasterScheduleReminder(campaign_id=campaign.id, master_id=master.id,
+                target_month=target, initial_attempts=1)
+            rows.append(record)
+            session.add(record)
+            session.add(TelegramDeliveryAttempt(
+                key=f"master-schedule:{campaign.id}:{master.id}:{target.isoformat()}:initial",
+                state=state, destination="synthetic-chat", body="Synthetic", attempts=1,
+                started_at=datetime.now(UTC), provider_message_id=f"fixture-{month}",
+            ))
+        await session.commit()
+
+    when = datetime(2025, 12, 29, 12, tzinfo=UTC)
+    provider = Provider()
+    service = reminders.MasterScheduleReminderService(provider)
+    async with database() as owner, database() as worker:
+        await owner.get(MasterScheduleReminder, rows[0].id, with_for_update=True)
+        assert await asyncio.wait_for(service.process_due(worker, now=when), timeout=5) == 0
+        assert (await worker.get(MasterScheduleReminder, rows[0].id)).initial_sent_at is None
+        assert (await worker.get(MasterScheduleReminder, rows[3].id)).initial_provider_message_id == "fixture-4"
+    async with database() as worker:
+        assert await service.process_due(worker, now=when) == 0
+        recovered = list(await worker.scalars(select(MasterScheduleReminder).order_by(MasterScheduleReminder.id)))
+        assert [row.initial_provider_message_id for row in recovered] == ["fixture-1", None, None, "fixture-4"]
+        assert all(row.initial_attempts == 1 for row in recovered)
+    assert provider.calls == 0
+
+
+async def test_schedule_recovery_commits_both_stages_per_page_and_resumes(database, monkeypatch):
+    from app.services import master_schedule_reminders as reminders
+
+    monkeypatch.setattr(reminders, "_RECOVERY_BATCH_SIZE", 1)
+    started = datetime.now(UTC) - timedelta(hours=1)
+    completed = started + timedelta(minutes=5)
+    async with database() as session:
+        master = Master(full_name="Synthetic")
+        campaign = Campaign(name="Synthetic paused", type=CampaignType.master_schedule_reminder,
+            status=CampaignStatus.paused, channel=MessageChannel.telegram, purpose=MessagePurpose.transactional)
+        session.add_all([master, campaign])
+        await session.flush()
+        for month in (1, 2):
+            target = date(2026, month, 1)
+            row = MasterScheduleReminder(campaign_id=campaign.id, master_id=master.id,
+                target_month=target, initial_attempts=1, follow_up_attempts=1, last_error="pending")
+            if month == 2:
+                row.initial_sent_at = started
+                row.initial_provider_message_id = "original"
+                row.initial_channel = MessageChannel.sms
+            session.add(row)
+            for stage in ("initial", "follow-up"):
+                session.add(TelegramDeliveryAttempt(
+                    key=f"master-schedule:{campaign.id}:{master.id}:{target.isoformat()}:{stage}",
+                    state="accepted", destination="fixture", body="fixture", attempts=1,
+                    started_at=started, completed_at=completed if stage == "initial" else None,
+                    provider_message_id=stage,
+                ))
+        await session.commit()
+
+    provider = Provider()
+    service = reminders.MasterScheduleReminderService(provider)
+    async with database() as worker:
+        commit = worker.commit
+
+        async def interrupt():
+            await commit()
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(worker, "commit", interrupt)
+        with pytest.raises(asyncio.CancelledError):
+            await service.process_due(worker)
+
+    async with database() as worker:
+        first, second = (await worker.scalars(select(MasterScheduleReminder).order_by(MasterScheduleReminder.id))).all()
+        assert (first.initial_sent_at, first.follow_up_sent_at) == (completed, started)
+        assert (first.initial_provider_message_id, first.follow_up_provider_message_id) == ("initial", "follow-up")
+        assert first.initial_channel == first.follow_up_channel == MessageChannel.telegram
+        assert first.last_error is None
+        assert second.follow_up_sent_at is None and second.last_error == "pending"
+        assert await service.process_due(worker) == 0
+        assert (second.initial_sent_at, second.initial_channel, second.initial_provider_message_id) == (
+            started, MessageChannel.sms, "original",
+        )
+        assert second.follow_up_sent_at == started and second.follow_up_channel == MessageChannel.telegram
+        assert second.follow_up_provider_message_id == "follow-up" and second.last_error is None
+    assert provider.calls == 0

@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, text
+from sqlalchemy import Connection, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
@@ -118,7 +118,7 @@ def effective_fiscal_policy(order=None):
 
 async def test_database_is_safe(session):
     bind = session.get_bind()
-    url = bind.url
+    url = bind.engine.url if isinstance(bind, Connection) else bind.url
     if not (settings.app_env in {"local", "test"} and url.get_backend_name() == "postgresql"
             and url.host in {"localhost", "127.0.0.1", "::1"} and "test" in (url.database or "").lower()):
         return False

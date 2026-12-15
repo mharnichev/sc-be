@@ -17,9 +17,10 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, or_, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy.orm import joinedload, selectinload
 
+from app.core.job_metrics import job_iteration, provider_call, record_items, record_poll
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.checkout_reminder import CheckoutReminder
@@ -197,20 +198,26 @@ async def suppressed(session, row, *, email=None) -> bool:
         return False
     # Email comparison only suppresses; it never associates a guest checkout
     # with an account or exposes whether an address belongs to a customer.
-    rows = (await session.execute(select(Customer, ClientCommunicationPreference)
-        .outerjoin(ClientCommunicationPreference, ClientCommunicationPreference.customer_id == Customer.id)
-        .where(or_(*conditions)))).all()
-    return any(not customer.is_active or (preference is not None and (
-        preference.do_not_contact or preference.blacklisted_at is not None
-        or preference.transactional_consent == ConsentStatus.opted_out
-    )) for customer, preference in rows)
+    blocked = select(Customer.id).outerjoin(
+        ClientCommunicationPreference, ClientCommunicationPreference.customer_id == Customer.id
+    ).where(or_(*conditions), or_(
+        Customer.is_active.is_(False),
+        ClientCommunicationPreference.do_not_contact.is_(True),
+        ClientCommunicationPreference.blacklisted_at.is_not(None),
+        ClientCommunicationPreference.transactional_consent == ConsentStatus.opted_out,
+    ))
+    return bool(await session.scalar(select(blocked.exists())))
 
 
-async def products_snapshot(session, items, *, customer_id=None, strict=False, locale="uk"):
+async def products_snapshot(session, items, *, customer_id=None, strict=False, locale="uk", include_recovery=True):
     ids = [item.product_id if hasattr(item, "product_id") else item["product_id"] for item in items]
-    products = (await session.execute(select(Product).where(Product.id.in_(ids)).options(
-        selectinload(Product.images), selectinload(Product.image_variants),
-        selectinload(Product.category), selectinload(Product.brand)))).scalars().all()
+    # Join only one collection for mail rendering to avoid multiplying
+    # image rows by the number of generated variants.
+    images = selectinload(Product.images) if include_recovery else joinedload(Product.images)
+    query = select(Product).where(Product.id.in_(ids)).options(images, selectinload(Product.image_variants))
+    if include_recovery:
+        query = query.options(selectinload(Product.category), selectinload(Product.brand))
+    products = (await session.execute(query)).unique().scalars().all()
     by_id = {product.id: product for product in products}
     visibility = await CatalogVisibility.load(session)
     prices = await shop_promotion_service.price_products(session, products,
@@ -220,7 +227,8 @@ async def products_snapshot(session, items, *, customer_id=None, strict=False, l
         product_id = item.product_id if hasattr(item, "product_id") else item["product_id"]
         quantity = item.quantity if hasattr(item, "quantity") else item["quantity"]
         product = by_id.get(product_id)
-        if product is None or not visibility.product_state(product).is_effectively_visible:
+        state = visibility.product_state(product) if product is not None else None
+        if state is None or not state.is_effectively_visible:
             if strict:
                 raise HTTPException(409, detail={"code": "checkout_product_unavailable"})
             changes.append(f"unavailable:{product_id}")
@@ -228,9 +236,6 @@ async def products_snapshot(session, items, *, customer_id=None, strict=False, l
         available = product.available_quantity >= quantity or product.allow_backorder
         if not available:
             changes.append(f"out_of_stock:{product_id}")
-        state = visibility.product_state(product)
-        response = build_shop_product_response(product, categories=visibility.categories_by_id,
-            pricing=prices[product_id], visibility_state=state, is_available_for_purchase=available)
         unit = "ml" if locale == "en" else "мл"
         variant = f"{product.volume_ml} {unit}" if product.volume_ml else (product.package_size or "")
         images = product_image_urls(product)
@@ -242,7 +247,10 @@ async def products_snapshot(session, items, *, customer_id=None, strict=False, l
             if item.get("variant") != variant:
                 changes.append(f"variant_changed:{product_id}")
         snapshot.append(canonical)
-        recovered.append({"product_id": product_id, "quantity": quantity, "variant": variant, "product": response})
+        if include_recovery:
+            response = build_shop_product_response(product, categories=visibility.categories_by_id,
+                pricing=prices[product_id], visibility_state=state, is_available_for_purchase=available)
+            recovered.append({"product_id": product_id, "quantity": quantity, "variant": variant, "product": response})
     return snapshot, recovered, changes
 
 
@@ -481,31 +489,36 @@ class FakeCheckoutReminderProvider:
         self.messages.setdefault(delivery_key, (email, message))
 
 
-async def purge(session, now=None):
+async def purge(session, now=None, *, skip_locked_history=False):
     now = now or now_utc()
-    expired = (await session.execute(select(CheckoutReminder).where(
+    expired = (select(CheckoutReminder.id).where(
         CheckoutReminder.expires_at <= now, CheckoutReminder.state != "expired")
-        .with_for_update(skip_locked=True).limit(100))).scalars().all()
-    for row in expired:
-        row.state = "expired"
-        clear_contact(row, clear_items=True)
-        row.checkpoint_at = None
-        row.checkpoint_version = None
-    await session.execute(delete(CheckoutReminder).where(
-        CheckoutReminder.expires_at <= now - timedelta(days=settings.checkout_reminder_retention_days)))
-    await session.execute(delete(ShopIngressAdmission).where(
-        ShopIngressAdmission.action == "reminder_email",
-        ShopIngressAdmission.admitted_at <= now - timedelta(days=1)))
-    await session.execute(delete(ShopIngressAdmission).where(
-        ShopIngressAdmission.action == "reminder",
-        ShopIngressAdmission.admitted_at <= now - timedelta(seconds=settings.source_limit_window_seconds)))
+        .order_by(CheckoutReminder.expires_at, CheckoutReminder.id)
+        .with_for_update(skip_locked=True).limit(100))
+    await session.execute(update(CheckoutReminder).where(CheckoutReminder.id.in_(expired)).values(
+        state="expired", email=None, email_hash=None, snapshot=[], payload_hash=None,
+        token_hash=None, recovery_management_hash=None, checkpoint_at=None, checkpoint_version=None,
+    ))
+    obsolete = CheckoutReminder.expires_at <= now - timedelta(days=settings.checkout_reminder_retention_days)
+    if skip_locked_history:
+        # The scheduler can retry busy rows next time. Manual maintenance
+        # still waits for all history past the retention cutoff.
+        ids = select(CheckoutReminder.id).where(obsolete).with_for_update(skip_locked=True)
+        obsolete = CheckoutReminder.id.in_(ids)
+    await session.execute(delete(CheckoutReminder).where(obsolete))
+    await session.execute(delete(ShopIngressAdmission).where(or_(
+        and_(ShopIngressAdmission.action == "reminder_email",
+             ShopIngressAdmission.admitted_at <= now - timedelta(days=1)),
+        and_(ShopIngressAdmission.action == "reminder",
+             ShopIngressAdmission.admitted_at <= now - timedelta(seconds=settings.source_limit_window_seconds)),
+    )))
     await session.commit()
 
 
 async def process_due(*, session_factory=AsyncSessionLocal, provider=None, dry_run=None, limit=20):
     # Retention is independent of the delivery feature switch.
     async with session_factory() as session:
-        await purge(session)
+        await purge(session, skip_locked_history=True)
     if not delivery_enabled():
         return 0
     dry_run = settings.checkout_reminder_dry_run if dry_run is None else dry_run
@@ -519,18 +532,21 @@ async def process_due(*, session_factory=AsyncSessionLocal, provider=None, dry_r
     from app.services.checkout_reminder_email import build_checkout_reminder_message, build_payment_reminder_message
     from app.services.shop_online_payment import verify_reminder_invoice
     processed = 0
-    for _ in range(min(limit, 100)):
+    for index in range(min(limit, 100)):
         async with session_factory() as session:
             row = (await session.execute(select(CheckoutReminder).where(
                 CheckoutReminder.state.in_(ACTIVE), CheckoutReminder.due_at <= now_utc(),
                 CheckoutReminder.expires_at > now_utc()).order_by(CheckoutReminder.due_at, CheckoutReminder.id)
                 .with_for_update(skip_locked=True).limit(1))).scalar_one_or_none()
+            if index == 0:
+                record_poll(row is not None)
             if row is None:
                 break
             if not row.email or not await owner_checkout_allowed(session, row) or await suppressed(session, row):
                 row.state = "suppressed"
                 clear_contact(row, clear_items=True)
                 await session.commit()
+                record_items("suppressed")
                 continue
             payment = row.checkpoint_version == PAYMENT_CHECKPOINT_VERSION
             order = await payment_reminder_order(session, row) if payment else None
@@ -538,6 +554,7 @@ async def process_due(*, session_factory=AsyncSessionLocal, provider=None, dry_r
                 row.state = "suppressed"
                 clear_contact(row, clear_items=True)
                 await session.commit()
+                record_items("suppressed")
                 continue
             attempt = payment_attempt(order) if order else None
             if payment and attempt and not dry_run:
@@ -551,11 +568,13 @@ async def process_due(*, session_factory=AsyncSessionLocal, provider=None, dry_r
                     await session.commit()
                     continue
             if not payment:
-                snapshot, _, _ = await products_snapshot(session, row.snapshot, customer_id=row.customer_id, locale=row.locale)
+                snapshot, _, _ = await products_snapshot(session, row.snapshot, customer_id=row.customer_id,
+                    locale=row.locale, include_recovery=False)
                 if not snapshot or len(snapshot) != len(row.snapshot):
                     row.state = "cancelled"
                     clear_contact(row, clear_items=True)
                     await session.commit()
+                    record_items("cancelled")
                     continue
                 row.snapshot = snapshot
             token = None
@@ -632,10 +651,12 @@ async def process_due(*, session_factory=AsyncSessionLocal, provider=None, dry_r
                 row.state = "suppressed"
                 clear_contact(row, clear_items=True)
                 await session.commit()
+                record_items("suppressed")
                 continue
             try:
                 if not dry_run:
-                    await provider.send(delivery_key=f"checkout-reminder:{row_id}", email=email, message=message)
+                    with provider_call("smtp"):
+                        await provider.send(delivery_key=f"checkout-reminder:{row_id}", email=email, message=message)
             except PermanentReminderRejection:
                 row.state = "cancelled"
                 row.last_error_code = "provider_permanent_rejection"
@@ -662,6 +683,7 @@ async def process_due(*, session_factory=AsyncSessionLocal, provider=None, dry_r
                 # Required for guest suppression rechecks until recovery expiry.
                 # Completion/cancellation/expiry erase it immediately.
             await session.commit()
+            record_items(row.state)
             logger.info("checkout_reminder state=%s", row.state)
             processed += 1
     return processed
@@ -675,7 +697,8 @@ async def run_checkout_reminder_scheduler():
     while True:
         await asyncio.sleep(settings.checkout_reminder_poll_seconds)
         try:
-            await process_due()
+            with job_iteration("checkout-reminder-scheduler"):
+                await process_due()
         except asyncio.CancelledError:
             raise
         except Exception:

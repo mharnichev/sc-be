@@ -17,7 +17,7 @@ from fastapi.encoders import jsonable_encoder
 from sqlalchemy import String, and_, case, cast, func, literal, or_, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 
 from app.core.config import settings
 
@@ -570,14 +570,14 @@ class CampaignRunService:
 
     async def _process_due_runs_once(self, session: AsyncSession, *, limit: int) -> int:
         now = datetime.now(KYIV_TZ)
-        runs = list((await session.execute(
-            select(CampaignRun).join(Campaign, Campaign.id == CampaignRun.campaign_id)
+        runs = (await session.execute(
+            select(CampaignRun, Campaign).join(Campaign, Campaign.id == CampaignRun.campaign_id)
+            .options(selectinload(Campaign.audience_filter), selectinload(Campaign.template))
             .where(CampaignRun.status == "scheduled", Campaign.status == CampaignStatus.active,
                    or_(CampaignRun.scheduled_at.is_(None), CampaignRun.scheduled_at <= now))
             .order_by(CampaignRun.id).limit(limit).with_for_update(skip_locked=True, of=CampaignRun)
-        )).scalars())
-        for run in runs:
-            campaign = await self.messaging.get_campaign(session, run.campaign_id)
+        )).all()
+        for run, campaign in runs:
             try:
                 async with session.begin_nested():
                     await self.snapshot(session, run, campaign, now=now)
@@ -588,12 +588,12 @@ class CampaignRunService:
         return len(runs)
 
     async def process_run_messages(self, session: AsyncSession, limit: int | None = None) -> int:
-        from app.services.messaging import _recipient_delivery_load_options
         now = datetime.now(KYIV_TZ)
         await self.reconcile_interrupted_sends(session, now=now, limit=limit or BATCH_SIZE)
+        # Only the lock keys are needed before send_recipient refreshes both rows.
         recipients = list((await session.execute(
             select(MessageRecipient).join(Campaign, Campaign.id == MessageRecipient.campaign_id)
-            .options(*_recipient_delivery_load_options())
+            .options(load_only(MessageRecipient.id, MessageRecipient.customer_id))
             .where(MessageRecipient.run_id.is_not(None), MessageRecipient.status == MessageDeliveryStatus.pending,
                    MessageRecipient.send_started_at.is_(None), Campaign.status == CampaignStatus.active,
                    MessageRecipient.sms_queue_job_id.is_(None),
@@ -609,15 +609,17 @@ class CampaignRunService:
                                           limit: int = BATCH_SIZE) -> int:
         """Surface abandoned durable claims; never turn them back into sendable work."""
         now = now or datetime.now(KYIV_TZ)
-        accepted = list((await session.execute(select(MessageRecipient).join(TelegramDeliveryAttempt,
-            TelegramDeliveryAttempt.key == literal("recipient:") + cast(MessageRecipient.id, String) + literal(":telegram"))
+        accepted = (await session.execute(
+            select(MessageRecipient, TelegramDeliveryAttempt).join(TelegramDeliveryAttempt,
+                TelegramDeliveryAttempt.key == literal("recipient:") + cast(MessageRecipient.id, String) + literal(":telegram"))
+            .options(load_only(TelegramDeliveryAttempt.provider_message_id,
+                               TelegramDeliveryAttempt.started_at, TelegramDeliveryAttempt.completed_at))
             .where(TelegramDeliveryAttempt.state == "accepted", MessageRecipient.channel == MessageChannel.telegram,
                 MessageRecipient.status.in_([MessageDeliveryStatus.pending, MessageDeliveryStatus.failed]))
             .order_by(MessageRecipient.id).limit(limit).with_for_update(skip_locked=True, of=MessageRecipient)
-            .execution_options(populate_existing=True))).scalars())
+            .execution_options(populate_existing=True))).all()
         run_ids = set()
-        for recipient in accepted:
-            attempt = await session.get(TelegramDeliveryAttempt, f"recipient:{recipient.id}:telegram")
+        for recipient, attempt in accepted:
             await self._project_accepted_telegram(session, recipient, attempt)
             if recipient.run_id is not None:
                 run_ids.add(recipient.run_id)
@@ -768,8 +770,11 @@ class CampaignRunService:
             await session.commit()
             return
         run = await session.get(CampaignRun, current.run_id) if current.run_id else None
+        # Run messages are frozen at snapshot time. Recheck live activation,
+        # but only legacy sends need the current campaign and its template.
         campaign = (await session.execute(select(Campaign).where(Campaign.id == current.campaign_id)
-            .options(selectinload(Campaign.template)).execution_options(populate_existing=True))).scalar_one()
+            .options(load_only(Campaign.status) if run is not None else selectinload(Campaign.template))
+            .execution_options(populate_existing=True))).scalar_one()
         if campaign.status != CampaignStatus.active:
             await session.commit()
             return

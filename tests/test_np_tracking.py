@@ -188,6 +188,7 @@ class PollSession:
 
     async def get(self, model, key, **kwargs):
         assert kwargs == {'with_for_update': True}
+        self.statements.append(model)
         return self.state
 
     async def scalars(self, query):
@@ -211,6 +212,7 @@ def test_competing_poll_and_durable_cooldown_do_not_call_provider(monkeypatch):
     cooldown = PollSession(next_request_at=datetime.now(UTC) + timedelta(hours=1))
     assert asyncio.run(tracking.refresh_due(cooldown)) == 0
     assert len(cooldown.statements) == 2
+    assert cooldown.statements[-1] is tracking.TrackingPollState
 
 
 def test_poll_selection_is_real_due_bounded_locked_and_owner_scoped(monkeypatch):

@@ -10,8 +10,9 @@ from weakref import WeakValueDictionary
 from fastapi import HTTPException
 from sqlalchemy import case, delete, insert, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app.core.job_metrics import job_iteration, provider_call
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.nova_poshta import NovaPoshtaBranch, NovaPoshtaSettlement
@@ -42,11 +43,12 @@ class NovaPoshtaDirectory:
         for page in range(1, 1001):
             for attempt in range(5):
                 try:
-                    response = await self.provider._request_api(
-                        model_name="AddressGeneral" if method == "getWarehouses" else "Address",
-                        called_method=method,
-                        method_properties={"Page": str(page), "Limit": "5000"},
-                    )
+                    with provider_call("nova_poshta_directory"):
+                        response = await self.provider._request_api(
+                            model_name="AddressGeneral" if method == "getWarehouses" else "Address",
+                            called_method=method,
+                            method_properties={"Page": str(page), "Limit": "5000"},
+                        )
                     break
                 except HTTPException as exc:
                     limited = exc.status_code == 429 or "many requests" in str(exc.detail).lower()
@@ -76,46 +78,79 @@ class NovaPoshtaDirectory:
     async def refresh(self, session: AsyncSession, *, force: bool = False) -> bool:
         if not settings.nova_poshta_api_key:
             return False
-        # A transaction-scoped lock also coordinates multiple Uvicorn workers.
-        locked = await session.scalar(text("SELECT pg_try_advisory_xact_lock(731028410)"))
-        if not locked:
+        # This scheduler owns the session. Finish any prior reads before
+        # pinning one connection across the download and the atomic publish.
+        if not isinstance(session.bind, AsyncEngine):
+            raise RuntimeError("Directory refresh requires an engine-bound session")
+        if session.in_transaction():
+            if session.new or session.dirty or session.deleted:
+                raise RuntimeError("Directory refresh requires a clean session")
             await session.rollback()
+        async with session.bind.connect() as connection:
+            if not force:
+                # A stale or missing snapshot is rechecked under the lock below.
+                expires_at = await connection.scalar(
+                    select(DeliveryCache.expires_at).where(DeliveryCache.cache_key == DIRECTORY_KEY)
+                )
+                if expires_at and expires_at > datetime.now(UTC):
+                    return False
+            try:
+                locked = await connection.scalar(text("SELECT pg_try_advisory_lock(731028410)"))
+                if not locked:
+                    return False
+                await connection.commit()
+                async with AsyncSession(bind=connection, expire_on_commit=False) as owned:
+                    refreshed = await self._refresh_locked(owned, force=force)
+                if not await connection.scalar(text("SELECT pg_advisory_unlock(731028410)")):
+                    raise RuntimeError("Nova Poshta directory lock lost")
+                await connection.commit()
+                return refreshed
+            except BaseException:
+                # Includes cancellation during acquisition or unlock. Never
+                # return a possibly locked physical connection to the pool.
+                await connection.invalidate()
+                raise
+
+    async def _refresh_locked(self, session: AsyncSession, *, force: bool) -> bool:
+        state = await session.scalar(select(DeliveryCache).where(DeliveryCache.cache_key == DIRECTORY_KEY))
+        if state and state.expires_at > datetime.now(UTC) and not force:
             return False
-        try:
-            state = await session.scalar(select(DeliveryCache).where(DeliveryCache.cache_key == DIRECTORY_KEY))
-            if state and state.expires_at > datetime.now(UTC) and not force:
-                await session.rollback()
-                return False
-            settlements = await self._pages("getSettlements")
-            branches = await self._pages("getWarehouses")
-            if not settlements or not branches:
-                raise ValueError("Refusing to replace Nova Poshta directory with an empty snapshot")
-            settlement_rows, branch_rows = self.prepare(settlements, branches)
-            if not settlement_rows or not branch_rows:
-                raise ValueError("Nova Poshta snapshot has no usable delivery points")
-            await session.execute(delete(NovaPoshtaBranch))
-            await session.execute(delete(NovaPoshtaSettlement))
-            for model, rows in ((NovaPoshtaSettlement, settlement_rows), (NovaPoshtaBranch, branch_rows)):
-                for offset in range(0, len(rows), 500):
-                    await session.execute(insert(model), rows[offset:offset + 500])
-            now = datetime.now(UTC)
-            expires = now + timedelta(hours=settings.nova_poshta_directory_refresh_hours)
-            counts = {"settlements": len(settlement_rows), "branches": len(branch_rows)}
-            if state:
-                state.payload_json = counts
-                state.updated_at = now
-                state.expires_at = expires
-            else:
-                session.add(DeliveryCache(cache_key=DIRECTORY_KEY, payload_json=counts, expires_at=expires, updated_at=now))
-            await session.execute(delete(DeliveryCache).where(
-                DeliveryCache.cache_key.like("np:street%"), DeliveryCache.updated_at < now - timedelta(days=7),
-            ))
-            await session.commit()
-            logger.info("Nova Poshta directory refreshed", extra=counts)
-            return True
-        except BaseException:
-            await session.rollback()
-            raise
+        await session.commit()
+        settlements = await self._pages("getSettlements")
+        branches = await self._pages("getWarehouses")
+        if not settlements or not branches:
+            raise ValueError("Refusing to replace Nova Poshta directory with an empty snapshot")
+        settlement_rows, branch_rows = await asyncio.to_thread(self.prepare, settlements, branches)
+        if not settlement_rows or not branch_rows:
+            raise ValueError("Nova Poshta snapshot has no usable delivery points")
+        # Refuse publication if a reconnect discarded our session lock.
+        if not await session.scalar(text(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+            "AND pid = pg_backend_pid() AND granted AND classid = 0 "
+            "AND objid = 731028410 AND objsubid = 1)"
+        )):
+            raise RuntimeError("Nova Poshta directory lock lost")
+        await session.execute(delete(NovaPoshtaBranch))
+        await session.execute(delete(NovaPoshtaSettlement))
+        # Core keeps mixed NULL/non-NULL city_ref values in one executemany batch.
+        for model, rows in ((NovaPoshtaSettlement, settlement_rows), (NovaPoshtaBranch, branch_rows)):
+            for offset in range(0, len(rows), 500):
+                await session.execute(insert(model.__table__), rows[offset:offset + 500])
+        now = datetime.now(UTC)
+        expires = now + timedelta(hours=settings.nova_poshta_directory_refresh_hours)
+        counts = {"settlements": len(settlement_rows), "branches": len(branch_rows)}
+        if state:
+            state.payload_json = counts
+            state.updated_at = now
+            state.expires_at = expires
+        else:
+            session.add(DeliveryCache(cache_key=DIRECTORY_KEY, payload_json=counts, expires_at=expires, updated_at=now))
+        await session.execute(delete(DeliveryCache).where(
+            DeliveryCache.cache_key.like("np:street%"), DeliveryCache.updated_at < now - timedelta(days=7),
+        ))
+        await session.commit()
+        logger.info("Nova Poshta directory refreshed", extra=counts)
+        return True
 
     @staticmethod
     def prepare(settlements: list[dict], branches: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -287,8 +322,9 @@ async def run_nova_poshta_directory_scheduler() -> None:
     directory = NovaPoshtaDirectory()
     while True:
         try:
-            async with AsyncSessionLocal() as session:
-                await directory.refresh(session)
+            with job_iteration("nova-poshta-directory-scheduler"):
+                async with AsyncSessionLocal() as session:
+                    await directory.refresh(session)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

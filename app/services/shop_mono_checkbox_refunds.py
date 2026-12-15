@@ -315,6 +315,12 @@ async def start(session, actor, order_id, payload, raw_key):
     carrier = await carrier_basis(session, order, payload.carrier_receipt_id)
     snapshot = snapshot_for(order, payload, carrier)
     if order.revision != payload.expected_revision:
+        # Carrier validation refreshes the order under lock. A concurrent
+        # request may have committed its claim since the first record lookup.
+        if carrier is not None:
+            refund = await record(session, order_id)
+            if refund:
+                return existing_result(order, refund, key, payload)
         sales.fail("revision_conflict", "Reload order")
     await session.rollback()
     try:

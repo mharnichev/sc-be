@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -9,15 +10,17 @@ import logging
 from math import ceil
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import bindparam, delete, distinct, func, select
+from sqlalchemy import delete, distinct, func, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.job_metrics import job_iteration
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.order import Order, OrderItem, OrderStatus
 from app.models.product import Product
 from app.models.shop import ProductView
+from app.services.popularity_cache import write_popularity_cache
 
 logger = logging.getLogger(__name__)
 
@@ -82,20 +85,15 @@ def _percentile_ranks(values: dict[int, int]) -> dict[int, Decimal]:
         product_id = next(iter(values))
         return {product_id: Decimal("1")}
 
-    ordered = sorted(values.items(), key=lambda item: (item[1], item[0]))
-    denominator = Decimal(len(ordered) - 1)
-    ranks: dict[int, Decimal] = {}
+    denominator = Decimal(len(values) - 1)
+    ranks_by_value: dict[int, Decimal] = {}
     start = 0
-    while start < len(ordered):
-        end = start
-        while end + 1 < len(ordered) and ordered[end + 1][1] == ordered[start][1]:
-            end += 1
+    for value, count in sorted(Counter(values.values()).items()):
+        end = start + count - 1
         average_position = Decimal(start + end) / Decimal("2")
-        percentile = average_position / denominator
-        for index in range(start, end + 1):
-            ranks[ordered[index][0]] = percentile
+        ranks_by_value[value] = average_position / denominator
         start = end + 1
-    return ranks
+    return {product_id: ranks_by_value[value] for product_id, value in values.items()}
 
 
 def calculate_popularity_results(
@@ -110,8 +108,8 @@ def calculate_popularity_results(
     unit_ranks = _percentile_ranks({product_id: item.purchased_units for product_id, item in signals.items()})
     scores = {
         product_id: (
-            Decimal("0.4") * view_ranks.get(product_id, Decimal("0"))
-            + Decimal("0.6") * unit_ranks.get(product_id, Decimal("0"))
+            Decimal("0.4") * view_ranks[product_id]
+            + Decimal("0.6") * unit_ranks[product_id]
         ).quantize(_SCORE_QUANTUM, rounding=ROUND_HALF_UP)
         for product_id in signals
     }
@@ -280,40 +278,23 @@ class ProductPopularityService:
             min_paid_orders=settings.product_top_min_paid_orders,
         )
 
-        cache_rows: list[dict[str, object]] = []
-        for product in products:
-            paid_orders, purchased_units = orders.get(product.id, (0, 0))
-            result = results.get(product.id)
-            cache_rows.append(
-                {
-                    "_product_id": product.id,
-                    "_is_top": result.is_top if result is not None else False,
-                    "_top_score": result.score if result is not None else Decimal("0"),
-                    "_top_rank": result.rank if result is not None else None,
-                    "_top_unique_views": views.get(product.id, 0),
-                    "_top_paid_orders": paid_orders,
-                    "_top_purchased_units": purchased_units,
-                    "_top_calculated_at": now,
+        def cache_rows():
+            for product in products:
+                paid_orders, purchased_units = orders.get(product.id, (0, 0))
+                result = results.get(product.id)
+                yield {
+                    "id": product.id,
+                    "is_top": result.is_top if result else False,
+                    "top_score": result.score if result else Decimal("0"),
+                    "top_rank": result.rank if result else None,
+                    "top_unique_views_30d": views.get(product.id, 0),
+                    "top_paid_orders_30d": paid_orders,
+                    "top_purchased_units_30d": purchased_units,
                 }
-            )
 
-        if cache_rows:
-            product_table = Product.__table__
-            cache_update = (
-                product_table.update()
-                .where(product_table.c.id == bindparam("_product_id"))
-                .values(
-                    is_top=bindparam("_is_top"),
-                    top_score=bindparam("_top_score"),
-                    top_rank=bindparam("_top_rank"),
-                    top_unique_views_30d=bindparam("_top_unique_views"),
-                    top_paid_orders_30d=bindparam("_top_paid_orders"),
-                    top_purchased_units_30d=bindparam("_top_purchased_units"),
-                    top_calculated_at=bindparam("_top_calculated_at"),
-                    updated_at=product_table.c.updated_at,
-                )
-            )
-            await session.execute(cache_update, cache_rows)
+        await write_popularity_cache(
+            session, Product.__table__, cache_rows(), calculated_at="top_calculated_at", now=now
+        )
 
         retention_cutoff = today - timedelta(days=settings.product_view_retention_days)
         await session.execute(delete(ProductView).where(ProductView.viewed_on < retention_cutoff))
@@ -323,10 +304,11 @@ async def run_product_popularity_scheduler() -> None:
     interval_seconds = settings.product_top_check_interval_days * 24 * 60 * 60
     while True:
         try:
-            async with AsyncSessionLocal() as session:
-                refreshed = await product_popularity_service.refresh_if_due(session)
-                if refreshed:
-                    logger.info("Product TOP cache refreshed")
+            with job_iteration("product-top-cache-scheduler"):
+                async with AsyncSessionLocal() as session:
+                    refreshed = await product_popularity_service.refresh_if_due(session)
+                    if refreshed:
+                        logger.info("Product TOP cache refreshed")
         except asyncio.CancelledError:
             raise
         except Exception:

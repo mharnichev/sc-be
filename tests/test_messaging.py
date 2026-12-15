@@ -358,6 +358,23 @@ def _sent_sms_review_request() -> tuple[MessageRecipient, ReviewRequest]:
 
 
 @pytest.mark.anyio
+async def test_queued_sms_receipt_leaves_review_projection_to_queue(monkeypatch):
+    monkeypatch.setattr(settings, "sms_provider", "smsclub")
+    recipient, _ = _sent_sms_review_request()
+    recipient.sms_queue_job_id = "queued"
+    session = FakeDeliveryStatusSession([[recipient]])
+    provider = FakeSmsStatusProvider(SmsDeliveryStatus.delivered)
+
+    updated = await MessagingService({MessageChannel.sms: provider}).sync_sms_delivery_statuses(session)
+
+    assert updated == 1
+    assert provider.requested_ids == ["smsclub-42"]
+    assert recipient.delivery_status_checked_at is not None
+    assert recipient.status == MessageDeliveryStatus.sent
+    assert not session.added and session.committed
+
+
+@pytest.mark.anyio
 async def test_smsclub_delivered_status_updates_recipient_and_review_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

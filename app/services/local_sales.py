@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 
 from fastapi import HTTPException
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
@@ -24,7 +25,8 @@ def require_permission(actor, *, inventory=False):
 
 
 def test_database_url(session):
-    url = session.bind.url
+    bind = session.bind
+    url = bind.engine.url if isinstance(bind, AsyncConnection) else bind.url
     return bool(settings.app_env in ("local", "test")
                 and url.get_backend_name() == "postgresql"
                 and url.host in ("localhost", "127.0.0.1", "::1")

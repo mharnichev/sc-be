@@ -18,9 +18,10 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+from app.core import job_metrics
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.sms_queue import SmsAccountThrottle, SmsQueueJob
@@ -311,6 +312,53 @@ class SmsQueueService:
                 await session.commit()
         return True
 
+    @staticmethod
+    def _pending_projection(now):
+        return select(SmsQueueJob.id).where(
+            SmsQueueJob.account_key == settings.sms_club_account_key,
+            SmsQueueJob.outcome_projected_at.is_(None),
+            or_(SmsQueueJob.projection_retry_at.is_(None), SmsQueueJob.projection_retry_at <= now),
+            or_(SmsQueueJob.status.in_(TERMINAL_STATES),
+                (SmsQueueJob.status == "queued") & SmsQueueJob.error_code.is_not(None)),
+        )
+
+    async def has_due_work(self, *, check_projections: bool) -> bool:
+        """Read-only worker hint. Claims and throttling stay inside process_one."""
+        async with self.session_factory() as session:
+            now = await self._now(session) if self.clock else func.statement_timestamp()
+            jobs = select(SmsQueueJob.id).where(SmsQueueJob.account_key == settings.sms_club_account_key)
+            queued = jobs.where(
+                SmsQueueJob.status == "queued",
+                or_(SmsQueueJob.expires_at <= now,
+                    (SmsQueueJob.available_at <= now)
+                    & or_(SmsQueueJob.error_code.is_(None), SmsQueueJob.outcome_projected_at.is_not(None))),
+            )
+            stale = jobs.where(SmsQueueJob.status == "dispatching", SmsQueueJob.lease_expires_at <= now)
+            due = queued.exists() | stale.exists()
+            if check_projections:
+                due |= self._pending_projection(now).exists()
+            return bool(await session.scalar(select(due)))
+
+    @staticmethod
+    def _ready_for_claim(account_key, now):
+        return (
+            SmsQueueJob.account_key == account_key, SmsQueueJob.status == "queued",
+            SmsQueueJob.available_at <= now,
+            or_(SmsQueueJob.error_code.is_(None), SmsQueueJob.outcome_projected_at.is_not(None)),
+            or_(SmsQueueJob.expires_at.is_(None), SmsQueueJob.expires_at > now),
+        )
+
+    async def ready_queue_stats(self) -> tuple[int, float]:
+        """Queued work before account throttling. Use one database time for age and readiness."""
+        async with self.session_factory() as session:
+            now = literal(await self._now(session)) if self.clock else func.statement_timestamp()
+            depth, oldest, sampled_at = (await session.execute(
+                select(func.count(), func.min(SmsQueueJob.created_at), now)
+                .where(*self._ready_for_claim(settings.sms_club_account_key, now))
+            )).one()
+        age = (sampled_at - oldest).total_seconds() if oldest is not None else 0.0
+        return depth, max(0.0, age)
+
     async def process(self, limit: int | None = None) -> int:
         processed = 0
         for _ in range(limit or settings.sms_queue_batch_size):
@@ -331,12 +379,9 @@ class SmsQueueService:
                 SmsQueueJob.account_key == account.account_key, SmsQueueJob.status == "dispatching",
             ))
             if ready_at <= now and active < settings.sms_queue_concurrency:
-                job = (await session.scalars(select(SmsQueueJob).where(
-                    SmsQueueJob.account_key == account.account_key, SmsQueueJob.status == "queued",
-                    SmsQueueJob.available_at <= now,
-                    or_(SmsQueueJob.error_code.is_(None), SmsQueueJob.outcome_projected_at.is_not(None)),
-                    or_(SmsQueueJob.expires_at.is_(None), SmsQueueJob.expires_at > now),
-                ).order_by(SmsQueueJob.priority, SmsQueueJob.available_at, SmsQueueJob.created_at, SmsQueueJob.id)
+                job = (await session.scalars(select(SmsQueueJob)
+                    .where(*self._ready_for_claim(account.account_key, now))
+                    .order_by(SmsQueueJob.priority, SmsQueueJob.available_at, SmsQueueJob.created_at, SmsQueueJob.id)
                     .limit(1).with_for_update(skip_locked=True))).first()
                 if job is not None:
                     job.status = "dispatching"
@@ -349,6 +394,8 @@ class SmsQueueService:
                     job.outcome_projected_at = None
                     job.projection_retry_at = None
             await session.commit()
+        if recovered:
+            job_metrics.record_items("recovered", len(recovered))
         for job_id in recovered:
             await self._project(job_id)
         if job is None:
@@ -356,13 +403,8 @@ class SmsQueueService:
             # a bounded projection after a worker crash without resending SMS.
             async with self.session_factory() as session:
                 projection_now = await self._now(session)
-                pending = (await session.scalars(select(SmsQueueJob.id).where(
-                    SmsQueueJob.account_key == settings.sms_club_account_key,
-                    SmsQueueJob.outcome_projected_at.is_(None),
-                    or_(SmsQueueJob.projection_retry_at.is_(None), SmsQueueJob.projection_retry_at <= projection_now),
-                    or_(SmsQueueJob.status.in_(TERMINAL_STATES),
-                        (SmsQueueJob.status == "queued") & SmsQueueJob.error_code.is_not(None)),
-                ).order_by(SmsQueueJob.updated_at).limit(1))).first()
+                pending = (await session.scalars(self._pending_projection(projection_now)
+                    .order_by(SmsQueueJob.updated_at).limit(1))).first()
             return bool(await self._project(pending)) if pending else bool(recovered)
         decision = SmsDispatchDecision()
         try:
@@ -399,11 +441,12 @@ class SmsQueueService:
             await self._finish(job, decision=admission)
             return True
         try:
-            if self.transport is not None:
-                result = await self.transport(job)
-            else:
-                from app.services.sms import SmsService
-                result = await SmsService()._execute_queue_job(job)
+            with job_metrics.provider_call("smsclub"):
+                if self.transport is not None:
+                    result = await self.transport(job)
+                else:
+                    from app.services.sms import SmsService
+                    result = await SmsService()._execute_queue_job(job)
         except SmsTransportError as exc:
             await self._finish(job, error=exc)
         except Exception:
@@ -656,7 +699,12 @@ class SmsQueueService:
             job.projection_retry_at = None
             if job.status in TERMINAL_STATES:
                 self._clear_payload(job)
+            outcome = job.status
+            if outcome == "queued":
+                outcome = "defer" if decision is not None else "retry"
             await session.commit()
+        # Count only committed attempts. Replaying a projection is not a new send.
+        job_metrics.record_items(outcome)
         await self._project(claimed.id)
         for job_id in delivery_updates:
             await self._project(job_id)

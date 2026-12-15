@@ -140,3 +140,38 @@ def test_retry_after_parses_date_or_invalid_value():
     assert SmsService._retry_after("inf") is None
     assert SmsService._retry_after("nan") is None
     assert SmsService._retry_after("Wed, 01 Jan 2020 00:00:00 GMT") == 0
+
+
+def test_worker_polls_for_otp_while_idle_without_claiming_or_delaying(monkeypatch):
+    from app.services import sms_queue_scheduler as scheduler
+
+    probes, claims, successes = [], [], []
+    clock = SimpleNamespace(time=lambda: len(probes) * 0.25)
+
+    class Queue:
+        async def has_due_work(self, *, check_projections):
+            probes.append(check_projections)
+            return len(probes) == 2
+
+        async def process_one(self):
+            claims.append(len(probes))
+            return False
+
+    async def sleep(seconds):
+        assert seconds == 0.25
+        if len(probes) == 5:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(settings, "sms_queue_poll_seconds", 0.25)
+    monkeypatch.setattr(settings, "sms_queue_concurrency", 2)
+    monkeypatch.setattr(settings, "sms_queue_batch_size", 10)
+    monkeypatch.setattr(scheduler, "SmsQueueService", Queue)
+    monkeypatch.setattr(scheduler, "worker_iteration_succeeded", successes.append)
+    monkeypatch.setattr(scheduler, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: clock, sleep=sleep, gather=asyncio.gather, CancelledError=asyncio.CancelledError,
+    ))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(scheduler.run_sms_queue_worker())
+    assert probes == [True, False, False, False, True]
+    assert claims == [2, 2]
+    assert successes == ["sms-queue-worker"] * 5

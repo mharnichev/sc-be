@@ -15,6 +15,7 @@ from app.models.messaging import (
     MessageChannel,
     MessagePurpose,
     MessageTemplate,
+    TelegramDeliveryAttempt,
 )
 from app.services.booking import KYIV_TZ
 from app.services.master_schedule_reminders import MasterScheduleReminderService
@@ -140,10 +141,33 @@ def isolated_delivery_boundary(monkeypatch):
         result = await provider.send_message(destination=destination, body=body)
         await session.commit()
         return result
+    monkeypatch.setattr(telegram_delivery, "durable_telegram_send", send)
+
+
+@pytest.fixture
+def no_recovery(monkeypatch):
     async def reconciled(*args):
         pass
-    monkeypatch.setattr(telegram_delivery, "durable_telegram_send", send)
     monkeypatch.setattr(MasterScheduleReminderService, "_reconcile_accepted", reconciled)
+
+
+@pytest.mark.anyio
+async def test_reconcile_accepted_batches_only_telegram_outcomes_under_reminder_locks():
+    from sqlalchemy.dialects import postgresql
+
+    class RecoverySession(SequenceSession):
+        async def execute(self, statement):
+            sql = str(statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+            assert "FOR UPDATE OF master_schedule_reminders SKIP LOCKED" in sql
+            assert "LIMIT 100" in sql
+            assert sql.count(".state = 'accepted'") == 2
+            assert ".body" not in sql and ".destination" not in sql
+            assert "UPDATE master_schedule_reminders" in sql
+            return ScalarResult([MasterScheduleReminder(id=1)])
+
+    session = RecoverySession([])
+    await MasterScheduleReminderService()._reconcile_accepted(session)
+    assert session.commits == 1
 
 
 def test_schedule_windows_cover_end_and_beginning_of_month() -> None:
@@ -200,7 +224,7 @@ async def test_delivery_never_falls_back_from_telegram_to_sms(monkeypatch: pytes
 
 
 @pytest.mark.anyio
-async def test_initial_scheduler_delivery_records_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_initial_scheduler_delivery_records_snapshot(monkeypatch: pytest.MonkeyPatch, no_recovery) -> None:
     monkeypatch.setattr(settings, "telegram_bot_token", "token")
     telegram = RecordingTelegram()
     session = SequenceSession(
@@ -230,7 +254,7 @@ async def test_initial_scheduler_delivery_records_snapshot(monkeypatch: pytest.M
 
 
 @pytest.mark.anyio
-async def test_follow_up_is_skipped_after_master_increases_availability(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_follow_up_is_skipped_after_master_increases_availability(monkeypatch: pytest.MonkeyPatch, no_recovery) -> None:
     monkeypatch.setattr(settings, "telegram_bot_token", "token")
     reminder = MasterScheduleReminder(
         campaign_id=7,
@@ -268,7 +292,7 @@ async def test_follow_up_is_skipped_after_master_increases_availability(monkeypa
 
 
 @pytest.mark.anyio
-async def test_follow_up_is_repeated_when_master_did_not_increase_availability(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_follow_up_is_repeated_when_master_did_not_increase_availability(monkeypatch: pytest.MonkeyPatch, no_recovery) -> None:
     monkeypatch.setattr(settings, "telegram_bot_token", "token")
     reminder = MasterScheduleReminder(
         campaign_id=7,
@@ -300,3 +324,23 @@ async def test_follow_up_is_repeated_when_master_did_not_increase_availability(m
     assert reminder.follow_up_sent_at == datetime(2026, 9, 1, 10, 0, tzinfo=KYIV_TZ)
     assert reminder.follow_up_attempts == 1
     assert telegram.sent[0][1].startswith("Повторне нагадування.")
+
+
+@pytest.mark.anyio
+async def test_accepted_between_recovery_and_dispatch_does_not_count_as_new_attempt(no_recovery):
+    telegram = RecordingTelegram()
+    row = MasterScheduleReminder(id=1, campaign_id=campaign().id, master_id=11,
+        target_month=date(2026, 9, 1), initial_attempts=1)
+    session = SequenceSession([[campaign()], [master()], [row]])
+
+    async def accepted(model, key):
+        assert model is TelegramDeliveryAttempt
+        return TelegramDeliveryAttempt(key=key, state="accepted", started_at=at(1, 10),
+                                       provider_message_id="existing")
+
+    session.get = accepted
+    assert await MasterScheduleReminderService(telegram).process_due(
+        session, now=datetime(2026, 8, 28, 10, 0, tzinfo=KYIV_TZ),
+    ) == 0
+    assert row.initial_attempts == 1 and row.initial_provider_message_id == "existing"
+    assert not telegram.sent

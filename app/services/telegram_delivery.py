@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from app.core.job_metrics import provider_call
 from app.models.messaging import TelegramDeliveryAttempt
 
 
@@ -72,7 +73,8 @@ async def _send_owned(session, provider, row, reply_markup):
         kwargs = {"destination": row.destination, "body": row.body}
         if reply_markup is not None:
             kwargs["reply_markup"] = reply_markup
-        result = await provider.send_message(**kwargs)
+        with provider_call("telegram"):
+            result = await provider.send_message(**kwargs)
     except TelegramRejected as exc:
         row.state = "rejected"
         row.last_error = str(exc)

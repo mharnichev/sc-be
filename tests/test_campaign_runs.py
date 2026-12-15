@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -13,7 +14,7 @@ from sqlalchemy.dialects import postgresql
 from app.models.customer import Customer
 from app.models.messaging import (
     Campaign, CampaignStatus, CampaignType, ClientCommunicationPreference,
-    ConsentStatus, MessageChannel, MessagePurpose,
+    ConsentStatus, MessageChannel, MessageDeliveryStatus, MessagePurpose, MessageRecipient, TelegramDeliveryAttempt,
 )
 from app.schemas.messaging import CampaignChannelStrategy, CampaignCreate, CampaignResponse, CampaignUpdate
 from app.services.campaign_runs import CampaignRunService, choose_channel, marketing_contact_predicate
@@ -22,6 +23,37 @@ from app.services.campaign_runs import CampaignRunService, choose_channel, marke
 class NoQuerySession:
     async def execute(self, _):
         raise AssertionError("Validation must reject this payload before a database query")
+
+
+def test_recovery_projects_accepted_attempts_from_locked_query_without_per_recipient_fetch():
+    now = datetime(2026, 9, 6, tzinfo=ZoneInfo("Europe/Kyiv"))
+    rows = [
+        (MessageRecipient(id=i, status=MessageDeliveryStatus.pending, channel=MessageChannel.telegram),
+         TelegramDeliveryAttempt(key=f"recipient:{i}:telegram", state="accepted", started_at=now,
+                                 provider_message_id=str(i)))
+        for i in (1, 2)
+    ]
+    logs = []
+    statements = []
+
+    async def execute(stmt):
+        statements.append(str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})))
+        if len(statements) == 1:
+            assert [column["entity"] for column in stmt.column_descriptions] == [MessageRecipient, TelegramDeliveryAttempt]
+            return SimpleNamespace(all=lambda: rows)
+        return SimpleNamespace(scalars=lambda: [])
+
+    session = SimpleNamespace(execute=execute, add=logs.append, commit=AsyncMock())
+    service = CampaignRunService()
+    service.messaging.mark_review_request_sent = AsyncMock()
+    assert asyncio.run(service.reconcile_interrupted_sends(session, now=now, limit=2)) == 2
+    assert len(statements) == 2
+    assert "ORDER BY message_recipients.id" in statements[0]
+    assert "LIMIT 2 FOR UPDATE OF message_recipients SKIP LOCKED" in statements[0]
+    assert [log.recipient_id for log in logs] == [1, 2]
+    assert all(row.status == MessageDeliveryStatus.sent and row.sent_at == now for row, _ in rows)
+    assert service.messaging.mark_review_request_sent.await_count == 2
+    session.commit.assert_awaited_once()
 
 
 @pytest.mark.parametrize(

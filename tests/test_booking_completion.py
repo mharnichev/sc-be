@@ -161,3 +161,16 @@ def test_review_sms_night_guard_cannot_be_disabled(metadata):
     assert MessagingService.review_sms_deferred_until(campaign, MessageChannel.sms, now=at(12, 10)) is None
     assert MessagingService.review_sms_deferred_until(campaign, MessageChannel.telegram, now=at(11, 23)) is None
     assert MessagingService.next_day_review_send_at(at(11)) == at(12, 10)
+
+
+@pytest.mark.parametrize("started,finished,retry,expected", [
+    (at(11, 19, 59), at(11, 19, 59), False, 60),
+    (at(11, 19, 59), at(11), False, 0),
+    (at(11), at(11), False, 3600),
+    (at(11), at(11), True, 60),
+])
+def test_next_completion_check(monkeypatch, started, finished, retry, expected):
+    monkeypatch.setattr(settings, "booking_auto_completion_interval_seconds", 3600)
+    assert completion.next_completion_delay(started, finished, retry) == expected
+    monkeypatch.setattr(settings, "booking_auto_completion_interval_seconds", 15)
+    assert completion.next_completion_delay(started, finished, retry) == min(15, expected)

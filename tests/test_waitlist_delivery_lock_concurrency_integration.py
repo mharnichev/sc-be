@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from types import SimpleNamespace
 import json
 
 import pytest
@@ -14,7 +15,7 @@ from app.models.messaging import MessageLog, MessageRecipient
 from app.models.sms_queue import SmsQueueJob
 from app.models.waitlist import WaitlistOffer, WaitlistOfferStatus, WaitlistRequest, WaitlistStatus
 from app.services import sms_notification_queue
-from app.services.sms import SmsService
+from app.services.sms import SmsDeliveryStatus, SmsService
 from app.services.sms_queue import SmsQueueService
 from app.services.waitlist import WaitlistService
 from app.services.waitlist_offers import WaitlistOfferService
@@ -275,3 +276,63 @@ async def test_delayed_waitlist_sender_slot_failure_and_cancel_do_not_invert_req
     await run_cancel_delivery(database, monkeypatch, send_due, record_property, allow_delivery_skip=True)
     await assert_cancelled_state(database, context)
     assert sms_transport.requests == []
+
+@pytest.mark.parametrize("change", ["cancel", "claim", "replace", "project_failure", "deliver"])
+async def test_status_wait_releases_connection_and_rechecks_ownership(database, monkeypatch, change):
+    context = await seed_waitlist(database, SimulatedClock())
+    await configure_cancel(database, context, offered=True)
+    async with database() as writer:
+        offer = await writer.get(WaitlistOffer, context["offer_id"])
+        offer.status = WaitlistOfferStatus.sent
+        offer.provider_message_id = "first"
+        await writer.commit()
+
+    retried = []
+
+    async def retry(session, **kwargs):
+        assert not session.in_transaction()
+        retried.append(kwargs["master_id"])
+
+    async def statuses(ids):
+        assert ids == ["first"]
+        assert not reader.in_transaction()
+        if change == "project_failure":
+            monkeypatch.setattr(sms_notification_queue, "AsyncSessionLocal", database)
+            await sms_notification_queue.sms_job_outcome(SimpleNamespace(
+                context_json={"waitlist_offer_id": offer.id},
+                status="failed", error_code="provider_delivery_failed",
+            ))
+            return {"first": SmsDeliveryStatus.rejected}
+        async with database() as other:
+            if change == "cancel":
+                await WaitlistService().cancel(other, CANCEL_TOKEN)
+            elif change == "claim":
+                request = await other.get(WaitlistRequest, offer.request_id)
+                request.status = WaitlistStatus.booked
+                current = await other.get(WaitlistOffer, offer.id)
+                current.status = WaitlistOfferStatus.claimed
+                await other.commit()
+            elif change == "replace":
+                current = await other.get(WaitlistOffer, offer.id)
+                current.provider_message_id = "replacement"
+                await other.commit()
+        return {"first": SmsDeliveryStatus.delivered}
+
+    service = WaitlistOfferService(sms_service=SimpleNamespace(get_message_statuses=statuses))
+    monkeypatch.setattr(service, "offer_slot", retry)
+    async with database() as reader:
+        updated = await bounded(service.sync_delivery_statuses(reader))
+        assert updated == int(change in {"project_failure", "deliver"})
+    if change == "project_failure":
+        async with database() as reader:
+            assert await service.sync_delivery_statuses(reader) == 0
+    assert retried == ([offer.master_id] if change == "project_failure" else [])
+    async with database() as check:
+        current = await check.get(WaitlistOffer, offer.id)
+        assert current.status == {
+            "cancel": WaitlistOfferStatus.cancelled,
+            "claim": WaitlistOfferStatus.claimed,
+            "replace": WaitlistOfferStatus.sent,
+            "project_failure": WaitlistOfferStatus.cancelled,
+            "deliver": WaitlistOfferStatus.delivered,
+        }[change]
