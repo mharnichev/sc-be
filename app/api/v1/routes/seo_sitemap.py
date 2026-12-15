@@ -1,5 +1,6 @@
 from datetime import datetime
 from hashlib import sha256
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Path, Response
 from sqlalchemy import text
@@ -17,6 +18,38 @@ from app.schemas.seo_sitemap import (
 
 
 public_router = APIRouter(prefix="/seo/sitemap/shop")
+
+SitemapLocale = Literal["uk", "en"]
+
+# Walk from translated roots once. Detached nodes and cycles cannot enter this tree.
+# The same predicate drives counts and URLs. Stop at the first visible character
+# instead of stripping every HTML tag from long product descriptions.
+_EMPTY_HTML = "^(?:[[:space:]]|<[^>]*>|&nbsp;|&#160;|&#x0*a0;)*$"
+_ENGLISH_ENTRIES = f"""
+    WITH RECURSIVE translated(id) AS (
+        SELECT id FROM categories WHERE parent_id IS NULL AND NULLIF(BTRIM(name_en), '') IS NOT NULL
+        UNION ALL
+        SELECT child.id FROM categories AS child JOIN translated ON child.parent_id = translated.id
+        WHERE NULLIF(BTRIM(child.name_en), '') IS NOT NULL
+    )
+    SELECT entry.entity_type, entry.bucket, entry.entity_id
+    FROM seo_sitemap_entries AS entry
+    JOIN products AS product ON product.id = entry.entity_id
+    WHERE entry.is_eligible AND entry.entity_type = 'product'
+        AND product.is_active AND product.is_indexable AND NULLIF(BTRIM(product.name_en), '') IS NOT NULL
+        AND (COALESCE(product.description_en, '') !~* '{_EMPTY_HTML}'
+             OR COALESCE(product.description, '') ~* '{_EMPTY_HTML}')
+        AND (COALESCE(product.short_description_en, '') !~* '{_EMPTY_HTML}'
+             OR COALESCE(product.short_description, '') ~* '{_EMPTY_HTML}')
+    UNION ALL
+    SELECT entry.entity_type, entry.bucket, entry.entity_id
+    FROM seo_sitemap_entries AS entry
+    JOIN translated ON translated.id = entry.entity_id
+    JOIN categories AS category ON category.id = entry.entity_id
+    WHERE entry.is_eligible AND entry.entity_type = 'category'
+        AND (NULLIF(BTRIM(category.description), '') IS NULL OR NULLIF(BTRIM(category.description_en), '') IS NOT NULL)
+"""
+
 
 # Grouped product pages show the availability of their other public variants.
 _VARIANT_PUBLIC_STATE = """
@@ -62,12 +95,27 @@ def _version(generation: int, digest: str | None) -> str:
 
 
 @public_router.get("/manifest", response_model=SitemapManifest, response_model_exclude_none=True)
-async def shop_manifest(session: AsyncSession = Depends(get_db_session)) -> SitemapManifest:
+async def shop_manifest(
+    session: AsyncSession = Depends(get_db_session),
+    locale: SitemapLocale = "uk",
+) -> SitemapManifest:
+    counts = ""
+    count_column = "shard.entry_count"
+    if locale == "en":
+        counts = f"""
+            JOIN (
+                SELECT entity_type, bucket, count(*) AS entry_count
+                FROM ({_ENGLISH_ENTRIES}) AS translated_entries
+                GROUP BY entity_type, bucket
+            ) AS translated_counts USING (entity_type, bucket)
+        """
+        count_column = "translated_counts.entry_count"
     rows = (await session.execute(text(f"""
         WITH product_states AS ({_PRODUCT_STATES}), summary AS ({_STATE_SUMMARY})
-        SELECT shard.entity_type, shard.bucket, shard.entry_count, shard.generation,
+        SELECT shard.entity_type, shard.bucket, {count_column}, shard.generation,
                GREATEST(shard.lastmod, summary.changed_at) AS lastmod, summary.digest
         FROM seo_sitemap_shards AS shard
+        {counts}
         LEFT JOIN summary ON shard.entity_type = 'product' AND shard.bucket = summary.bucket
         WHERE shard.entry_count > 0
         ORDER BY shard.entity_type, shard.bucket
@@ -138,7 +186,16 @@ async def shop_shard(
     entity_type: SitemapEntityType,
     bucket: int = Path(ge=1, le=2_147_483_647),
     session: AsyncSession = Depends(get_db_session),
+    locale: SitemapLocale = "uk",
 ) -> SitemapSnapshot:
+    language_filter = ""
+    if locale == "en":
+        language_filter = f"""
+            AND entry.entity_id IN (
+                SELECT entity_id FROM ({_ENGLISH_ENTRIES}) AS translated_entries
+                WHERE entity_type = :entity_type AND bucket = :bucket
+            )
+        """
     # Read the generation and canonical entries from one statement snapshot.
     rows = (await session.execute(text(f"""
         WITH product_states AS (
@@ -153,6 +210,7 @@ async def shop_shard(
             ON entry.entity_type = shard.entity_type
             AND entry.bucket = shard.bucket
             AND entry.is_eligible
+            {language_filter}
         LEFT JOIN product_states ON product_states.entity_id = entry.entity_id
         LEFT JOIN summary ON summary.bucket = shard.bucket
         WHERE shard.entity_type = :entity_type AND shard.bucket = :bucket

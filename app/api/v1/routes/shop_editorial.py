@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
@@ -81,6 +81,19 @@ def _brand_is_indexable(brand: Brand) -> bool:
         and isinstance(brand.slug, str)
         and re.fullmatch(PAGE_SLUG, brand.slug) is not None
         and _brand_copy_length(brand, "uk") >= EDITORIAL_MINIMUM_COPY_LENGTH
+    )
+
+
+def _brand_has_english_translation(brand: Brand) -> bool:
+    return len(_plain_text(brand.description_en)) + len(_plain_text(brand.history_en)) >= EDITORIAL_MINIMUM_COPY_LENGTH
+
+
+def _page_has_english_translation(page: ShopEditorialPage) -> bool:
+    return (
+        bool(page.title_en and page.title_en.strip())
+        and bool(page.intro_en and page.intro_en.strip())
+        and bool(page.content_en and page.content_en.strip())
+        and len(_plain_text(page.intro_en)) + len(_plain_text(page.content_en)) >= EDITORIAL_MINIMUM_COPY_LENGTH
     )
 
 
@@ -326,6 +339,7 @@ async def get_public_editorial_page(
 
 @public_router.get("/sitemap", response_model=ShopEditorialSitemapResponse)
 async def shop_editorial_sitemap(
+    locale: Literal["uk", "en"] = Query("uk"),
     session: AsyncSession = Depends(get_db_session),
 ) -> ShopEditorialSitemapResponse:
     today = _shop_today()
@@ -335,7 +349,11 @@ async def shop_editorial_sitemap(
         .order_by(ShopEditorialPage.slug.asc())
         .limit(10_000)
     )
-    pages = [page for page in editorial_pages.scalars().all() if _page_is_indexable(page, today)]
+    pages = [
+        page for page in editorial_pages.scalars().all()
+        if _page_is_indexable(page, today)
+        and (locale != "en" or _page_has_english_translation(page))
+    ]
     visibility = await CatalogVisibility.load(session)
     brands_result = await session.execute(
         select(Brand)
@@ -346,7 +364,11 @@ async def shop_editorial_sitemap(
         .order_by(Brand.slug.asc())
         .limit(1000)
     )
-    brands = [brand for brand in brands_result.scalars().all() if _brand_is_indexable(brand)]
+    brands = [
+        brand for brand in brands_result.scalars().all()
+        if _brand_is_indexable(brand)
+        and (locale != "en" or _brand_has_english_translation(brand))
+    ]
     items = [
         ShopEditorialSitemapItem(url_path=f"/brands/{brand.slug}", lastmod=_lastmod(brand.updated_at))
         for brand in brands

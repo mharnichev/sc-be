@@ -159,14 +159,22 @@ async def get_public_sitemap_lastmod(
 
 @public_router.get("/sitemap-entries", response_model=list[BlogEditorialSitemapEntry])
 async def list_public_sitemap_entries(
+    locale: EditorialLocale = Query("uk"),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[BlogEditorialSitemapEntry]:
+    conditions = [
+        BlogEditorialPost.status == "published",
+        BlogEditorialPost.is_noindex.is_(False),
+    ]
+    if locale == "en":
+        conditions.extend([
+            func.trim(BlogEditorialPost.title_en) != "",
+            func.trim(BlogEditorialPost.summary_en) != "",
+            func.trim(BlogEditorialPost.body_en) != "",
+        ])
     rows = (await session.execute(
         select(BlogEditorialPost.slug, BlogEditorialPost.modified_at)
-        .where(
-            BlogEditorialPost.status == "published",
-            BlogEditorialPost.is_noindex.is_(False),
-        )
+        .where(*conditions)
         .order_by(BlogEditorialPost.published_at.desc(), BlogEditorialPost.id.desc())
         .limit(_MAX_PUBLIC_SITEMAP_ENTRIES + 1)
     )).mappings().all()
