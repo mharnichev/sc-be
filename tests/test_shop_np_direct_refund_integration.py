@@ -37,8 +37,9 @@ from tests.test_shop_sales_integration import attach as attach_outbound, execute
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("kind", ["full", "partial"])
+@pytest.mark.parametrize("delayed_replay", [False, True])
 async def test_post_dispatch_refund_uses_inspected_quantities_and_never_moves_stock(
-        database, checkout_dependencies, online, monkeypatch, kind):
+        database, checkout_dependencies, online, monkeypatch, kind, delayed_replay):
     async with database() as session:
         actor = await session.get(AdminUser, 1)
         assert actor is not None
@@ -204,8 +205,40 @@ async def test_post_dispatch_refund_uses_inspected_quantities_and_never_moves_st
         await start(payload.model_copy(update={"quantities": {0: 2}}), str(uuid4()))
     assert error.value.detail["code"] == "direct_refund_carrier_quantities"
     key = str(uuid4())
-    started, replay = await asyncio.gather(start(payload, key), start(payload, key))
+    if delayed_replay:
+        with pytest.raises(HTTPException) as stale_revision:
+            await start(payload.model_copy(update={"expected_revision": ready.revision + 1}), key)
+        assert stale_revision.value.detail["code"] == "revision_conflict"
+        assert not requests
+        # Both requests initially see no claim. Let one commit before the
+        # other refreshes the order under the physical receipt lock.
+        reached_basis = asyncio.Event()
+        proceed = asyncio.Event()
+        original_basis = refunds.carrier_basis
+
+        async def pause_replay(session, order, receipt_id):
+            if asyncio.current_task() is replay_task:
+                reached_basis.set()
+                await proceed.wait()
+            return await original_basis(session, order, receipt_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(refunds, "carrier_basis", pause_replay)
+            async with asyncio.timeout(30), asyncio.TaskGroup() as group:
+                replay_task = group.create_task(start(payload, key))
+                await reached_basis.wait()
+                started = await start(payload, key)
+                proceed.set()
+            replay = replay_task.result()
+    else:
+        started, replay = await asyncio.gather(start(payload, key), start(payload, key))
     assert started.ext_ref == replay.ext_ref and len(requests) == 1
+    with pytest.raises(HTTPException) as other_key:
+        await start(payload, str(uuid4()))
+    assert other_key.value.detail["code"] == "direct_refund_already_claimed"
+    with pytest.raises(HTTPException) as changed_request:
+        await start(payload.model_copy(update={"expected_revision": ready.revision + 1}), key)
+    assert changed_request.value.detail["code"] == "direct_refund_already_claimed"
     assert sum(line["qty"] for line in requests[0]["items"]) == count
     assert requests[0].get("amount") == (10000 if kind == "partial" else None)
     pending = await customer_state()
