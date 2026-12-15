@@ -90,7 +90,7 @@ async def test_pagination_retries_rate_limit_and_transient_failure_only(monkeypa
     sleep = AsyncMock()
     monkeypatch.setattr("app.services.nova_poshta_directory.asyncio.sleep", sleep)
     assert await service._pages("getSettlements") == [{"Ref": "a"}]
-    assert [call.args[0] for call in sleep.await_args_list] == [60, 4]
+    assert [call.args[0] for call in sleep.await_args_list] == [120, 4]
     service.provider._request_api = AsyncMock(side_effect=HTTPException(502, "Invalid key"))
     with pytest.raises(HTTPException):
         await service._pages("getSettlements")
@@ -120,3 +120,95 @@ def test_public_routes_validate_queries_and_return_stable_empty_contract(monkeyp
     for q in ("", "x", "  "):
         assert client.get("/np/streets", params={"settlement_ref": ref, "q": q}).status_code == 422
     assert client.get("/np/branches", params={"settlement_ref": "invalid"}).status_code == 422
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method,size", [("getSettlements", 1500), ("getWarehouses", 2000)])
+async def test_directory_uses_small_fixed_pages_and_remembers_total(method, size, monkeypatch):
+    service = NovaPoshtaDirectory()
+    service.provider._request_api = AsyncMock(side_effect=[
+        {"data": [{"Ref": str(i)} for i in range(size)], "info": {"totalCount": str(size + 1)}},
+        {"data": [{"Ref": str(size)}]},
+    ])
+    monkeypatch.setattr("app.services.nova_poshta_directory.asyncio.sleep", AsyncMock())
+    assert len(await service._pages(method)) == size + 1
+    assert [call.kwargs["method_properties"] for call in service.provider._request_api.await_args_list] == [
+        {"Page": "1", "Limit": str(size)}, {"Page": "2", "Limit": str(size)},
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("last", [
+    {"data": []},
+    {"data": [{"Ref": "b"}], "info": {"totalCount": 2}},
+    {"data": [{"Ref": "b"}, {"Ref": "c"}, {"Ref": "d"}]},
+])
+async def test_directory_rejects_missing_rows_or_inconsistent_totals(last, monkeypatch):
+    service = NovaPoshtaDirectory()
+    service.provider._request_api = AsyncMock(side_effect=[
+        {"data": [{"Ref": "a"}], "info": {"totalCount": 3}}, last,
+    ])
+    monkeypatch.setattr("app.services.nova_poshta_directory.asyncio.sleep", AsyncMock())
+    with pytest.raises(ValueError):
+        await service._pages("getSettlements")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("code,delays", [(429, [120]), (503, [2]), (401, [])])
+async def test_directory_handles_real_http_status_without_logging_body(code, delays, monkeypatch, caplog):
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from unittest.mock import Mock
+    from fastapi import HTTPException
+
+    response = BytesIO(b'{"success":true,"data":[{"Ref":"a"}],"info":{"totalCount":1}}')
+    fetch = Mock(side_effect=[HTTPError("https://example.invalid", code, "private-body", {}, None), response])
+    monkeypatch.setattr("app.services.nova_poshta.urllib.request.urlopen", fetch)
+    sleep = AsyncMock()
+    monkeypatch.setattr("app.services.nova_poshta_directory.asyncio.sleep", sleep)
+    service = NovaPoshtaDirectory()
+    if delays:
+        assert await service._pages("getWarehouses") == [{"Ref": "a"}]
+    else:
+        with pytest.raises(HTTPException):
+            await service._pages("getWarehouses")
+    assert [call.args[0] for call in sleep.await_args_list] == delays
+    assert "private-body" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_directory_retries_timeout_on_same_page_and_logs_safe_context(monkeypatch, caplog):
+    from unittest.mock import Mock
+    from fastapi import HTTPException
+
+    fetch = Mock(side_effect=TimeoutError("private timeout details"))
+    monkeypatch.setattr("app.services.nova_poshta.urllib.request.urlopen", fetch)
+    sleep = AsyncMock()
+    monkeypatch.setattr("app.services.nova_poshta_directory.asyncio.sleep", sleep)
+    with pytest.raises(HTTPException) as error:
+        await NovaPoshtaDirectory()._pages("getSettlements")
+    assert error.value.status_code == 503
+    assert fetch.call_count == 5
+    assert [call.args[0] for call in sleep.await_args_list] == [2, 4, 8, 16]
+    assert "method=getSettlements page=1 attempts=5 status=503 cause=TimeoutError" in caplog.text
+    assert "private timeout details" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_throttling_budget_is_shared_across_pages(monkeypatch):
+    from fastapi import HTTPException
+
+    service = NovaPoshtaDirectory()
+    service.provider._request_api = AsyncMock(side_effect=[
+        HTTPException(502, "Too many requests"),
+        {"data": [{"Ref": "a"}], "info": {"totalCount": 2}},
+        HTTPException(429), HTTPException(429), HTTPException(429),
+    ])
+    sleep = AsyncMock()
+    monkeypatch.setattr("app.services.nova_poshta_directory.asyncio.sleep", sleep)
+    with pytest.raises(HTTPException) as error:
+        await service._pages("getSettlements")
+    assert error.value.status_code == 429
+    assert [call.args[0] for call in sleep.await_args_list] == [120, 5, 300, 600]
+    calls = service.provider._request_api.await_args_list
+    assert [call.kwargs["method_properties"]["Page"] for call in calls] == ["1", "1", "2", "2", "2"]

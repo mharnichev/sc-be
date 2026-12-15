@@ -19,9 +19,11 @@ from app.models.shop import DeliveryCache
 
 def test_directory_remains_in_single_release_migration_chain():
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert scripts.get_heads() == ["0129_shop_ingress_limits"]
+    # Later releases extend the same chain beyond the original 0129 head.
+    head, = scripts.get_heads()
+    history = [revision.revision for revision in scripts.walk_revisions(head=head)]
+    assert history.index("0129_shop_ingress_limits") < history.index("0110_nova_poshta_directory")
     assert scripts.get_revision("0129_shop_ingress_limits").down_revision == "0128_shop_payment_resolutions"
-    assert "0110_nova_poshta_directory" in {revision.revision for revision in scripts.walk_revisions()}
     assert scripts.get_revision("0110_nova_poshta_directory").down_revision == "0109_telegram_booking_funnel"
 
 

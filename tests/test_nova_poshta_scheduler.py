@@ -1,5 +1,6 @@
 """Refresh lifecycle: gated startup, retry after failure and cancellation on shutdown."""
 import asyncio
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -31,7 +32,10 @@ async def test_directory_scheduler_requires_enabled_and_key(monkeypatch, schedul
 
 async def test_refresh_runs_at_startup_retries_failure_and_honors_cancel(monkeypatch):
     events = []
-    service = SimpleNamespace(refresh=AsyncMock(side_effect=[RuntimeError("provider offline"), True]))
+    service = SimpleNamespace(
+        refresh=AsyncMock(side_effect=[RuntimeError("provider offline"), True, False]),
+        fresh_until=None,
+    )
 
     class Session:
         async def __aenter__(self):
@@ -44,6 +48,8 @@ async def test_refresh_runs_at_startup_retries_failure_and_honors_cancel(monkeyp
     async def sleep(seconds):
         events.append(seconds)
         if service.refresh.await_count == 2:
+            service.fresh_until = datetime.now(UTC) + timedelta(seconds=90)
+        elif service.refresh.await_count == 3:
             raise asyncio.CancelledError
 
     monkeypatch.setattr(directory, "NovaPoshtaDirectory", lambda: service)
@@ -52,5 +58,6 @@ async def test_refresh_runs_at_startup_retries_failure_and_honors_cancel(monkeyp
     monkeypatch.setattr(directory, "settings", SimpleNamespace(nova_poshta_directory_poll_seconds=3600))
     with pytest.raises(asyncio.CancelledError):
         await directory.run_nova_poshta_directory_scheduler()
-    assert service.refresh.await_count == 2
-    assert events == ["session", "close", 3600, "session", "close", 3600]
+    assert service.refresh.await_count == 3
+    assert events[:-1] == ["session", "close", 3600, "session", "close", 3600, "session", "close"]
+    assert events[-1] == pytest.approx(90, abs=1)
