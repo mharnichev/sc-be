@@ -11,7 +11,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.booking import BarberService, Booking, BookingStatus
+from app.models.booking import BarberService, BaseService, Booking, BookingStatus, Master
 from app.models.customer import Customer
 from app.models.promotion import Promotion, PromotionApplicationMode, PromotionDiscountType, PromotionEligibilityType
 from app.schemas.promotion import normalize_promotion_code
@@ -452,7 +452,10 @@ class PromotionService:
         promotions = (
             await session.execute(
                 select(Promotion)
-                .options(selectinload(Promotion.masters), selectinload(Promotion.base_services))
+                .options(
+                    selectinload(Promotion.masters).load_only(Master.id),
+                    selectinload(Promotion.base_services).load_only(BaseService.id),
+                )
                 .where(
                     Promotion.is_active.is_(True),
                     Promotion.is_public.is_(True),
