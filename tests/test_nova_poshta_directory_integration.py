@@ -265,3 +265,54 @@ async def test_manual_courier_address_preserves_delivery_without_street_director
         with pytest.raises(HTTPException) as error:
             await service.validate_order(session, order)
         assert error.value.status_code == 422
+
+
+@pytest.mark.anyio
+async def test_incomplete_branch_pages_preserve_snapshot_and_release_lock(database, monkeypatch):
+    await seed(database)
+    monkeypatch.setattr("app.services.nova_poshta_directory.settings.nova_poshta_api_key", "test-key")
+    service = NovaPoshtaDirectory()
+    import asyncio
+    from app.core.config import Settings
+
+    assert Settings.model_fields["nova_poshta_directory_refresh_hours"].default == 8
+    monkeypatch.setattr("app.services.nova_poshta_directory.settings.nova_poshta_directory_refresh_hours", 8)
+    events = []
+
+    async def wait(seconds):
+        events.append(seconds)
+
+    monkeypatch.setattr("app.services.nova_poshta_directory.asyncio",
+                        SimpleNamespace(sleep=wait, to_thread=asyncio.to_thread))
+    cities = {"data": [settlement("replacement")], "info": {"totalCount": "1"}}
+    first = {"data": [branch("new", "replacement")], "info": {"totalCount": "2"}}
+    responses = iter([
+        cities, first, {"data": []},
+        cities, first, {"data": [branch("second", "replacement", number="3")]},
+    ])
+
+    async def fetch(**kwargs):
+        events.append(kwargs["called_method"])
+        return next(responses)
+
+    service.provider._request_api = fetch
+    async with database() as session:
+        with pytest.raises(ValueError, match="Incomplete"):
+            await service.refresh(session)
+    async with database() as session:
+        assert await session.get(NovaPoshtaBranch, "branch") is not None
+        assert await session.get(NovaPoshtaBranch, "new") is None
+        state = await session.scalar(select(DeliveryCache).where(DeliveryCache.cache_key == DIRECTORY_KEY))
+        assert state.expires_at < datetime.now(UTC)
+    async with database() as session:
+        assert await service.refresh(session)
+        assert await session.get(NovaPoshtaBranch, "branch") is None
+        state = await session.scalar(select(DeliveryCache).where(DeliveryCache.cache_key == DIRECTORY_KEY))
+        assert state.payload_json == {"settlements": 1, "branches": 2}
+        assert state.expires_at > datetime.now(UTC)
+        assert state.expires_at - state.updated_at == timedelta(hours=8)
+        assert service.fresh_until == state.expires_at
+        expiry = state.expires_at
+        assert not await service.refresh(session)
+        assert service.fresh_until == expiry
+    assert events == ["getSettlements", 5, "getWarehouses", 5, "getWarehouses"] * 2

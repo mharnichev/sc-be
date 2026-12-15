@@ -5,6 +5,7 @@ import logging
 import unicodedata
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.error import HTTPError
 from weakref import WeakValueDictionary
 
 from fastapi import HTTPException
@@ -21,6 +22,9 @@ from app.services.nova_poshta import NovaPoshtaService
 
 logger = logging.getLogger(__name__)
 DIRECTORY_KEY = "np:directory:v1"
+_PAGE_SIZES = {"getSettlements": 1_500, "getWarehouses": 2_000}
+_PAGE_DELAY_SECONDS = 5
+_RATE_LIMIT_DELAYS = (120, 300, 600)
 POPULAR = ("Київ", "Львів", "Одеса", "Дніпро", "Харків", "Запоріжжя", "Вінниця", "Івано-Франківськ")
 _street_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
@@ -36,10 +40,16 @@ def truth(value: Any) -> bool:
 class NovaPoshtaDirectory:
     def __init__(self) -> None:
         self.provider = NovaPoshtaService()
+        self.fresh_until: datetime | None = None
 
     async def _pages(self, method: str) -> list[dict]:
         """Use provider totals and reject truncated/repeated pages before publishing."""
         rows: dict[str, dict] = {}
+        # Share the retry budget across pages so a throttled directory
+        # cannot hold the scheduler connection for hours.
+        limit_delays = iter(_RATE_LIMIT_DELAYS)
+        page_size = str(_PAGE_SIZES[method])
+        expected_total = None
         for page in range(1, 1001):
             for attempt in range(5):
                 try:
@@ -47,19 +57,38 @@ class NovaPoshtaDirectory:
                         response = await self.provider._request_api(
                             model_name="AddressGeneral" if method == "getWarehouses" else "Address",
                             called_method=method,
-                            method_properties={"Page": str(page), "Limit": "5000"},
+                            method_properties={"Page": str(page), "Limit": page_size},
                         )
                     break
                 except HTTPException as exc:
-                    limited = exc.status_code == 429 or "many requests" in str(exc.detail).lower()
-                    if attempt == 4 or not (limited or exc.status_code == 503):
+                    # The shared client wraps urllib HTTP errors as HTTP 503.
+                    cause = exc.__cause__
+                    code = cause.code if isinstance(cause, HTTPError) else exc.status_code
+                    limited = code == 429 or "many requests" in str(exc.detail).lower()
+                    transient = code in (408, 503) or (isinstance(cause, HTTPError) and 500 <= code < 600)
+                    delay = None
+                    if attempt < 4:
+                        if limited:
+                            delay = next(limit_delays, None)
+                        elif transient:
+                            delay = 2 ** (attempt + 1)
+                    if delay is None:
+                        logger.warning(
+                            "Nova Poshta directory request failed method=%s page=%d attempts=%d status=%d cause=%s limited=%s",
+                            method, page, attempt + 1, code, type(cause or exc).__name__, limited,
+                        )
                         raise
-                    await asyncio.sleep(60 if limited else 2 ** (attempt + 1))
+                    await asyncio.sleep(delay)
             batch = response["data"]
             info = response.get("info") or {}
             total = info.get("totalCount") if isinstance(info, dict) else None
+            if total is not None:
+                total = int(total)
+                if expected_total is not None and expected_total != total:
+                    raise ValueError(f"Inconsistent Nova Poshta {method} total")
+                expected_total = total
             if not batch:
-                if total is not None and len(rows) < int(total):
+                if expected_total is not None and len(rows) != expected_total:
                     raise ValueError(f"Incomplete Nova Poshta {method} directory")
                 return list(rows.values())
             before = len(rows)
@@ -70,12 +99,16 @@ class NovaPoshtaDirectory:
                 rows[ref] = item
             if len(rows) == before:
                 raise ValueError(f"Repeated Nova Poshta {method} page")
-            if total is not None and len(rows) >= int(total):
-                return list(rows.values())
-            await asyncio.sleep(1)
+            if expected_total is not None:
+                if len(rows) > expected_total:
+                    raise ValueError(f"Inconsistent Nova Poshta {method} total")
+                if len(rows) == expected_total:
+                    return list(rows.values())
+            await asyncio.sleep(_PAGE_DELAY_SECONDS)
         raise ValueError("Nova Poshta pagination safety limit exceeded")
 
     async def refresh(self, session: AsyncSession, *, force: bool = False) -> bool:
+        self.fresh_until = None
         if not settings.nova_poshta_api_key:
             return False
         # This scheduler owns the session. Finish any prior reads before
@@ -93,6 +126,7 @@ class NovaPoshtaDirectory:
                     select(DeliveryCache.expires_at).where(DeliveryCache.cache_key == DIRECTORY_KEY)
                 )
                 if expires_at and expires_at > datetime.now(UTC):
+                    self.fresh_until = expires_at
                     return False
             try:
                 locked = await connection.scalar(text("SELECT pg_try_advisory_lock(731028410)"))
@@ -114,9 +148,11 @@ class NovaPoshtaDirectory:
     async def _refresh_locked(self, session: AsyncSession, *, force: bool) -> bool:
         state = await session.scalar(select(DeliveryCache).where(DeliveryCache.cache_key == DIRECTORY_KEY))
         if state and state.expires_at > datetime.now(UTC) and not force:
+            self.fresh_until = state.expires_at
             return False
         await session.commit()
         settlements = await self._pages("getSettlements")
+        await asyncio.sleep(_PAGE_DELAY_SECONDS)
         branches = await self._pages("getWarehouses")
         if not settlements or not branches:
             raise ValueError("Refusing to replace Nova Poshta directory with an empty snapshot")
@@ -149,6 +185,7 @@ class NovaPoshtaDirectory:
             DeliveryCache.cache_key.like("np:street%"), DeliveryCache.updated_at < now - timedelta(days=7),
         ))
         await session.commit()
+        self.fresh_until = expires
         logger.info("Nova Poshta directory refreshed", extra=counts)
         return True
 
@@ -321,12 +358,17 @@ class NovaPoshtaDirectory:
 async def run_nova_poshta_directory_scheduler() -> None:
     directory = NovaPoshtaDirectory()
     while True:
+        delay = settings.nova_poshta_directory_poll_seconds
         try:
             with job_iteration("nova-poshta-directory-scheduler"):
                 async with AsyncSessionLocal() as session:
                     await directory.refresh(session)
+                # A restart may put the hourly poll out of phase with expiry.
+                if directory.fresh_until is not None:
+                    remaining = (directory.fresh_until - datetime.now(UTC)).total_seconds()
+                    delay = min(delay, max(1, remaining))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("Nova Poshta directory refresh failed; previous snapshot retained", extra={"error_type": type(exc).__name__})
-        await asyncio.sleep(settings.nova_poshta_directory_poll_seconds)
+        await asyncio.sleep(delay)
