@@ -8,12 +8,20 @@ from time import perf_counter
 from prometheus_client import CollectorRegistry, Gauge, Histogram, start_http_server
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine
+from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.tracing import RequestTrace, current, job, monitor_loop, query_id, record_sql
 
 logger = logging.getLogger(__name__)
+
+
+# Nested FastAPI routers expose only the leaf template on scope["route"].
+_TIMED_HANDLERS = {
+    "healthcheck", "list_public_masters", "list_public_service_catalog",
+    "list_catalog", "get_product_by_slug",
+}
 
 
 class ApiMetrics:
@@ -135,6 +143,19 @@ class ApiMetrics:
             nonlocal status
             if message["type"] == "http.response.start":
                 status = message["status"]
+                if (scope["method"] == "GET" and status == 200
+                        and scope["path"].startswith("/api/v1/public/")
+                        and getattr(scope.get("endpoint"), "__name__", None) in _TIMED_HANDLERS):
+                    headers = scope.get("headers", ())
+                    if ((b"x-soulcuts-timing", b"1") in headers
+                            and not any(k in (b"cookie", b"authorization") for k, _ in headers)):
+                        response = MutableHeaders(scope=message)
+                        response["cache-control"] = "private, no-store"
+                        response["server-timing"] = (
+                            f"api;dur={(perf_counter() - started) * 1000:.1f}, "
+                            f"pool;dur={sum(trace.acquire.values()) * 1000:.1f}, "
+                            f"sql;dur={trace.sql * 1000:.1f}, longest;dur={trace.longest * 1000:.1f}"
+                        )
             await send(message)
             if message["type"] == "http.response.body" and not message.get("more_body") and not recorded:
                 record(f"{status // 100}xx" if status else "incomplete")
