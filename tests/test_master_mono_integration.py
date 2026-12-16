@@ -320,3 +320,77 @@ async def test_signed_webhook_prioritizes_canonical_poll_without_replay(
         assert await poll_once(database) == {"checked": 0, "blocked": 0}
         assert (await invoke(database, service.read, order_id)).revision == payment.revision
         assert mock_provider["post_calls"] == 1
+
+
+async def test_old_paid_empty_checks_back_off_until_signal(database, checkout_dependencies, mock_provider, monkeypatch):
+    from datetime import timedelta
+    from app.services import mono_checkbox_poll as poll
+
+    monkeypatch.setattr(settings, "mono_checkbox_auto_enabled", True)
+    monkeypatch.setattr(settings, "mono_checkbox_poll_seconds", 0)
+    _, identifier, _ = await prepared(database, mock_provider)
+    mock_provider.update(status="success", checks=[])
+    hints = {}
+    for _ in range(2):
+        assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+        assert not hints
+    monkeypatch.setattr(poll, "_MIN_INTENT_AGE", timedelta(0))
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert identifier in hints
+    before = len(mock_provider["calls"])
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 0
+    assert len(mock_provider["calls"]) == before
+    state = await invoke(database, service.read, identifier)
+    assert state.paid and not state.receipt_accepted and not state.can_handover
+    async with database() as session:
+        await session.execute(text("""
+            INSERT INTO master_mono_webhook_signals(order_id, modified_at, received_at)
+            VALUES (:id, now(), now())
+        """), {"id": identifier})
+        await session.commit()
+    mock_provider.update(checks=[receipt()])
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert not hints
+    assert (await invoke(database, service.read, identifier)).can_handover
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    async with database() as session:
+        assert await session.scalar(select(func.count()).select_from(OrderPayment)) == 1
+        assert await session.scalar(select(func.count()).select_from(MasterMonoReceipt)) == 1
+
+
+async def test_empty_master_retry_deadline_and_processing_without_webhook(
+        database, checkout_dependencies, mock_provider, monkeypatch):
+    from datetime import timedelta
+    from app.services import mono_checkbox_poll as poll
+
+    monkeypatch.setattr(settings, "mono_checkbox_auto_enabled", True)
+    monkeypatch.setattr(settings, "mono_checkbox_poll_seconds", 30)
+    _, identifier, _ = await prepared(database, mock_provider)
+    mock_provider.update(status="success", checks=[])
+    hints = {}
+    start = datetime.now(UTC) + timedelta(days=8)
+    offset = timedelta()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return start + offset
+
+    monkeypatch.setattr(poll, "datetime", Clock)
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert not hints
+    offset += timedelta(seconds=31)
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert identifier in hints
+    offset += timedelta(seconds=299)
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 0
+    offset += timedelta(seconds=1)
+    check = receipt()
+    mock_provider.update(checks=[dict(check, status="process")])
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert not hints
+    assert not (await invoke(database, service.read, identifier)).can_handover
+    offset += timedelta(seconds=31)
+    mock_provider.update(checks=[check])
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert (await invoke(database, service.read, identifier)).can_handover

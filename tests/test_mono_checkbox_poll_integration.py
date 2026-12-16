@@ -251,3 +251,34 @@ async def test_expired_hint_is_only_for_the_same_attempt_and_revision(database, 
     else:
         assert (await poll.poll_once(database, expired={}))["checked"] == 1
     assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+
+
+@pytest.mark.parametrize("pdf", [True, False])
+async def test_only_old_verified_shop_receipt_with_pdf_can_wait(database, flags, monkeypatch, pdf):
+    from datetime import timedelta
+
+    identifier = await pending(database, flags)
+    flags["invoice_status"] = "success"
+    if not pdf:
+        flags["checks"][0].pop("file")
+    hints = {}
+    monkeypatch.setattr(settings, "mono_checkbox_poll_seconds", 0)
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert not hints  # Newly issued receipt.
+    monkeypatch.setattr(poll, "_MIN_INTENT_AGE", timedelta(0))
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert (identifier in hints) == pdf
+    before = len(flags["calls"])
+    assert (await poll.poll_once(database, expired=hints))["checked"] == int(not pdf)
+    if pdf:
+        assert len(flags["calls"]) == before
+    async with database() as session:
+        await session.execute(text("""
+            INSERT INTO shop_mono_webhook_signals(order_id, modified_at, received_at)
+            VALUES (:id, now(), now())
+        """), {"id": identifier})
+        await session.commit()
+    flags["invoice_status"] = "reversed"
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert not hints
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
