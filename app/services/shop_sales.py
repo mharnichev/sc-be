@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from fastapi import HTTPException
 from sqlalchemy import Connection, func, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import Load, selectinload
 
 from app.core.config import settings
 from app.models.admin_user import AdminUser
@@ -154,11 +154,16 @@ async def lock_admin_actors_in_order(session, *actor_ids):
     )).all()
 
 
-async def load_order(session, order_id, *, lock=False):
+async def load_order(session, order_id, *, lock=False, relationships=None):
     if lock:
         await session.execute(select(OrderItem).where(OrderItem.order_id == order_id)
             .order_by(OrderItem.id).with_for_update().execution_options(populate_existing=True))
-    stmt = select(Order).where(Order.id == order_id).options(selectinload(Order.items))
+    stmt = select(Order).where(Order.id == order_id)
+    if relationships is None:
+        stmt = stmt.options(selectinload(Order.items))
+    else:
+        # Keep nested evidence (e.g. invoice corrections) on its mapped strategy.
+        stmt = stmt.options(Load(Order).raiseload("*"), *(selectinload(r) for r in relationships))
     if lock:
         stmt = stmt.with_for_update()
     order = await session.scalar(stmt.execution_options(populate_existing=True))

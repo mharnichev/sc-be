@@ -1240,3 +1240,40 @@ async def test_mail_image_join_preserves_one_item_and_first_active_image(databas
         )
         assert len(items) == 1
         assert items[0]["image_url"] == "https://shop.example.test/1.webp"
+
+
+@pytest.mark.anyio
+async def test_mail_snapshot_reprices_automatic_promotion_and_keeps_preferred_image(database):
+    from app.models.category import Category
+    from app.models.shop import ProductImageVariant
+    from app.models.shop_promotion import ShopPromotion, ShopPromotionDiscountType, ShopPromotionTrigger
+
+    product_id, _ = await seed(database)
+    async with database() as session:
+        product = await session.get(Product, product_id)
+        product.shop_price = Decimal("100.00")
+        product.category = Category(name="Mail", slug="mail")
+        session.add(ShopPromotion(
+            name="Mail", trigger=ShopPromotionTrigger.automatic, categories=[product.category],
+            discount_type=ShopPromotionDiscountType.percent, discount_value=Decimal("10.00"),
+        ))
+        session.add(ProductImageVariant(
+            product_id=product_id, source_key="legacy", source_fingerprint="fixture",
+            preset="mail", recipe_version="1", status="succeeded", is_preferred=True,
+            source_url=product.image_url, output_url="https://shop.example.test/preferred.webp",
+        ))
+        await session.commit()
+
+    items = [{"product_id": product_id, "quantity": 1}]
+    async with database() as session:
+        expected, _, _ = await service.products_snapshot(session, items)
+    async with database() as session:
+        actual, _, _ = await service.products_snapshot(session, items, include_recovery=False)
+        assert actual == expected
+        assert actual[0]["price"] == "90.00"
+        assert actual[0]["image_url"] == "https://shop.example.test/preferred.webp"
+        (await session.scalar(select(ShopPromotion))).is_active = False
+        await session.commit()
+    async with database() as session:
+        updated, _, _ = await service.products_snapshot(session, items, include_recovery=False)
+        assert updated[0]["price"] == "100.00"

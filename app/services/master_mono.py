@@ -36,11 +36,11 @@ async def lock_invoice_reconciliation(session, order_id):
     await session.execute(select(func.pg_advisory_xact_lock(150, order_id)))
 
 
-async def actor_order(session, actor, order_id, *, lock=False, manager=False, check_test=True):
+async def actor_order(session, actor, order_id, *, lock=False, manager=False, check_test=True, relationships=None):
     actor = await sales_access.current_admin_actor(session, actor)
     if not (actor.is_superuser or (actor.can_manage_fiscal_settings if manager else actor.can_record_sales and actor.can_accept_qr_payments)):
         raise HTTPException(403, "Sales and QR payment permissions required")
-    order = await local_sales.load(session, order_id, lock=lock)
+    order = await local_sales.load(session, order_id, lock=lock, relationships=relationships)
     if manager:
         await sales_access.deny_master(session, actor)
     else:
@@ -882,9 +882,18 @@ async def refresh_archived(session, actor, order_id):
 
 
 async def refresh(session, actor, order_id, payload, raw_key):
+    # Each reload re-evaluates the latest observation after the row lock or flush.
+    # Keep the binding, candidate terminal evidence and receipt artifact intact.
+    latest = (select(Observation.id).where(Observation.order_id == order_id)
+              .order_by(Observation.id.desc()).limit(1).correlate(None).scalar_subquery())
+    relationships = (
+        Order.master_mono_create_request, Order.master_mono_binding, Order.master_mono_payment,
+        Order.master_mono_receipt, Order.master_mono_observations.and_(Observation.id == latest),
+        Order.payments, Order.handovers, Order.shipments, Order.qr_payment_attempts,
+    )
     from app.services.monobank_provider import MonobankError
     try:
-        actor, order = await actor_order(session, actor, order_id)
+        actor, order = await actor_order(session, actor, order_id, relationships=relationships)
         actor_snapshot = sales_access.snapshot_admin_actor(actor)
         actor_id = actor.id
         binding = order.__dict__.get("master_mono_binding")
@@ -894,7 +903,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
         if captured:
             await session.rollback()
             await lock_invoice_reconciliation(session, order_id)
-            actor, order = await actor_order(session, actor_snapshot, order_id)
+            actor, order = await actor_order(session, actor_snapshot, order_id, relationships=relationships)
             binding = order.master_mono_binding
         request = order.__dict__.get("master_mono_create_request")
         key = operation_key(raw_key, f"master-mono-refresh:{actor_id}:{order_id}")
@@ -927,7 +936,8 @@ async def refresh(session, actor, order_id, payload, raw_key):
                 fiscal_proof = await provider.get_fiscal_checks(invoice_id)
         except MonobankError as error:
             status = error.code
-        actor, order = await actor_order(session, actor_snapshot, order_id, lock=True, check_test=not captured)
+        actor, order = await actor_order(session, actor_snapshot, order_id, lock=True, check_test=not captured,
+                                         relationships=relationships)
         binding = order.master_mono_binding
         replay = await previous(session, key, request_hash)
         if replay:
@@ -956,7 +966,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
                 if changed:
                     order.revision += 1
                 await session.flush()
-                result = view(session, await local_sales.load(session, order_id))
+                result = view(session, await local_sales.load(session, order_id, relationships=relationships))
                 intent.order_id, intent.response_json = order_id, command_snapshot(result)
                 await session.commit()
                 return result
@@ -967,7 +977,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
                 evidence = await record_payment(session, order, binding, payment_proof, now)
                 order.payment_method = "card"
                 await session.flush()
-                order = await local_sales.load(session, order_id)
+                order = await local_sales.load(session, order_id, relationships=relationships)
             if not canonical_payment(order):
                 fail("master_mono_payment_conflict", "The original payment proof is invalid")
             if fiscal_proof:
@@ -998,7 +1008,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
         session.add(Observation(order_id=order.id, status=status, proof=proof, proof_hash=digest(proof), created_at=now))
         order.revision += 1
         await session.flush()
-        order = await local_sales.load(session, order_id)
+        order = await local_sales.load(session, order_id, relationships=relationships)
         result = view(session, order)
         intent.order_id, intent.response_json = order_id, command_snapshot(result)
         guard(session, binding)

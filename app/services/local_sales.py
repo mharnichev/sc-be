@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncConnection
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import Load, selectinload
 
 from app.core.config import settings
 from app.models.admin_user import AdminUser
@@ -81,10 +81,14 @@ async def response(order, session, actor):
     return result
 
 
-async def load(session, order_id, *, lock=False):
+async def load(session, order_id, *, lock=False, relationships=None):
     if lock:
         await session.execute(select(OrderItem).where(OrderItem.order_id == order_id).order_by(OrderItem.id).with_for_update())
-    stmt = select(Order).options(selectinload(Order.items)).where(Order.id == order_id).execution_options(populate_existing=True)
+    stmt = select(Order).where(Order.id == order_id).execution_options(populate_existing=True)
+    if relationships is None:
+        stmt = stmt.options(selectinload(Order.items))
+    else:
+        stmt = stmt.options(Load(Order).raiseload("*"), *(selectinload(r) for r in relationships))
     if lock:
         stmt = stmt.with_for_update()
     order = (await session.execute(stmt)).scalar_one_or_none()

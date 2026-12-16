@@ -15,7 +15,7 @@ from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError, DBAPIError
 
 from app.core.config import settings
-from app.models.order import OrderIntent, OrderPayment, OrderStatus
+from app.models.order import Order, OrderIntent, OrderPayment, OrderStatus
 from app.models.shop_payments import ShopPaymentIntent as Intent, ShopPaymentEvidence as Evidence
 from app.models.shop_sales import ShopPaymentConfirmation, ShopOperationAudit
 from app.schemas.shop_payments import PaymentReadiness, PaymentState
@@ -149,6 +149,15 @@ async def read(session, actor, order_id, *, verification_status=None):
         verification_status=verification_status)
 
 
+# validate_order and its carrier/NP return checks need these relationships.
+# Successful payments and archived-order handling keep the full locked snapshot.
+_VERIFY_FACTS = (
+    Order.items, Order.payments, Order.qr_payment_attempts, Order.handovers,
+    Order.shop_fulfillment_fact, Order.shop_payment_resolutions, Order.shop_np_returns,
+    Order.shop_carrier_returns, Order.shop_checkbox_returns,
+)
+
+
 def validate_order(order, revision):
     from app.services.shop_payment_resolutions import payment_blocked
     if payment_blocked(order):
@@ -233,9 +242,12 @@ async def command(session, actor, order_id, payload, raw_key, operation):
     key = operation_key(raw_key, f"shop-r2-{operation}:{actor_id}:{order_id}")
     request_hash = digest(payload.model_dump(mode="json"))
     try:
-        order = await sales.load_order(session, order_id)
+        # The read permission check needs no collections. Both decisions below
+        # use freshly loaded order facts under the original row locks.
+        order = await sales.load_order(session, order_id, relationships=())
         actor = await sales.current_actor(session, actor_snapshot, "read", order)
-        existing = await session.scalar(select(Intent).where(Intent.order_id == order_id))
+        existing = await session.scalar(select(Intent).where(Intent.order_id == order_id)
+            .execution_options(populate_existing=True))
         previous = await session.get(OrderIntent, key)
         if previous:
             if previous.payload_hash != request_hash:
@@ -253,12 +265,16 @@ async def command(session, actor, order_id, payload, raw_key, operation):
                 await manual_guard(session)
                 if existing.profile_hash != digest(manual_policy()):
                     sales.fail("manual_cod_profile_mismatch", "Settlement policy differs from the stored binding")
-        order = await sales.load_order(session, order_id, lock=True)
+        order = await sales.load_order(session, order_id, lock=True,
+            relationships=_VERIFY_FACTS if operation == "verify" else None)
         command_intent = await claim_intent(session, key, request_hash)
         if command_intent.response_json:
             return PaymentState.model_validate(command_intent.response_json)
         validate_order(order, payload.expected_revision)
-        binding = await session.scalar(select(Intent).where(Intent.order_id == order_id).with_for_update())
+        # The preflight intent is still in the identity map. Another transaction
+        # may have pinned its invoice before we acquired the order lock.
+        binding = await session.scalar(select(Intent).where(Intent.order_id == order_id)
+            .with_for_update().execution_options(populate_existing=True))
         provider = gateway()
         asserted_profile = manual_policy() if operation == "manual_cod" else provider.profile
         if (not asserted_profile or payload.expected_profile_id != asserted_profile["id"]
@@ -302,8 +318,10 @@ async def command(session, actor, order_id, payload, raw_key, operation):
                 except MonobankError as error:
                     error_reporting.provider_failure("payment_verify", error.code, order_id=order_id)
                     proof, status = None, error.code
-                actor = await sales.current_actor(session, actor_snapshot, "read", await sales.load_order(session, order_id))
-                order = await sales.load_order(session, order_id, lock=True)
+                order = await sales.load_order(session, order_id, relationships=())
+                actor = await sales.current_actor(session, actor_snapshot, "read", order)
+                order = await sales.load_order(session, order_id, lock=True,
+                    relationships=None if status == "success" else _VERIFY_FACTS)
                 await guard(session, gateway())
                 binding = await session.scalar(select(Intent).where(Intent.order_id == order_id).with_for_update().execution_options(populate_existing=True))
                 pinned(binding, gateway())
