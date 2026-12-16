@@ -28,6 +28,8 @@ async def run_sms_queue_worker() -> None:
     # Cancellation drains the separate sample session before the worker exits.
     async with TaskGroup() as samples:
         while True:
+            # Back off empty polls without changing active batches or OTP result polling.
+            delay = max(1.0, settings.sms_queue_poll_seconds)
             try:
                 with job_iteration("sms-queue-worker"):
                     # Only the recovery scan touches terminal history. Keep OTP,
@@ -40,6 +42,7 @@ async def run_sms_queue_worker() -> None:
                         next_sample = loop.time() + 60.0
                         sample = samples.create_task(_sample_queue(queue))
                     if has_work:
+                        delay = settings.sms_queue_poll_seconds
                         remaining = settings.sms_queue_batch_size
                         while remaining:
                             width = min(remaining, settings.sms_queue_concurrency)
@@ -55,4 +58,4 @@ async def run_sms_queue_worker() -> None:
             except Exception as exc:
                 # Never log provider payloads, OTPs or bound SQL message bodies.
                 logger.error("SMS queue worker iteration failed", extra={"error_type": type(exc).__name__})
-            await asyncio.sleep(settings.sms_queue_poll_seconds)
+            await asyncio.sleep(delay)
