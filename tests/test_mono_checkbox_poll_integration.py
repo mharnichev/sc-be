@@ -172,3 +172,82 @@ async def test_disabled_or_production_never_polls(database, flags, monkeypatch):
     monkeypatch.setattr(settings,'app_env','production')
     assert await poll.poll_once(database) == {'checked':0,'blocked':0}
     assert len(flags['calls']) == before
+
+
+async def test_old_expired_shop_rechecks_and_resumes_fast_polling(database, flags, monkeypatch):
+    from datetime import datetime, timedelta
+
+    await pending(database, flags)
+    monkeypatch.setattr(settings, "mono_checkbox_poll_seconds", 30)
+    flags["invoice_status"] = "expired"
+    hints = {}
+    start = datetime.now(poll.UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return start + offset
+
+    monkeypatch.setattr(poll, "datetime", Clock)
+    offset = timedelta(minutes=1)
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert not hints
+    offset = timedelta(days=8)
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert len(hints) == 1
+    calls = len(flags["calls"])
+    offset += timedelta(minutes=9)
+    assert await poll.poll_once(database, expired=hints) == {"checked": 0, "blocked": 0}
+    assert len(flags["calls"]) == calls
+    flags["invoice_status"] = "processing"
+    offset += timedelta(minutes=1)
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert not hints
+    offset += timedelta(seconds=31)
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+
+
+async def test_signed_signal_wakes_expired_shop_for_late_payment(database, flags, monkeypatch):
+    from datetime import timedelta
+
+    identifier = await pending(database, flags)
+    monkeypatch.setattr(poll, "_MIN_INTENT_AGE", timedelta(0))
+    hints = {}
+    flags["invoice_status"] = "expired"
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert identifier in hints
+    async with database() as session:
+        await session.execute(text('''
+            INSERT INTO shop_mono_webhook_signals(order_id, modified_at, received_at)
+            VALUES (:id, now(), now())
+        '''), {"id": identifier})
+        await session.commit()
+    flags["invoice_status"] = "success"
+    assert await poll.poll_once(database, expired=hints) == {"checked": 1, "blocked": 0}
+    assert not hints
+    async with database() as session:
+        assert await session.scalar(select(func.count()).select_from(OrderPayment)) == 1
+        assert await session.scalar(select(func.count()).select_from(ShopMonoCheckboxReceipt)) == 1
+
+
+@pytest.mark.parametrize("reason", ["restart", "revision", "other_owner"])
+async def test_expired_hint_is_only_for_the_same_attempt_and_revision(database, flags, monkeypatch, reason):
+    from datetime import timedelta
+
+    identifier = await pending(database, flags)
+    monkeypatch.setattr(poll, "_MIN_INTENT_AGE", timedelta(0))
+    monkeypatch.setattr(settings, "mono_checkbox_poll_seconds", 0)
+    hints = {}
+    flags["invoice_status"] = "expired"
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
+    assert identifier in hints
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 0
+    if reason == "restart":
+        hints = {}
+    elif reason == "revision":
+        async with database() as session:
+            await session.execute(text("UPDATE orders SET revision=revision+1 WHERE id=:id"), {"id": identifier})
+            await session.commit()
+    else:
+        assert (await poll.poll_once(database, expired={}))["checked"] == 1
+    assert (await poll.poll_once(database, expired=hints))["checked"] == 1
