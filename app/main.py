@@ -206,5 +206,11 @@ app.add_middleware(
     engines={"main": engine, "ingress": ingress_engine},
 )
 
+
+@app.get("/healthz", include_in_schema=False)
+async def liveness() -> JSONResponse:
+    return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+
+
 app.include_router(api_router, prefix="/api/v1")
 app.mount(settings.upload_url_prefix, StaticFiles(directory=settings.upload_dir, check_dir=False), name="media")
