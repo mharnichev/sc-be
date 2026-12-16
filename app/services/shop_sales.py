@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from fastapi import HTTPException
 from sqlalchemy import Connection, func, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Load, selectinload
+from sqlalchemy.orm import Load, joinedload, selectinload
 
 from app.core.config import settings
 from app.models.admin_user import AdminUser
@@ -163,7 +163,11 @@ async def load_order(session, order_id, *, lock=False, relationships=None):
         stmt = stmt.options(selectinload(Order.items))
     else:
         # Keep nested evidence (e.g. invoice corrections) on its mapped strategy.
-        stmt = stmt.options(Load(Order).raiseload("*"), *(selectinload(r) for r in relationships))
+        # Join only scalar evidence on unlocked reads. Keep collections separate
+        # and reload related rows after acquiring the order lock on writes.
+        loaders = (selectinload(r) if lock or r.property.uselist else joinedload(r)
+                   for r in relationships)
+        stmt = stmt.options(Load(Order).raiseload("*"), *loaders)
     if lock:
         stmt = stmt.with_for_update()
     order = await session.scalar(stmt.execution_options(populate_existing=True))
