@@ -44,7 +44,14 @@ async def _payment_order(session, order_id):
     return order
 
 
-async def poll_once(session_factory):
+# Only a scheduling hint. Restart, eviction or another owner writing the
+# durable attempt timestamp restores normal polling. Never cache bank data.
+_EXPIRED_LIMIT = 1024
+_EXPIRED_INTERVAL = timedelta(minutes=10)
+_MIN_INTENT_AGE = timedelta(days=7)
+
+
+async def poll_once(session_factory, *, expired: dict[int, tuple[int, datetime]] | None = None):
     """One bounded provider batch, serialized across processes with a session lease."""
     if not settings.mono_checkbox_auto_enabled:
         return {"checked": 0, "blocked": 0}
@@ -68,17 +75,21 @@ async def poll_once(session_factory):
         now = datetime.now(UTC)
         cutoff = now - timedelta(seconds=settings.mono_checkbox_poll_seconds)
         archive_cutoff = now - timedelta(seconds=max(settings.mono_checkbox_poll_seconds, 300))
+        hints = expired if expired is not None else {}
         candidates = (await lease.execute(text("""
           WITH invoices AS (
-            SELECT 'shop' AS kind,b.order_id,b.operator_id,b.created_at,o.status::text='cancelled' AS archived
+            SELECT 'shop' AS kind,b.order_id,b.operator_id,b.created_at,h.attempt AS expired_at,o.status::text='cancelled' AS archived
             FROM shop_payment_intents b JOIN orders o ON o.id=b.order_id
+            LEFT JOIN unnest(CAST(:ids AS integer[]), CAST(:revisions AS integer[]),
+                             CAST(:attempts AS timestamptz[])) h(order_id, revision, attempt)
+              ON h.order_id=b.order_id AND h.revision=o.revision
             WHERE :shop_available AND b.mode='prepayment' AND b.invoice_id IS NOT NULL
               AND b.profile->>'external_fiscalization_disabled'='false'
               AND (o.status::text NOT IN ('completed','cancelled') OR (o.status::text='cancelled'
                 AND EXISTS (SELECT 1 FROM shop_operation_audits a WHERE a.order_id=o.id AND a.operation='owner_cancel_order')
                 AND NOT EXISTS (SELECT 1 FROM order_payments p WHERE p.order_id=o.id)))
             UNION ALL
-            SELECT 'master',q.order_id,q.operator_id,COALESCE(b.created_at,q.created_at),o.status::text='cancelled'
+            SELECT 'master',q.order_id,q.operator_id,COALESCE(b.created_at,q.created_at),NULL,o.status::text='cancelled'
             FROM master_mono_create_requests q JOIN orders o ON o.id=q.order_id
             LEFT JOIN master_mono_bindings b ON b.create_request_id=q.id
             WHERE :master_available AND NOT o.simulation
@@ -89,26 +100,31 @@ async def poll_once(session_factory):
                 AND (b.id IS NOT NULL OR EXISTS (SELECT 1 FROM master_mono_create_candidates c WHERE c.request_id=q.id)
                   OR EXISTS (SELECT 1 FROM shop_operation_audits a WHERE a.order_id=o.id AND a.operation='owner_cancel_pos_invoice'))))
             UNION ALL
-            SELECT 'master_refund',r.order_id,r.operator_id,r.created_at,false
+            SELECT 'master_refund',r.order_id,r.operator_id,r.created_at,NULL,false
             FROM master_mono_refunds r JOIN orders o ON o.id=r.order_id
             WHERE :master_available AND NOT o.simulation
               AND (r.bank_proof IS NULL OR r.receipt_id IS NULL)
-          ) SELECT i.kind,i.order_id,i.operator_id FROM invoices i
+          ) SELECT i.kind,i.order_id,i.operator_id,i.created_at FROM invoices i
           LEFT JOIN mono_checkbox_poll_state p ON p.kind=i.kind AND p.order_id=i.order_id
           LEFT JOIN master_mono_webhook_signals w ON i.kind IN ('master','master_refund') AND w.order_id=i.order_id
           LEFT JOIN shop_mono_webhook_signals sw ON i.kind='shop' AND sw.order_id=i.order_id
           WHERE p.last_attempt_at IS NULL OR COALESCE(w.received_at,sw.received_at) > p.last_attempt_at
-            OR p.last_attempt_at<=CASE WHEN i.archived
-            THEN CAST(:archive_cutoff AS timestamptz) ELSE CAST(:cutoff AS timestamptz) END
+            OR p.last_attempt_at<=CASE WHEN i.archived THEN CAST(:archive_cutoff AS timestamptz)
+              WHEN i.expired_at=p.last_attempt_at THEN CAST(:expired_cutoff AS timestamptz)
+              ELSE CAST(:cutoff AS timestamptz) END
           ORDER BY (COALESCE(w.received_at,sw.received_at) > COALESCE(p.last_attempt_at,i.created_at)) DESC NULLS LAST,
                    COALESCE(p.last_attempt_at,i.created_at),i.kind,i.order_id LIMIT :limit
-        """), {"cutoff":cutoff, "archive_cutoff":archive_cutoff, "limit":settings.mono_checkbox_poll_batch_size,
+        """), {"ids":list(hints), "revisions":[v[0] for v in hints.values()],
+            "attempts":[v[1] for v in hints.values()], "expired_cutoff":min(cutoff, now - _EXPIRED_INTERVAL),
+            "cutoff":cutoff, "archive_cutoff":archive_cutoff, "limit":settings.mono_checkbox_poll_batch_size,
             "shop_available":shop_available, "master_available":master_available})).mappings().all()
         await lease.commit()
         for row in candidates:
             if lease.bind.invalidated:
                 raise RuntimeError("Provider poll lease lost")
             attempted_at = datetime.now(UTC)
+            if row["kind"] == "shop":
+                hints.pop(row["order_id"], None)
             telemetry_token = error_reporting.poll_context.set(True)
             try:
                 # The candidate read is committed. Reuse the pinned connection
@@ -155,6 +171,11 @@ async def poll_once(session_factory):
                                 expected_revision=order.revision, expected_profile_id=binding.profile_id,
                                 expected_profile_hash=binding.profile_hash, invoice_id=invoice), str(uuid4()), 'verify')
                             if not result.payment:
+                                if (expired is not None and result.verification_status == "expired"
+                                        and row["created_at"] <= now - _MIN_INTENT_AGE):
+                                    if len(hints) >= _EXPIRED_LIMIT:
+                                        hints.pop(next(iter(hints)))
+                                    hints[row["order_id"]] = (result.revision, attempted_at)
                                 checked += 1
                                 continue
                             order = await _payment_order(session, order.id)
@@ -188,10 +209,11 @@ async def poll_once(session_factory):
 
 async def run_mono_checkbox_scheduler():
     from app.core.database import AsyncSessionLocal
+    expired = {}
     while True:
         try:
             with job_iteration("mono-checkbox-payment-receipt-scheduler"):
-                await poll_once(AsyncSessionLocal)
+                await poll_once(AsyncSessionLocal, expired=expired)
         except asyncio.CancelledError:
             raise
         except Exception:
