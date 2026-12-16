@@ -10,12 +10,12 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Callable
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, or_, select, tuple_
+from sqlalchemy import case, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
-from app.core.job_metrics import job_iteration
+from app.core.job_metrics import job_iteration, record_items
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.booking import BarberService, Booking, BookingServiceItem, BookingStatus, Master
@@ -321,6 +321,25 @@ class RepeatBookingService:
         )
         return offer
 
+    @staticmethod
+    def _past_service_delays(now: datetime):
+        # Any late item defers the entire visit. Only filter services whose
+        # public ID is known here; redirected visits still need snapshot_service_ids.
+        overrides = settings.repeat_booking_service_delay_days
+        cutoff = case(
+            {key: now - timedelta(days=days) for key, days in overrides.items()},
+            value=BarberService.id,
+            else_=now - timedelta(days=settings.repeat_booking_delay_days),
+        )
+        late = select(BarberService.id).where(
+            BarberService.master_id == Booking.master_id,
+            Booking.completed_at > cutoff,
+        ).correlate(Booking)
+        items = select(BookingServiceItem.id).where(BookingServiceItem.booking_id == Booking.id)
+        late_item = items.where(BookingServiceItem.service_id.in_(late)).exists()
+        late_single = ~items.exists() & Booking.service_id.in_(late)
+        return or_(Booking.redirected_from_master_id.is_not(None), ~(late_item | late_single))
+
     async def discover_due(self, session: AsyncSession, *, at: datetime | None = None) -> int:
         now = at or self.now()
         earliest_days = min(
@@ -354,10 +373,14 @@ class RepeatBookingService:
         # ones. Avoid streaming the entire quiet-hours backlog every minute.
         if not settings.repeat_booking_service_delay_days:
             candidates = candidates.limit(batch_size)
+        else:
+            candidates = candidates.where(self._past_service_delays(now))
         rows = await session.stream_scalars(candidates)
         created = 0
+        scanned = 0
         try:
             async for booking in rows:
+                scanned += 1
                 service_ids = self.snapshot_service_ids(booking)
                 if self.scheduled_time(booking.completed_at, service_ids) > now:
                     continue
@@ -371,6 +394,8 @@ class RepeatBookingService:
                     break
         finally:
             await rows.close()
+        record_items("scanned", scanned)
+        record_items("scheduled_or_skipped", created)
         return created
 
     async def _skip(

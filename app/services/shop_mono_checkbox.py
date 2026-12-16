@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import settings
-from app.models.order import OrderIntent
+from app.models.order import Order, OrderIntent
 from app.models.shop_mono_checkbox import ShopMonoCheckboxReceipt as Receipt, ShopMonoCheckboxObservation as Observation, ShopMonoCheckboxArtifact as Artifact
 from app.models.shop_sales import ShopOperationAudit
 from app.schemas.shop_mono_checkbox import DirectReceiptState
@@ -250,6 +250,20 @@ async def read(session, actor, order_id):
     return result
 
 
+async def _receipt_order(session, order_id, *, lock=False):
+    # Include every internal issuer conflict plus canonical payment evidence.
+    # Only the newest observation can authorize a receipt, even if it is invalid.
+    latest = (select(Observation.id).where(Observation.order_id == order_id)
+              .order_by(Observation.id.desc()).limit(1).correlate(None).scalar_subquery())
+    return await sales.load_order(session, order_id, lock=lock, relationships=(
+        Order.shop_payment_intent, Order.shop_payment_confirmation, Order.shop_payment_evidence,
+        Order.payments, Order.shop_checkbox_binding, Order.shop_checkbox_documents,
+        Order.shop_fiscal_documents, Order.shop_financial_returns, Order.shop_carrier_returns,
+        Order.shop_checkbox_returns, Order.shop_mono_checkbox_receipt,
+        Order.shop_mono_checkbox_observations.and_(Observation.id == latest),
+    ))
+
+
 async def refresh(session, actor, order_id, payload, raw_key):
     from app.services.monobank_provider import MonobankError
     actor_snapshot = sales_access.snapshot_admin_actor(actor)
@@ -257,7 +271,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
     key = operation_key(raw_key, f"shop-mono-checkbox:{actor_id}:{order_id}")
     request_hash = digest(payload.model_dump(mode="json"))
     try:
-        order = await sales.load_order(session, order_id)
+        order = await _receipt_order(session, order_id)
         actor = await sales.current_actor(session, actor_snapshot, "read", order)
         previous = await session.get(OrderIntent, key)
         if previous:
@@ -289,7 +303,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
         except MonobankError as error:
             error_reporting.provider_failure("receipt_verify", error.code, order_id=order_id)
             proof, status = None, error.code
-        order = await sales.load_order(session, order_id, lock=True)
+        order = await _receipt_order(session, order_id, lock=True)
         actor = await sales.current_actor(session, actor_snapshot, "read", order)
         if await direct_refund_active(session, order.id):
             sales.fail("direct_refund_active", "Use the direct refund reconciliation for this invoice")
@@ -339,7 +353,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
         session.add(ShopOperationAudit(order_id=order.id, operator_id=actor.id, operation="mono_checkbox_refresh",
             request_key=key, facts={"status":status,"invoice_id":invoice_id}, created_at=datetime.now(UTC)))
         await session.flush()
-        order = await sales.load_order(session, order_id)
+        order = await _receipt_order(session, order_id)
         result = await view(session, actor, order)
         command.order_id, command.response_json = order.id, result.model_dump(mode="json")
         await guard(session, order)

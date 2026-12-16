@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 
 from app.api.v1.routes import bookings as routes
 from app.api.v1.routes import repeat_booking as repeat_routes
@@ -100,6 +100,13 @@ async def test_discovery_skips_full_page_of_longer_delays_and_limits_due_offers(
         await session.commit()
 
     async with database() as session:
+        loaded = []
+
+        @event.listens_for(session.sync_session, "loaded_as_persistent")
+        def track_loaded(_, instance):
+            if isinstance(instance, Booking):
+                loaded.append(instance.id)
+
         offers = select(RepeatBookingOffer.completed_booking_id).where(
             RepeatBookingOffer.completed_booking_id.in_(visits)
         ).order_by(RepeatBookingOffer.id)
@@ -108,9 +115,46 @@ async def test_discovery_skips_full_page_of_longer_delays_and_limits_due_offers(
         assert await repeat_booking_service.discover_due(session, at=now) == 1
         assert (await session.scalars(offers)).all() == visits[1:]
         assert await repeat_booking_service.discover_due(session, at=now) == 0
+        # The first visit includes a slow service. Do not hydrate it on every pass.
+        assert visits[0] not in loaded
         monkeypatch.setattr(settings, "repeat_booking_service_delay_days", {})
         assert await repeat_booking_service.discover_due(session, at=now + timedelta(days=19)) == 1
         assert (await session.scalars(offers)).all() == [*visits[1:], visits[0]]
+
+
+@pytest.mark.anyio
+async def test_discovery_without_line_items_uses_public_service_delay(database, scenario, monkeypatch):
+    from app.models.booking import BaseService
+
+    now = datetime(2026, 9, 12, 12, tzinfo=UTC)
+    completed = now - timedelta(days=5)
+    async with database() as session:
+        public = Master(full_name="Public barber")
+        base = BaseService(name="Cut", duration_minutes=30, price=500)
+        service = await session.get(BarberService, scenario["service_ids"][0])
+        service.base_service = base
+        mapped = BarberService(master=public, base_service=base, name="Cut", duration_minutes=30, price=500)
+        session.add(mapped)
+        await session.flush()
+        monkeypatch.setattr(settings, "repeat_booking_delay_days", 28)
+        monkeypatch.setattr(settings, "repeat_booking_service_delay_days", {mapped.id: 2})
+        visits = [
+            Booking(master_id=scenario["master_id"], customer_id=scenario["customer_id"],
+                    redirected_from_master_id=source, service_id=service.id,
+                    customer_name="Repeat", customer_phone=PHONE,
+                    start_at=completed - timedelta(hours=1), end_at=completed,
+                    completed_at=completed, status=BookingStatus.completed)
+            for source in (None, public.id)
+        ]
+        session.add_all(visits)
+        await session.commit()
+
+    async with database() as session:
+        assert await repeat_booking_service.discover_due(session, at=now) == 1
+        result = await session.scalar(select(RepeatBookingOffer).where(
+            RepeatBookingOffer.completed_booking_id == visits[1].id
+        ))
+        assert result.service_ids == [mapped.id]
 
 
 @pytest.fixture

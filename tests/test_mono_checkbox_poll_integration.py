@@ -3,7 +3,8 @@ import asyncio
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, func, text
+from fastapi import HTTPException
+from sqlalchemy import event, select, func, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import settings
@@ -75,12 +76,74 @@ async def test_concurrent_batches_share_lease_and_cooldown(database, flags):
     assert sum(result['checked'] for result in results) == 1
 
 
+async def test_invoice_bound_after_preflight_is_rechecked_under_lock(database, flags, monkeypatch):
+    identifier, _ = await seed(database)
+    intent = await call(database, payments.command, identifier,
+        dto.InvoiceIntentCommand(expected_revision=1, **assertion()), str(uuid4()), "invoice_intent")
+    original = payments.sales.load_order
+    bound = False
+
+    async def bind_before_lock(session, order_id, **kwargs):
+        nonlocal bound
+        if kwargs.get("lock") and not bound:
+            async with database() as concurrent:
+                await concurrent.execute(text("""
+                    UPDATE shop_payment_intents SET invoice_id='firstInvoice'
+                    WHERE order_id=:order_id AND invoice_id IS NULL
+                """), {"order_id": identifier})
+                await concurrent.commit()
+            bound = True
+        return await original(session, order_id, **kwargs)
+
+    monkeypatch.setattr(payments.sales, "load_order", bind_before_lock)
+    with pytest.raises(HTTPException) as error:
+        await call(database, payments.command, identifier, dto.VerifyInvoiceCommand(
+            expected_revision=intent.revision, invoice_id="differentInvoice", **assertion()),
+            str(uuid4()), "verify")
+    assert bound and error.value.detail["code"] == "invoice_binding_conflict"
+    assert not flags["calls"]
+
+
+async def test_cutover_lease_blocks_poll_without_advancing_cooldown(database, flags, monkeypatch):
+    await pending(database, flags)
+    calls = len(flags["calls"])
+    outcomes = []
+    monkeypatch.setattr(poll, "record_items", lambda outcome, n: outcomes.append((outcome, n)))
+
+    async def snapshot():
+        async with database() as session:
+            return (await session.execute(text("""
+                SELECT (SELECT count(*) FROM order_intents),
+                       (SELECT count(*) FROM mono_checkbox_poll_state)
+            """))).one()
+
+    before = await snapshot()
+    async with database.kw["bind"].connect() as owner:
+        await owner.execute(text("SELECT pg_advisory_lock(1396919372, 13)"))
+        try:
+            await owner.commit()
+            assert await poll.poll_once(database) == {"checked": 0, "blocked": 0}
+            assert len(flags["calls"]) == calls
+            assert outcomes == [("lease_busy", 1)]
+            assert await snapshot() == before
+        finally:
+            assert await owner.scalar(text("SELECT pg_advisory_unlock(1396919372, 13)"))
+            await owner.commit()
+    assert await poll.poll_once(database) == {"checked": 1, "blocked": 0}
+    assert len(flags["calls"]) > calls
+
+
 async def test_poll_needs_only_one_pool_connection(database, flags):
     await pending(database, flags)
     engine = create_async_engine(database.kw["bind"].url, pool_size=1, max_overflow=0, pool_timeout=1)
     try:
         sessions = async_sessionmaker(engine, expire_on_commit=False)
+        statements = []
+        event.listen(engine.sync_engine, "before_cursor_execute",
+                     lambda conn, cursor, sql, *args: statements.append(sql))
         assert await poll.poll_once(sessions) == {"checked": 1, "blocked": 0}
+        # A repeated pending invoice used to hydrate the full order five times.
+        assert len(statements) < 125
         assert engine.pool.checkedout() == 0
         assert await poll.poll_once(sessions) == {"checked": 0, "blocked": 0}
     finally:

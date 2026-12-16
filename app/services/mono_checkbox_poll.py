@@ -3,7 +3,7 @@
 The scheduler uses the original operator's current permissions. Provider requests
 are GET-only; existing ledgers own locking, provenance and idempotency.
 """
-from app.core.job_metrics import job_iteration
+from app.core.job_metrics import job_iteration, record_items
 from app.core import error_reporting
 from app.models.pos import POSCheckoutIntent
 from app.schemas.pos import RevisionCommand
@@ -63,6 +63,7 @@ async def poll_once(session_factory):
             await sales.require_test_database(check, "mono_auto_test_unsafe")
     async with poll_lease(session_factory, 1396919372, 13) as lease:
         if lease is None:
+            record_items("lease_busy", 1)
             return {"checked": 0, "blocked": 0}
         now = datetime.now(UTC)
         cutoff = now - timedelta(seconds=settings.mono_checkbox_poll_seconds)

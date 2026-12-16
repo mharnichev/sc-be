@@ -576,3 +576,43 @@ async def test_verified_otp_preserves_exact_owner_and_uses_existing_alias_fallba
         assert result.customer.phone_verified_at is not None
         assert challenge.verified_at is not None
         assert len((await session.scalars(select(Customer))).all()) == (2 if duplicate else 1)
+
+
+@pytest.mark.anyio
+async def test_completion_defers_only_unchanged_ineligible_visit(database, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from app.api.v1.routes.bookings import admin_update_booking
+    from app.core.config import settings
+    from app.schemas.booking import AdminBookingUpdate
+    from app.services.booking_completion import _completion_pass
+
+    monkeypatch.setattr(settings, "booking_auto_completion_enabled", True)
+    monkeypatch.setattr(settings, "booking_auto_completion_starts_on", AT.date())
+    pairs, _ = await seed(database)
+    discounted = await create(database, pairs[0])
+    regular = await create(database, pairs[1])
+    await transition(database, regular.id, BookingStatus.completed)
+    valid = await create(database, pairs[0], phone="+380501234568", at=AT + timedelta(hours=1))
+    assert valid.promotion_discount_amount == 200
+    closing = AT.replace(hour=20)
+    deferred = {}
+    async with database() as session, database() as editor:
+        await editor.execute(select(Booking).where(Booking.id == valid.id).with_for_update())
+        assert await _completion_pass(session, now=closing, deferred=deferred) == (0, True)
+        await editor.rollback()
+        assert await _completion_pass(session, now=closing + timedelta(minutes=1), deferred=deferred) == (1, False)
+        assert (await session.get(Booking, valid.id)).status == BookingStatus.completed
+        item = await session.get(Booking, discounted.id)
+        assert item.status == BookingStatus.confirmed and item.total_amount == 800
+        assert item.first_visit_customer_id == item.customer_id
+        assert caplog.text.count("not_eligible") == 1
+        assert await _completion_pass(session, now=closing + timedelta(hours=1), deferred=deferred) == (0, False)
+        assert caplog.text.count("not_eligible") == 2
+        await admin_update_booking(
+            discounted.id, AdminBookingUpdate(promotion_code=None),
+            current_user=SimpleNamespace(is_superuser=True), session=editor)
+        assert await _completion_pass(session, now=closing + timedelta(minutes=61), deferred=deferred) == (1, False)
+        assert not deferred
+        session.expire_all()
+        fixed = await session.get(Booking, discounted.id)
+        assert fixed.status == BookingStatus.completed and fixed.total_amount == 1000

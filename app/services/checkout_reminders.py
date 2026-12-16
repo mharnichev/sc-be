@@ -27,7 +27,7 @@ from app.models.checkout_reminder import CheckoutReminder
 from app.models.customer import Customer
 from app.models.messaging import ClientCommunicationPreference, ConsentStatus
 from app.models.product import Product
-from app.models.shop import CustomerCartItem
+from app.models.shop import CustomerCartItem, ProductImageVariant
 from app.models.shop_ingress_limits import ShopIngressAdmission
 from app.services.catalog_assembly import build_shop_product_response, product_image_urls
 from app.services.catalog_visibility import CatalogVisibility
@@ -211,17 +211,33 @@ async def suppressed(session, row, *, email=None) -> bool:
 
 async def products_snapshot(session, items, *, customer_id=None, strict=False, locale="uk", include_recovery=True):
     ids = [item.product_id if hasattr(item, "product_id") else item["product_id"] for item in items]
-    # Join only one collection for mail rendering to avoid multiplying
-    # image rows by the number of generated variants.
-    images = selectinload(Product.images) if include_recovery else joinedload(Product.images)
-    query = select(Product).where(Product.id.in_(ids)).options(images, selectinload(Product.image_variants))
+    query = select(Product).where(Product.id.in_(ids))
     if include_recovery:
-        query = query.options(selectinload(Product.category), selectinload(Product.brand))
+        query = query.options(selectinload(Product.images), selectinload(Product.image_variants),
+                              selectinload(Product.category), selectinload(Product.brand))
+    else:
+        # Keep gallery and renditions separate to avoid a cartesian product.
+        query = query.options(joinedload(Product.images), selectinload(Product.image_variants.and_(
+            ProductImageVariant.status == "succeeded", ProductImageVariant.is_preferred.is_(True),
+        )).load_only(ProductImageVariant.source_url, ProductImageVariant.output_url,
+                     ProductImageVariant.status, ProductImageVariant.is_preferred))
     products = (await session.execute(query)).unique().scalars().all()
     by_id = {product.id: product for product in products}
-    visibility = await CatalogVisibility.load(session)
-    prices = await shop_promotion_service.price_products(session, products,
-        category_parents=visibility.category_parents(), customer_id=customer_id)
+    if include_recovery or any(product.category_id is not None for product in products):
+        visibility = await CatalogVisibility.load(session)
+    else:
+        visibility = CatalogVisibility.from_categories(())
+    if include_recovery:
+        prices = await shop_promotion_service.price_products(session, products,
+            category_parents=visibility.category_parents(), customer_id=customer_id)
+    else:
+        # Mail shows automatic shop prices only. Resolve targets at send time,
+        # without sharing price or visibility snapshots between transactions.
+        prices = await shop_promotion_service.price_catalog(
+            session,
+            ((p.id, p.category_id, p.brand_id, p.effective_shop_price) for p in products),
+            category_parents=visibility.category_parents(),
+        )
     snapshot, recovered, changes = [], [], []
     for item in items:
         product_id = item.product_id if hasattr(item, "product_id") else item["product_id"]
