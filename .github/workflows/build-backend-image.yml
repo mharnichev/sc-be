@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 90
     services:
       mono-test-postgres:
-        image: postgres@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+        image: mirror.gcr.io/library/postgres@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
         env:
           POSTGRES_PASSWORD: synthetic-mono-test-only
           POSTGRES_DB: shop_mono_test
@@ -29,7 +29,7 @@ jobs:
           --health-cmd "pg_isready -U postgres -d shop_mono_test"
           --health-interval 5s --health-timeout 5s --health-retries 12
       master-test-postgres:
-        image: postgres@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+        image: mirror.gcr.io/library/postgres@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
         env:
           POSTGRES_PASSWORD: synthetic-master-registration-ci-only
           POSTGRES_DB: master_registration_ci_test
@@ -39,7 +39,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 12
     env:
       IMAGE_REPOSITORY: ghcr.io/mharnichev/sc-be/api-rewards-20261030-pr20
-      TEST_POSTGRES_IMAGE: postgres@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+      TEST_POSTGRES_IMAGE: mirror.gcr.io/library/postgres@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
     steps:
       - name: Checkout exact source
         uses: actions/checkout@v4
@@ -242,7 +242,8 @@ jobs:
             rm -f "$envfile"
           }
           trap cleanup EXIT
-          docker pull "$TEST_POSTGRES_IMAGE"
+          # Services already pulled this exact digest on the same runner.
+          docker image inspect "$TEST_POSTGRES_IMAGE" >/dev/null
           docker network create --internal "$network"
           docker run -d --name "$postgres" --network "$network" --network-alias rewards-db \
             -e POSTGRES_PASSWORD=synthetic-ci-only -e POSTGRES_DB=rewards_ci "$TEST_POSTGRES_IMAGE"

@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 45
     services:
       postgres:
-        image: postgres@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+        image: mirror.gcr.io/library/postgres@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
         env:
           POSTGRES_PASSWORD: synthetic-funnel-test-only
           POSTGRES_DB: booking_analytics_test_release
