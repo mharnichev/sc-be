@@ -244,3 +244,27 @@ async def test_watch_scheduler_names_fail_closed_for_malformed_state(database,na
             process_state={'role':'owner','state':'failed','scheduler_names':names})).model_dump(mode='json')
         assert result['background_process']['scheduler_names']==[]
         assert 'PRIVATE' not in json.dumps(result)
+
+
+async def test_http_worker_observes_dedicated_scheduler_lease(database, monkeypatch):
+    from app.core.background_workers import worker_state
+    from app.services import shop_operations_watch as watch
+
+    # Unique test namespace, never contend with the actual job owner.
+    monkeypatch.setattr(watch, "OWNER_KEY", (1396919372, 100000 + uuid4().int % 1000000000))
+    monkeypatch.setattr(settings, "app_env", "staging")
+    state = worker_state()
+    state["scheduler_names"] = ["sms-queue-worker"]
+    async with database() as session, database() as owner:
+        await session.execute(text("SET TRANSACTION READ ONLY"))
+        actor = await admin_snapshot(session)
+        missing = await snapshot(session, actor, process_state=state)
+        assert missing["background_process"]["last_error_code"] == "owner_unavailable"
+        await owner.execute(text("SELECT pg_advisory_xact_lock(:namespace, :key)"),
+                            {"namespace": watch.OWNER_KEY[0], "key": watch.OWNER_KEY[1]})
+        running = await snapshot(session, actor, process_state=state)
+        assert running["background_process"]["state"] == "running"
+        assert running["background_process"]["scheduler_names"] == ["sms-queue-worker"]
+        await owner.rollback()
+        lost = await snapshot(session, actor, process_state=state)
+        assert lost["background_process"]["state"] == "failed"

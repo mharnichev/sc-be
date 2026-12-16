@@ -48,18 +48,7 @@ init_sentry("api")
 mimetypes.add_type("image/webp", ".webp")
 
 
-@asynccontextmanager
-async def lifespan(application: FastAPI):
-    if getattr(settings, "app_env", None) in {"local", "development"}:
-        await apply_local_migrations()
-    if not getattr(settings, "background_workers_enabled", True):
-        if application is not None:
-            application.state.background_workers = worker_state()
-        try:
-            yield
-        finally:
-            await ingress_engine.dispose()
-        return
+def configured_schedulers():
     schedulers = []
     if settings.booking_auto_completion_enabled:
         schedulers.append(("booking-auto-completion-scheduler", run_booking_completion_scheduler))
@@ -97,8 +86,27 @@ async def lifespan(application: FastAPI):
         from app.services.checkout_reminders import run_checkout_reminder_scheduler, scheduler_allowed
         if scheduler_allowed():
             schedulers.append(("checkout-reminder-scheduler", run_checkout_reminder_scheduler))
+    return schedulers
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    if getattr(settings, "app_env", None) in {"local", "development"}:
+        await apply_local_migrations()
+    if not getattr(settings, "background_workers_enabled", True):
+        if application is not None:
+            application.state.background_workers = worker_state()
+            if getattr(settings, "app_env", None) in {"production", "staging"}:
+                application.state.background_workers["scheduler_names"] = [
+                    name for name, _ in configured_schedulers()
+                ]
+        try:
+            yield
+        finally:
+            await ingress_engine.dispose()
+        return
     workers = BackgroundWorkers(
-        schedulers, app_env=getattr(settings, "app_env", None),
+        configured_schedulers(), app_env=getattr(settings, "app_env", None),
         create_task=asyncio.create_task,
         heartbeat_seconds=getattr(settings, "background_owner_heartbeat_seconds", 5),
     )

@@ -4,6 +4,7 @@ from fastapi import HTTPException
 from sqlalchemy import select,text
 from app.models.admin_user import AdminUser
 from app.core.config import settings
+from app.core.background_workers import OWNER_KEY, worker_state
 from app.services import sales_access, shop_sales
 
 # Only registered application task labels, never arbitrary state or exception text.
@@ -167,6 +168,19 @@ async def snapshot(session,actor,*,limit=50,stale_minutes=60,process_state=None)
     rows=(await session.execute(text(ISSUES+'SELECT * FROM issues ORDER BY since,reason,entity_id LIMIT :limit'),params)).mappings().all()
     # Never forward arbitrary state/exception objects or provider data.
     state=process_state or {}
+    if state.get('role') == 'disabled' and settings.app_env in {'staging', 'production'}:
+        # Only the authorized operations view needs a cross-process lookup.
+        owned = await session.scalar(text("""
+            SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory'
+              AND granted AND classid=:namespace AND objid=:key AND objsubid=2
+              AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))
+        """), {'namespace': OWNER_KEY[0], 'key': OWNER_KEY[1]})
+        if owned:
+            state = worker_state('owner', 'running')
+            state['scheduler_names'] = process_state.get('scheduler_names', [])
+        else:
+            state = worker_state('owner', 'failed')
+            state['last_error_code'] = 'owner_unavailable'
     roles={'disabled','local','owner','follower'};states={'disabled','starting','running','standby','lost','stopping','stopped','failed'}
     errors={'owner_busy','owner_unavailable','owner_lost','worker_failed','worker_exited','startup_failed','shutdown_failed'}
     names=state.get('scheduler_names',[])

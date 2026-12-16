@@ -14,7 +14,7 @@ CRON_MONITOR_SLUG = "booking-sms-reminders"
 
 
 def cron_monitor_config() -> dict[str, object]:
-    # Mirrors the sleep of the production loop in sc-spellbook's docker-compose.prod.yml.
+    # Matches the interval used by app.scheduler.
     try:
         interval_seconds = int(os.environ.get("BOOKING_SMS_REMINDER_INTERVAL_SECONDS") or 300)
     except ValueError:
