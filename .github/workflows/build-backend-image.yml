@@ -26,6 +26,7 @@ jobs:
           POSTGRES_DB: shop_mono_test
         ports: ['5432/tcp']
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
           --health-cmd "pg_isready -U postgres -d shop_mono_test"
           --health-interval 5s --health-timeout 5s --health-retries 12
       master-test-postgres:
@@ -35,6 +36,7 @@ jobs:
           POSTGRES_DB: master_registration_ci_test
         ports: ['5432/tcp']
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
           --health-cmd "pg_isready -U postgres -d master_registration_ci_test"
           --health-interval 5s --health-timeout 5s --health-retries 12
     env:
