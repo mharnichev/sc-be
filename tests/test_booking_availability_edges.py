@@ -43,7 +43,7 @@ def slots(
         duration=timedelta(minutes=duration_minutes),
         availability_windows=[
             SimpleNamespace(start_at=start, end_at=end)
-            for start, end in (windows or [(interval(9, 30, day=day), interval(20, day=day))])
+            for start, end in (windows or [(interval(9, 30, day=day), interval(21, day=day))])
         ],
         busy_intervals=busy or [],
     )
@@ -54,7 +54,8 @@ def slots(
     [
         (interval(8), interval(9, 30)),
         (interval(10), interval(10, 15)),
-        (interval(20), None),
+        (interval(20), interval(20, 15)),
+        (interval(21), None),
     ],
 )
 def test_slots_respect_before_opening_during_day_and_after_close(
@@ -78,8 +79,8 @@ def test_exact_closing_bound_is_included(monkeypatch: pytest.MonkeyPatch) -> Non
     result = slots(monkeypatch, interval(8))
     starts = {item.start_at for item in result}
 
-    assert interval(19, 30) in starts
-    assert interval(19, 45) not in starts
+    assert interval(20, 30) in starts
+    assert interval(20, 45) not in starts
 
 
 def test_adjacent_published_windows_are_joined(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -110,7 +111,7 @@ def test_monday_is_open_with_a_published_window(monkeypatch: pytest.MonkeyPatch)
     result = slots(monkeypatch, interval(8, day=monday), day=monday)
 
     assert result[0].start_at == interval(9, 30, day=monday)
-    assert result[-1].end_at == interval(20, day=monday)
+    assert result[-1].end_at == interval(21, day=monday)
 
 
 def test_month_year_leap_and_dst_calendar_math(monkeypatch: pytest.MonkeyPatch) -> None:

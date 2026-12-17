@@ -1,6 +1,6 @@
 # Automatic booking completion
 
-Confirmed bookings finish automatically after the workday closes at 20:00
+Confirmed bookings finish automatically after the workday closes at 21:00
 Europe/Kyiv. Pending, cancelled, no-show, already completed and future bookings
 are excluded. Mark cancellations/no-shows before closing to keep them excluded.
 
