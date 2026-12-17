@@ -44,13 +44,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.3'
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: python -m pip install -r requirements-dev.txt
+      - name: Select regression scope
+        id: tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python .github/scripts/ci_tests.py >> "$GITHUB_OUTPUT"
       - name: Create isolated shop ingress database
+        if: steps.tests.outputs.scope == 'full'
         run: |
           python - <<'PY'
           import asyncio
@@ -71,7 +78,11 @@ jobs:
 
           asyncio.run(main())
           PY
+      - name: Initialize module database
+        if: steps.tests.outputs.scope != 'full'
+        run: python -m alembic upgrade head
       - name: Migration upgrade and downgrade round trip
+        if: steps.tests.outputs.scope == 'full'
         run: |
           python -m alembic upgrade 0144_master_rewards
           python -m alembic upgrade head
@@ -79,67 +90,25 @@ jobs:
           python -m alembic upgrade head
       - name: HTTP, PostgreSQL and sensitive booking regressions (no skips)
         run: |
-          python - <<'PY'
-          from pathlib import Path
+          python - "${{ steps.tests.outputs.scope }}" <<'PY'
+          import sys
           import pytest
           class RequiredCoverage:
               skipped = []
+              executed = set()
               def pytest_runtest_logreport(self, report):
+                  if report.when == 'call':
+                      self.executed.add(report.nodeid.split('::', 1)[0])
                   if report.skipped:
                       self.skipped.append(report.nodeid)
           gate = RequiredCoverage()
-          paths = sorted({str(path) for pattern in ('test_booking*.py', 'test_waitlist*.py', 'test_statistics*.py')
-                          for path in Path('tests').glob(pattern)})
-          paths += ['tests/test_inventory_receipt_changes_integration.py', 'tests/test_inventory.py',
-                    'tests/test_inventory_integration.py', 'tests/test_mobile_inventory.py',
-                    'tests/test_stock_owner_policy_integration.py']
-          paths += ['tests/test_account_sessions_integration.py', 'tests/test_account_sessions_migration.py',
-                    'tests/test_auth.py', 'tests/test_shop_ingress_limits_integration.py']
-          paths += [
-              'tests/test_monobank_invoice_create_contract.py',
-              'tests/test_monobank_provider_contract.py',
-              'tests/test_monobank_inspection_contract.py',
-              'tests/test_shop_online_payment_integration.py',
-              'tests/test_shop_online_payment_actions_integration.py',
-              'tests/test_shop_online_admin_cancel_integration.py',
-              'tests/test_order_owner_archive_integration.py',
-              'tests/test_order_archive_late_payment_integration.py',
-              'tests/test_order_owner_archive_release_integration.py',
-              'tests/test_shop_online_payment_authenticated_http.py',
-              'tests/test_shop_payment_failure_integration.py',
-              'tests/test_shop_release_recovery_integration.py',
-              'tests/test_shop_payment_resume_integration.py',
-              'tests/test_shop_mono_checkbox_integration.py',
-              'tests/test_monobank_fiscal_checks_contract.py',
-              'tests/test_shop_online_payment_channel.py',
-              'tests/test_shop_online_cod_coexistence.py',
-              'tests/test_unified_catalog_http_integration.py',
-              'tests/test_product_recommendations_integration.py',
-              'tests/test_shop_sale_filter_integration.py',
-              'tests/test_catalog_assembly_http_integration.py',
-              'tests/test_public_product_stock_filter.py',
-              'tests/test_catalog_stock_order.py',
-              'tests/test_shop_ecommerce.py',
-              'tests/test_catalog_size_filters.py',
-              'tests/test_shop_promotions.py',
-              'tests/test_product_shop_price.py',
-              'tests/test_catalog_visibility.py',
-              'tests/test_shop_checkout_gate.py',
-              'tests/test_shop_checkout_pilot.py',
-              'tests/test_product_ingredients.py',
-              'tests/test_pos_quick_checkout.py',
-              'tests/test_pos_quick_http_integration.py',
-              'tests/test_master_mono_integration.py',
-              'tests/test_master_mono_live_integration.py',
-              'tests/test_master_mono_expired_close.py',
-              'tests/test_master_sales_integration.py',
-              'tests/test_mono_checkbox_poll_integration.py',
-              'tests/test_local_sales_integration.py',
-              'tests/test_monthly_discounts.py',
-          ]
-          paths = sorted(set(paths))
+          sys.path.insert(0, '.github/scripts')
+          from ci_tests import paths as selected
+          paths = selected(sys.argv[1])
           result = pytest.main(['-p','anyio.pytest_plugin','-q','--tb=short', *paths], plugins=[gate])
           if gate.skipped:
               raise SystemExit('Required booking or inventory coverage skipped: ' + ', '.join(gate.skipped))
+          if not result and (missing := set(paths) - gate.executed):
+              raise SystemExit('Missing test execution: ' + ', '.join(sorted(missing)))
           raise SystemExit(result)
           PY
