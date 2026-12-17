@@ -27,7 +27,7 @@ def postgres_copy():
 
     @asynccontextmanager
     async def clone(url, prefix, prepare, locale=""):
-        if url.host not in {"localhost", "127.0.0.1", "::1"} or "test" not in (url.database or ""):
+        if url.host not in {"localhost", "127.0.0.1", "::1", "postgres"} or "test" not in (url.database or ""):
             pytest.fail("A local PostgreSQL test database is required")
         key = (url, prefix, locale)
         if key not in templates:
@@ -53,13 +53,13 @@ def postgres_copy():
 
 
 @pytest.fixture
-def metadata_sessions(postgres_copy):
+def metadata_engine(postgres_copy):
     from app.core.database import Base
 
     @asynccontextmanager
-    async def sessions(url, prefix):
+    async def isolated_engine(url, prefix, **pool_options):
         def engine_for(target):
-            return create_async_engine(target, connect_args={"server_settings": {"search_path": prefix}})
+            return create_async_engine(target, **pool_options, connect_args={"server_settings": {"search_path": prefix}})
 
         async def prepare(target):
             engine = engine_for(target)
@@ -73,8 +73,18 @@ def metadata_sessions(postgres_copy):
         async with postgres_copy(url, prefix, prepare) as target:
             engine = engine_for(target)
             try:
-                yield async_sessionmaker(engine, expire_on_commit=False)
+                yield engine
             finally:
                 await engine.dispose()
+
+    return isolated_engine
+
+
+@pytest.fixture
+def metadata_sessions(metadata_engine):
+    @asynccontextmanager
+    async def sessions(url, prefix, **pool_options):
+        async with metadata_engine(url, prefix, **pool_options) as engine:
+            yield async_sessionmaker(engine, expire_on_commit=False)
 
     return sessions
