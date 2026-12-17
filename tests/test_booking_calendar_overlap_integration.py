@@ -239,3 +239,115 @@ async def test_linked_master_manages_only_the_configured_physical_calendar(datab
         remaining_blocks = await client.get(blocks, headers=headers(actor), params=params)
         assert [row["id"] for row in remaining_windows.json()] == [existing_window.id]
         assert remaining_blocks.json() == []
+
+
+async def test_master_manual_booking_cookie_scope_and_concurrent_replay(database, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import func, select
+    from app.models.booking import BookingSource
+    from app.models.booking_funnel import BookingFunnelEvent
+    from app.models.customer import Customer
+
+    now = datetime.now(UTC)
+    day = now.astimezone(KYIV).date() + timedelta(days=2)
+    while day.weekday() == 0:
+        day += timedelta(days=1)
+    start = datetime.combine(day, datetime.min.time(), tzinfo=KYIV).replace(hour=11)
+    async with database() as session:
+        actor = AdminUser(id=102, email="manual@example.test", hashed_password="unused")
+        session.add(actor)
+        await session.flush()
+        master = Master(full_name="Manual fixture", admin_user_id=actor.id)
+        other = Master(full_name="Other fixture")
+        session.add_all([master, other])
+        await session.flush()
+        service = BarberService(master_id=master.id, name="Cut", duration_minutes=30, price=100)
+        second = BarberService(master_id=master.id, name="Trim", duration_minutes=15, price=50)
+        foreign = BarberService(master_id=other.id, name="Other", duration_minutes=30, price=90)
+        session.add_all([service, second, foreign, MasterAvailabilityWindow(
+            master_id=master.id, start_at=start, end_at=start + timedelta(hours=2)),
+            MasterTimeBlock(master_id=master.id, start_at=start + timedelta(hours=1),
+                            end_at=start + timedelta(minutes=80))])
+        await session.commit()
+        token = issue_admin_access_token(
+            actor, master_id=master.id, session_generation="a" * 32,
+            expires_at=now + timedelta(minutes=5), idle_expires_at=now + timedelta(days=1),
+            absolute_expires_at=now + timedelta(days=1), mfa_verified=False,
+        )
+
+    app = FastAPI()
+    app.include_router(routes.backoffice_router, prefix="/api/v1/backoffice")
+
+    async def get_session():
+        async with database() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = get_session
+    sends = []
+    for sender, name in [(routes.email_notification_service, "send_new_booking_to_master"),
+                         (routes.master_telegram_notification_service, "send_new_booking_to_master"),
+                         (routes.customer_activity_notification_service, "send_booking_confirmation"),
+                         (routes, "set_booking_browser_session")]:
+        stub = AsyncMock()
+        monkeypatch.setattr(sender, name, stub)
+        sends.append(stub)
+    origin = next((url for url in settings.cors_origins if url.startswith("https://")), settings.cors_origins[0])
+    headers = {"Cookie": f"{ADMIN_COOKIE}={token}", "Origin": origin, "X-Expected-Principal": f"admin:{actor.id}"}
+    endpoint = "/api/v1/backoffice/masters/me/bookings"
+    body = dict(master_id=master.id, service_id=service.id, service_ids=[service.id, second.id],
+                customer_name="Manual test", customer_phone="+380500000001", customer_email=None,
+                customer_comment="fixture", note="fixture", promotion_code=None, status="confirmed",
+                start_at=start.isoformat(), end_at=(start + timedelta(minutes=50)).isoformat())
+    async with AsyncClient(transport=ASGITransport(app), base_url=origin) as client:
+        async def send(**changes):
+            return await client.post(endpoint, headers=headers, json={**body, **changes})
+
+        assert (await client.post(endpoint, json=body)).status_code == 401
+        for expected in (None, "admin:1"):
+            stale = dict(headers)
+            if expected:
+                stale["X-Expected-Principal"] = expected
+            else:
+                stale.pop("X-Expected-Principal")
+            conflict = await client.post(endpoint, headers=stale, json=body)
+            assert conflict.status_code == 409 and conflict.json()["detail"] == "principal_context_changed"
+        async with database() as session:
+            user = await session.get(AdminUser, actor.id)
+            user.security_locked_at = now
+            await session.commit()
+        assert (await send()).status_code == 401
+        async with database() as session:
+            user = await session.get(AdminUser, actor.id)
+            user.security_locked_at = None
+            await session.commit()
+        assert (await send(master_id=other.id)).status_code == 403
+        assert (await send(service_id=foreign.id, service_ids=[foreign.id])).status_code == 400
+        for changes in (dict(status="completed"), dict(promotion_code="PRIVATE"), dict(offer_token="x" * 43),
+                        dict(service_ids=[service.id, 2**63]), dict(service_id=2**63, service_ids=None),
+                        dict(sms_consent=True), dict(duration_minutes=10), dict(end_at=start.isoformat())):
+            assert (await send(**changes)).status_code == 422
+        for offset, code in [(-180, 400), (-15, 409), (30, 409), (90, 409)]:
+            shifted = start + timedelta(minutes=offset)
+            response = await send(start_at=shifted.isoformat(), end_at=(shifted + timedelta(minutes=50)).isoformat())
+            assert response.status_code == code, response.text
+        async with database() as session:
+            assert await session.scalar(select(func.count()).select_from(Booking)) == 0
+            assert await session.scalar(select(func.count()).select_from(Customer)) == 0
+        attempts = await asyncio.gather(send(), send())
+        assert sorted(item.status_code for item in attempts) == [201, 409]
+        created = next(item for item in attempts if item.status_code == 201)
+        assert "set-cookie" not in created.headers
+        data = created.json()
+        assert data["status"] == "confirmed" and data["master_id"] == master.id
+        assert data["service_ids"] == [service.id, second.id]
+        assert data["customer"] is data["customer_email"] is data["customer_id"] is None
+        assert datetime.fromisoformat(data["end_at"]) == start + timedelta(minutes=50)
+        assert (await client.get(f"{endpoint}/{data['id']}", headers=headers)).json() == data
+    async with database() as session:
+        booking = (await session.scalars(select(Booking))).one()
+        assert booking.source == BookingSource.backoffice and booking.customer_comment == "fixture"
+        assert await session.scalar(select(func.count()).select_from(BookingFunnelEvent)) == 0
+    for stub in sends:
+        stub.assert_not_called()

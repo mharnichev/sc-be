@@ -47,6 +47,7 @@ from app.schemas.booking import (
     AdminMasterTimeBlockCreate,
     AdminMasterTimeBlockUpdate,
     AdminBookingCreate,
+    MasterBookingCreate,
     AdminBookingUpdate,
     AvailabilityRangeDayResponse,
     AvailabilityRangeResponse,
@@ -1080,6 +1081,40 @@ async def get_my_calendar_capacity(
         )
     ).scalars().all()
     return [CalendarCapacityRangeResponse.model_validate(item) for item in bookings]
+
+
+@backoffice_router.post("/masters/me/bookings", response_model=BookingBackofficeResponse,
+                        status_code=status.HTTP_201_CREATED)
+async def create_my_booking(
+    payload: MasterBookingCreate,
+    principal: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_live_admin_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> BookingBackofficeResponse:
+    if current_user.is_locked:
+        raise HTTPException(status_code=401, detail="Could not validate credentials")
+    master_id = await session.scalar(
+        select(Master.id).where(Master.admin_user_id == current_user.id, Master.is_active.is_(True))
+        .with_for_update()
+    )
+    if master_id is None or payload.master_id != master_id:
+        raise HTTPException(status_code=403, detail="Cannot create a booking for another master")
+    if getattr(principal, "master_id", master_id) != master_id:
+        raise HTTPException(status_code=409, detail="principal_context_changed")
+
+    request = PublicBookingCreate(
+        master_id=master_id, service_id=payload.service_id, service_ids=payload.service_ids,
+        customer_name=payload.customer_name, customer_phone=payload.customer_phone,
+        customer_comment=payload.customer_comment or payload.note,
+        start_at=payload.start_at, duration_minutes=payload.duration_minutes,
+    )
+    booking = await service.create_public_booking(
+        session, request, source=BookingSource.backoffice, allow_duration_override=True,
+    )
+    booked = (await session.execute(
+        select(Booking).options(*booking_response_options()).where(Booking.id == booking.id)
+    )).scalar_one()
+    return barber_booking_response(booked)
 
 
 @backoffice_router.get("/masters/me/bookings", response_model=list[BookingBackofficeResponse])
