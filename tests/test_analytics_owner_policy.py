@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.core.database import get_db_session
 from app.core.rate_limit import SlidingWindowRateLimiter, booking_funnel_rate_limiter
 from app.dependencies.auth import get_current_admin_user
+from app.models.admin_user import AdminUser
 from app.schemas.booking_recovery import BookingRecoverySummary
 from app.services.booking_recovery_analytics import BookingRecoveryAnalyticsService
 
@@ -21,12 +22,14 @@ def http_client(monkeypatch):
     app = FastAPI()
     app.include_router(routes.public_router)
     app.include_router(routes.backoffice_router)
-    async def no_master_link(_statement):
-        return False
+    staff = AdminUser(id=17, is_active=True, is_superuser=False, session_version=1)
 
-    app.dependency_overrides[get_db_session] = lambda: SimpleNamespace(scalar=no_master_link)
-    # All existing authenticated admins, including non-superusers, retain access.
-    app.dependency_overrides[get_current_admin_user] = lambda: SimpleNamespace(id=17, is_superuser=False)
+    async def staff_without_master(statement):
+        # Staff authentication reloads the admin before checking the master link.
+        return staff if statement.column_descriptions[0]["expr"] is AdminUser else None
+
+    app.dependency_overrides[get_db_session] = lambda: SimpleNamespace(scalar=staff_without_master)
+    app.dependency_overrides[get_current_admin_user] = lambda: staff
     monkeypatch.setattr(routes, "booking_recovery_rate_limiter", SlidingWindowRateLimiter())
     return TestClient(app)
 
