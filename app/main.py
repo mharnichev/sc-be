@@ -206,8 +206,8 @@ if metrics_port := os.getenv("API_METRICS_PORT"):
 
     if not 1 <= int(metrics_port) <= 65535:
         raise RuntimeError("API_METRICS_PORT must be a valid TCP port")
-    if int(os.getenv("API_WORKERS", "1")) != 1:
-        raise RuntimeError("API_METRICS_PORT requires a single API worker")
+    if int(os.getenv("API_WORKERS", "1")) != 1 and not os.getenv("PROMETHEUS_MULTIPROC_DIR"):
+        raise RuntimeError("API_METRICS_PORT requires the metrics supervisor for multiple workers")
 # Slow traces also work without a Prometheus listener.
 app.add_middleware(
     ApiMetrics, port=int(metrics_port) if metrics_port else None,

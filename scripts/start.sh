@@ -46,6 +46,9 @@ fi
 echo 'Starting API...'
 case "${APP_ENV:-local}" in
   production|staging)
+    if [ -n "${API_METRICS_PORT:-}" ] && [ "${API_WORKERS:-1}" -gt 1 ]; then
+      exec python -m app.metrics_runtime
+    fi
     exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips "$trusted_proxy_ips" --workers "${API_WORKERS:-1}" ;;
 esac
 exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips "$trusted_proxy_ips" --reload
