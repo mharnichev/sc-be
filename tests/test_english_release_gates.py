@@ -183,19 +183,31 @@ async def test_134_136_134_136_preserves_original_catalog(template_database):
                                 category_id=9902, stock_quantity=7, reserved_quantity=0,
                                 name_en="English product", product_type_en="Care"))
             await session.commit()
+        async with engine.connect() as con:
+            assert await con.scalar(text("SELECT version_num FROM alembic_version")) == starting_head
+        # Compare every original column at the same revision. Later releases add
+        # unrelated fields that cannot exist after a downgrade to 0136.
+        await asyncio.to_thread(command.downgrade, config, "0136_category_names_en")
+        async with engine.connect() as con:
+            assert (await con.execute(text(
+                "SELECT name, name_en, product_type_en, category_id FROM products WHERE id=9901"
+            ))).one() == ("Original product", "English product", "Care", 9902)
+            assert (await con.execute(text(
+                "SELECT name, name_en, parent_id FROM categories WHERE id IN (9901,9902) ORDER BY id"
+            ))).all() == [("Original root", "English root", None), ("Original child", None, 9901)]
+
         async def originals():
             async with engine.connect() as con:
                 return {table: (await con.execute(text(
-                    "SELECT (to_jsonb(t)-ARRAY['name_en','product_type_en'," +
-                    ("'description_en','short_description_en','ingredients_en'" if table == 'products' else "'description_en'") +
-                    f"])::text FROM {table} t ORDER BY id"
-                ))).scalars().all() for table in ("products", "categories")}
+                    f"SELECT (to_jsonb(t)-ARRAY[{removed}])::text FROM {table} t ORDER BY id"
+                ))).scalars().all() for table, removed in (
+                    ("products", "'name_en','product_type_en'"), ("categories", "'name_en'")
+                )}
         before = await originals()
         assert all(before.values())
-        async with engine.begin() as con:
-            assert await con.scalar(text("SELECT version_num FROM alembic_version")) == starting_head
         await asyncio.to_thread(command.downgrade, config, "0134_shop_canonical_collation")
         await asyncio.to_thread(command.upgrade, config, "0136_category_names_en")
+        assert await originals() == before
         await asyncio.to_thread(command.downgrade, config, "0134_shop_canonical_collation")
         await asyncio.to_thread(command.upgrade, config, "0136_category_names_en")
         async with engine.connect() as con:

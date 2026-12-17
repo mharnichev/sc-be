@@ -9,14 +9,13 @@ import pytest
 from fastapi import FastAPI
 import jwt
 from pydantic import ValidationError
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1.public.router import router
 from app.api.v1.routes import orders
 from app.core.config import Settings, settings
-from app.core.database import Base, get_db_session
+from app.core.database import get_db_session
 from app.models.customer import Customer
 from app.models.order import Order, OrderIntent
 from app.models.product import Product
@@ -48,21 +47,21 @@ def test_pilot_config_defaults_and_public_conflict():
 
 
 @pytest.fixture
-async def pilot(monkeypatch):
+async def pilot_sessions(metadata_sessions):
     url = os.environ.get("INVENTORY_TEST_DATABASE_URL")
     if not url:
         pytest.skip("Requires fresh local disposable test PostgreSQL")
     parsed = make_url(url)
     assert parsed.host in {"127.0.0.1", "::1", "localhost"} and "_test_" in parsed.database
-    schema = "pilot_test_" + uuid4().hex
-    admin = create_async_engine(url)
-    async with admin.begin() as conn:
-        await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-    engine = create_async_engine(url, pool_size=1, max_overflow=0, pool_timeout=0.2,
-        connect_args={"server_settings": {"search_path": schema}})
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with metadata_sessions(
+        parsed, "pilot_test_", pool_size=1, max_overflow=0, pool_timeout=0.2
+    ) as factory:
+        yield factory
+
+
+@pytest.fixture
+async def pilot(monkeypatch, pilot_sessions):
+    factory = pilot_sessions
     monkeypatch.setattr(settings, "shop_checkout_enabled", False)
     monkeypatch.setattr(settings, "shop_checkout_pilot_enabled", True)
     monkeypatch.setattr(settings, "shop_checkout_pilot_customer_ids", "10")
@@ -86,14 +85,8 @@ async def pilot(monkeypatch):
         tokens = [issue_customer_token(customer) for customer in customers]
         body = {"firstName": "Synthetic", "phoneNumber": customers[0].phone,
                 "items": [{"productId": product.id, "quantity": 1}]}
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://pilot.test", timeout=5) as client:
-            yield client, factory, body, tokens
-    finally:
-        await engine.dispose()
-        async with admin.begin() as conn:
-            await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-        await admin.dispose()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://pilot.test", timeout=5) as client:
+        yield client, factory, body, tokens
 
 
 @pytest.mark.anyio

@@ -56,33 +56,35 @@ def anyio_backend():
 
 
 @pytest.fixture(scope="module")
-async def template_database(request):
+async def template_database(request, postgres_copy):
     raw = os.environ.get("INVENTORY_TEST_DATABASE_URL")
     if not raw:
         pytest.skip("Isolated local PostgreSQL URL required")
     parsed = make_url(raw)
     assert parsed.host in {"127.0.0.1", "localhost", "::1"} and "test" in parsed.database
-    name = "shop_fiscal_test_template_" + uuid4().hex
-    admin = create_async_engine(raw, isolation_level="AUTOCOMMIT")
-    async with admin.connect() as connection:
-        locale = ""
-        if getattr(request, "param", None) == "en-US":
-            locale = " LOCALE_PROVIDER icu ICU_LOCALE 'en-US'"
-        await connection.execute(text(f'CREATE DATABASE "{name}" TEMPLATE template0{locale}'))
-    previous = settings.database_url
-    settings.database_url = parsed.set(database=name).render_as_string(hide_password=False)
+    locale = " LOCALE_PROVIDER icu ICU_LOCALE 'en-US'" if getattr(request, "param", None) == "en-US" else ""
     config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
-    try:
-        assert len(ScriptDirectory.from_config(config).get_heads()) == 1
-        await asyncio.to_thread(alembic_command.upgrade, config, "head")
-        await asyncio.to_thread(alembic_command.downgrade, config, "0122_shop_order_operations")
-        await asyncio.to_thread(alembic_command.upgrade, config, "head")
-        yield parsed, name, admin, config
-    finally:
-        settings.database_url = previous
-        async with admin.connect() as connection:
-            await connection.execute(text(f'DROP DATABASE "{name}"'))
-        await admin.dispose()
+    previous = settings.database_url
+
+    async def migrate(target):
+        settings.database_url = target.render_as_string(hide_password=False)
+        try:
+            assert len(ScriptDirectory.from_config(config).get_heads()) == 1
+            await asyncio.to_thread(alembic_command.upgrade, config, "head")
+            await asyncio.to_thread(alembic_command.downgrade, config, "0122_shop_order_operations")
+            await asyncio.to_thread(alembic_command.upgrade, config, "head")
+        finally:
+            settings.database_url = previous
+
+    # Release tests downgrade the module's template directly. Never expose the shared source.
+    async with postgres_copy(parsed, "shop_fiscal_test_template_", migrate, locale) as target:
+        admin = create_async_engine(raw, isolation_level="AUTOCOMMIT")
+        settings.database_url = target.render_as_string(hide_password=False)
+        try:
+            yield parsed, target.database, admin, config
+        finally:
+            settings.database_url = previous
+            await admin.dispose()
 
 
 @pytest.fixture

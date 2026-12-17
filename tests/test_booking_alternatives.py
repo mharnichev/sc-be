@@ -3,17 +3,15 @@ import asyncio
 from decimal import Decimal
 import os
 from types import SimpleNamespace
-from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import event, text
+from sqlalchemy import event
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.database import Base
 from app.models import all_models  # noqa: F401
 from app.models.booking import BarberService, Master, MasterAvailabilityWindow
 from app.schemas.booking_alternatives import BookingAlternativesRequest
@@ -325,28 +323,16 @@ async def test_single_day_and_range_apply_the_same_horizon_policy() -> None:
 
 
 @pytest.fixture
-async def availability_database():
-    """Isolated PostgreSQL schema; never falls back to the application database."""
+async def availability_database(metadata_engine):
+    """Isolated PostgreSQL database; never falls back to the application database."""
     url = os.environ.get("BOOKING_AVAILABILITY_TEST_DATABASE_URL")
     if not url:
         pytest.skip("Set BOOKING_AVAILABILITY_TEST_DATABASE_URL to an isolated local PostgreSQL database")
     parsed = make_url(url)
     if parsed.host not in {"localhost", "127.0.0.1", "::1", "postgres"} or "test" not in (parsed.database or ""):
         pytest.fail("Integration database must be an explicit isolated local/test-container database")
-    schema = "availability_test_" + uuid4().hex
-    admin = create_async_engine(url)
-    async with admin.begin() as connection:
-        await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-    engine = create_async_engine(url, connect_args={"server_settings": {"search_path": schema}})
-    try:
-        async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
+    async with metadata_engine(parsed, "availability_test_") as engine:
         yield engine, async_sessionmaker(engine, expire_on_commit=False)
-    finally:
-        await engine.dispose()
-        async with admin.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-        await admin.dispose()
 
 
 @pytest.mark.anyio

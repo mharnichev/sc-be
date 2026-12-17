@@ -9,11 +9,9 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.database import Base
 from app.models import all_models  # noqa: F401
 from app.models.admin_user import AdminUser
 from app.models.inventory import InventoryCount, InventoryMovement, InventoryMovementType, InventoryReceipt
@@ -30,22 +28,14 @@ def anyio_backend():
 
 
 @pytest.fixture
-async def database():
+async def database(metadata_sessions):
     url = os.environ.get("INVENTORY_TEST_DATABASE_URL")
     if not url:
         pytest.skip("Set INVENTORY_TEST_DATABASE_URL to an isolated local PostgreSQL database")
     parsed = make_url(url)
     if parsed.host not in {"localhost", "127.0.0.1", "::1"} or "test" not in (parsed.database or ""):
         pytest.fail("Integration database must be local and have 'test' in its database name")
-    schema = "inventory_test_" + uuid4().hex
-    admin = create_async_engine(url)
-    async with admin.begin() as connection:
-        await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-    engine = create_async_engine(url, connect_args={"server_settings": {"search_path": schema}})
-    try:
-        async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with metadata_sessions(parsed, "inventory_test_") as sessions:
         async with sessions() as session:
             session.add(
                 AdminUser(
@@ -58,11 +48,6 @@ async def database():
             )
             await session.commit()
         yield sessions
-    finally:
-        await engine.dispose()
-        async with admin.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-        await admin.dispose()
 
 
 def checkout_payload(product_id: int) -> OrderCreate:
