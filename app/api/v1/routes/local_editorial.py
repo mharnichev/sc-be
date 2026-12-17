@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import ValidationError
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -199,6 +200,13 @@ async def _seo_target_owner(
     return owner
 
 
+def _serialize_seo_override(override: LocalEditorialSeoOverride) -> LocalEditorialSeoOverrideResponse:
+    try:
+        return LocalEditorialSeoOverrideResponse.model_validate(override)
+    except ValidationError as error:
+        raise HTTPException(status_code=500, detail="Invalid stored SEO settings") from error
+
+
 async def _seo_override_response(
     session: AsyncSession,
     target_type: SeoTargetType,
@@ -217,7 +225,7 @@ async def _seo_override_response(
     )
     override = result.scalar_one_or_none()
     if override is not None:
-        return LocalEditorialSeoOverrideResponse.model_validate(override)
+        return _serialize_seo_override(override)
 
     updated_at = getattr(owner, "public_content_updated_at", None) or owner.updated_at
     return LocalEditorialSeoOverrideResponse(
@@ -295,7 +303,7 @@ async def update_seo_override(
         await session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="SEO override changed concurrently") from error
     await session.refresh(override)
-    return LocalEditorialSeoOverrideResponse.model_validate(override)
+    return _serialize_seo_override(override)
 
 
 @public_router.get(
@@ -310,10 +318,9 @@ async def list_indexable_seo_targets(
         await session.execute(
             select(
                 Master.id,
-                func.coalesce(
+                func.greatest(
                     master_override.content_updated_at,
-                    Master.public_content_updated_at,
-                    Master.updated_at,
+                    func.coalesce(Master.public_content_updated_at, Master.updated_at),
                 ).label("lastmod"),
             )
             .outerjoin(
@@ -335,7 +342,7 @@ async def list_indexable_seo_targets(
         await session.execute(
             select(
                 BaseService.id,
-                func.coalesce(LocalEditorialSeoOverride.content_updated_at, BaseService.updated_at).label("lastmod"),
+                func.greatest(LocalEditorialSeoOverride.content_updated_at, BaseService.updated_at).label("lastmod"),
             )
             .outerjoin(
                 LocalEditorialSeoOverride,
