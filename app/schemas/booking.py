@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import AliasChoices, AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.models.booking import BookingStatus, MasterPosition
 from app.models.promotion import PromotionApplicationMode, PromotionEligibilityType
@@ -482,6 +482,40 @@ class BookingQuoteResponse(BaseModel):
     discount_amount: int
     total_amount: int
     eligibility: BookingQuoteEligibilityResponse
+
+
+ManualBookingId = Annotated[int, Field(gt=0, le=2_147_483_647, strict=True)]
+
+
+class MasterBookingCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    master_id: ManualBookingId
+    service_id: ManualBookingId
+    service_ids: list[ManualBookingId] | None = Field(default=None, min_length=1, max_length=20)
+    customer_name: str = Field(min_length=2, max_length=255)
+    customer_phone: str = Field(min_length=5, max_length=50)
+    customer_email: None = None
+    customer_comment: str | None = None
+    note: str | None = None
+    promotion_code: None = None
+    status: Literal["confirmed"] = "confirmed"
+    start_at: AwareDatetime
+    end_at: AwareDatetime
+    duration_minutes: int | None = Field(default=None, gt=0, le=720, strict=True)
+
+    @model_validator(mode="after")
+    def validate_manual_slot(self) -> "MasterBookingCreate":
+        if self.service_ids and self.service_ids[0] != self.service_id:
+            raise ValueError("service_id must match the first selected service")
+        self.service_id, self.service_ids = normalize_service_ids(self.service_id, self.service_ids)
+        seconds = (self.end_at - self.start_at).total_seconds()
+        if not 0 < seconds <= 720 * 60 or seconds % 60:
+            raise ValueError("Expected a positive whole-minute interval up to 12 hours")
+        if self.duration_minutes is not None and self.duration_minutes * 60 != seconds:
+            raise ValueError("duration_minutes must match the selected interval")
+        self.duration_minutes = int(seconds // 60)
+        return self
 
 
 class AdminBookingCreate(PublicBookingCreate):
