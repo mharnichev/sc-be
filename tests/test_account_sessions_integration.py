@@ -108,8 +108,13 @@ def expire_access_cookie(client: AsyncClient, cookie: str) -> None:
     client.cookies.set(cookie, access_token_with_expiry(token, seconds_from_now=-1), domain="soulcuts.test", path="/")
 
 
+@pytest.fixture(scope="module")
+def password_hash():
+    return get_password_hash(PASSWORD)
+
+
 @pytest.fixture
-async def account_app(database, monkeypatch):
+async def account_app(database, monkeypatch, password_hash):
     monkeypatch.setattr(settings, "cors_origins", [ORIGIN, "https://sibling.soulcuts.test"])
 
     async def allow_auth_attempt(*args, **kwargs):
@@ -152,7 +157,7 @@ async def account_app(database, monkeypatch):
     async with database() as session:
         now = datetime.now(UTC)
         session.add_all([
-            AdminUser(email=USERNAME, hashed_password=get_password_hash(PASSWORD), is_active=True, is_superuser=True),
+            AdminUser(email=USERNAME, hashed_password=password_hash, is_active=True, is_superuser=True),
             CustomerOtpCode(phone=PHONE, code_hash=hash_otp_code(PHONE, CODE), sent_at=now,
                             expires_at=now + timedelta(minutes=5)),
             CustomerOtpCode(phone=NEW_PHONE, code_hash=hash_otp_code(NEW_PHONE, CODE), sent_at=now,
