@@ -19,12 +19,12 @@ def anyio_backend():
     return "asyncio"
 
 
-def at(day, hour=20, minute=0):
+def at(day, hour=21, minute=0):
     return datetime(2026, 10, day, hour, minute, tzinfo=KYIV_TZ)
 
 
 @pytest.mark.parametrize("now,expected", [
-    (at(11, 19, 59), at(10)), (at(11), at(11)),
+    (at(11, 20, 59), at(10)), (at(11), at(11)),
     (at(12, 0), at(11)), (at(12, 10), at(11)),
     (at(11).astimezone(UTC), at(11)),
 ])
@@ -36,7 +36,7 @@ def test_cutoff_across_dst_uses_local_workday():
     now = datetime(2026, 10, 25, 9, tzinfo=KYIV_TZ)
     lower, cutoff = completion.completion_bounds(now, date(2026, 10, 11))
     assert lower == at(11, 0)
-    assert cutoff == datetime(2026, 10, 24, 20, tzinfo=KYIV_TZ)
+    assert cutoff == datetime(2026, 10, 24, 21, tzinfo=KYIV_TZ)
     assert cutoff.utcoffset() == timedelta(hours=3)
 
 
@@ -89,7 +89,7 @@ async def test_only_closed_confirmed_visits_complete_and_reruns_are_idempotent(d
     for identifier, status in enumerate((BookingStatus.pending, BookingStatus.cancelled,
                                         BookingStatus.no_show, BookingStatus.completed), 4):
         add_visit(session, identifier, at(11, 12), status)
-    assert await completion.complete_closed_workday_bookings(adapter, now=at(11, 19, 59)) == 0
+    assert await completion.complete_closed_workday_bookings(adapter, now=at(11, 20, 59)) == 0
     assert await completion.complete_closed_workday_bookings(adapter, now=at(11)) == 1
     session.expire_all()
     visit = session.get(Booking, 1)
@@ -156,7 +156,7 @@ async def test_disabled_worker_does_not_touch_database(monkeypatch):
 ])
 def test_review_sms_night_guard_cannot_be_disabled(metadata):
     campaign = Campaign(metadata_json=metadata)
-    for now in (at(11), at(11, 23, 59), at(12, 1), at(12, 9, 59)):
+    for now in (at(11, 20), at(11), at(11, 23, 59), at(12, 1), at(12, 9, 59)):
         assert MessagingService.review_sms_deferred_until(campaign, MessageChannel.sms, now=now) == at(12, 10)
     assert MessagingService.review_sms_deferred_until(campaign, MessageChannel.sms, now=at(12, 10)) is None
     assert MessagingService.review_sms_deferred_until(campaign, MessageChannel.telegram, now=at(11, 23)) is None
@@ -164,8 +164,8 @@ def test_review_sms_night_guard_cannot_be_disabled(metadata):
 
 
 @pytest.mark.parametrize("started,finished,retry,expected", [
-    (at(11, 19, 59), at(11, 19, 59), False, 60),
-    (at(11, 19, 59), at(11), False, 0),
+    (at(11, 20, 59), at(11, 20, 59), False, 60),
+    (at(11, 20, 59), at(11), False, 0),
     (at(11), at(11), False, 3600),
     (at(11), at(11), True, 60),
 ])

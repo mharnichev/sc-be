@@ -22,7 +22,7 @@ from app.models.repeat_booking import RepeatBookingOffer, RepeatBookingOfferStat
 from app.services.repeat_booking import RepeatBookingService
 
 pytestmark = pytest.mark.anyio
-AT = datetime(2026, 10, 11, 20, tzinfo=KYIV_TZ)
+AT = datetime(2026, 10, 11, 21, tzinfo=KYIV_TZ)
 
 
 @pytest.fixture(autouse=True)
@@ -107,10 +107,10 @@ async def test_evening_completion_sends_review_only_next_morning(database, monke
         assert await complete_closed_workday_bookings(session, now=AT) == 1
         assert await service.create_review_requests_for_completed_appointments(session) == 1
         request = (await session.execute(select(ReviewRequest).where(ReviewRequest.appointment_id == booking_id))).scalar_one()
-        assert request.scheduled_at == AT + timedelta(hours=14)
+        assert request.scheduled_at == (AT + timedelta(days=1)).replace(hour=10)
         assert await service.process_pending_review_requests(session) == 0
         assert sms.sent == []
-        Clock.instant = AT + timedelta(hours=14)
+        Clock.instant = (AT + timedelta(days=1)).replace(hour=10)
         assert await service.process_pending_review_requests(session) == 1
         assert len(sms.sent) == 1
         recipient = (await session.execute(select(MessageRecipient).where(MessageRecipient.appointment_id == booking_id))).scalar_one()
@@ -153,7 +153,7 @@ async def test_recovered_visits_preserve_order_for_repeat_offers(database, monke
         assert await service.create_review_requests_for_completed_appointments(session) > 0
         requests = (await session.execute(select(ReviewRequest))).scalars().all()
         assert requests
-        assert all(request.scheduled_at == AT + timedelta(days=2, hours=14) for request in requests)
+        assert all(request.scheduled_at == (AT + timedelta(days=3)).replace(hour=10) for request in requests)
 
 
 @pytest.mark.parametrize("same_start", [False, True])

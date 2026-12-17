@@ -36,7 +36,7 @@ from app.utils.booking_identity import canonical_booking_phone, phone_aliases
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 WORK_START = time(hour=9, minute=30)
-WORK_END = time(hour=20)
+WORK_END = time(hour=21)
 SLOT_STEP_MINUTES = 15
 CALENDAR_MASTER_BATCH_SIZE = 256
 AVAILABILITY_HORIZON_MONTHS = 2
@@ -155,7 +155,9 @@ class BookingServiceLayer:
         if end_at.date() != start_at.date() or start_at < day_start or end_at > day_end:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Booking must be within working hours 09:30-20:00 Europe/Kyiv",
+                detail=(
+                    f"Booking must be within working hours {WORK_START:%H:%M}-{WORK_END:%H:%M} Europe/Kyiv"
+                ),
             )
 
     def ensure_within_open_business_days(self, start_at: datetime, end_at: datetime) -> None:

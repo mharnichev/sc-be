@@ -295,7 +295,7 @@ class SlotService(BookingServiceLayer):
         self.bookings = bookings or []
         self.blocks = blocks or []
         self.availability_windows = (
-            [SimpleNamespace(start_at=at(8), end_at=at(20))]
+            [SimpleNamespace(start_at=at(8), end_at=at(22))]
             if availability_windows is None
             else availability_windows
         )
@@ -364,8 +364,8 @@ async def test_customer_can_view_available_barber_slots() -> None:
 
     assert slots[0].start_at == at(9, 30)
     assert slots[0].end_at == at(10, 30)
-    assert slots[-1].start_at == at(19)
-    assert slots[-1].end_at == at(20)
+    assert slots[-1].start_at == at(20)
+    assert slots[-1].end_at == at(21)
 
 
 @pytest.mark.anyio
@@ -409,8 +409,8 @@ async def test_available_slots_use_barber_service_duration() -> None:
 
     assert slots[0].start_at == at(9, 30)
     assert slots[0].end_at == at(11)
-    assert slots[-1].start_at == at(18, 30)
-    assert slots[-1].end_at == at(20)
+    assert slots[-1].start_at == at(19, 30)
+    assert slots[-1].end_at == at(21)
 
 
 @pytest.mark.anyio
@@ -464,8 +464,8 @@ async def test_available_slots_use_combined_service_duration() -> None:
 
     assert slots[0].start_at == at(9, 30)
     assert slots[0].end_at == at(11)
-    assert slots[-1].start_at == at(18, 30)
-    assert slots[-1].end_at == at(20)
+    assert slots[-1].start_at == at(19, 30)
+    assert slots[-1].end_at == at(21)
 
 
 @pytest.mark.anyio
@@ -594,18 +594,22 @@ def test_cannot_create_booking_before_opening(start_at: datetime) -> None:
         BookingServiceLayer().ensure_within_working_hours(start_at, at(10, 30))
 
     assert exc_info.value.status_code == 400
-    assert exc_info.value.detail == "Booking must be within working hours 09:30-20:00 Europe/Kyiv"
+    assert exc_info.value.detail == "Booking must be within working hours 09:30-21:00 Europe/Kyiv"
 
 
 def test_can_create_booking_at_opening() -> None:
     BookingServiceLayer().ensure_within_working_hours(at(9, 30), at(10, 30))
 
 
+def test_can_create_booking_ending_at_closing() -> None:
+    BookingServiceLayer().ensure_within_working_hours(at(20), at(21))
+
+
 def test_cannot_create_booking_outside_working_hours() -> None:
     service = BookingServiceLayer()
 
     with pytest.raises(HTTPException) as exc_info:
-        service.ensure_within_working_hours(at(19, 30), at(20, 30))
+        service.ensure_within_working_hours(at(20), at(21, 1))
 
     assert exc_info.value.status_code == 400
 

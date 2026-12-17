@@ -78,7 +78,7 @@ def _reference_slot_starts(
 ) -> list[datetime]:
     """Brute-force candidate oracle for the approved merged-window/off-grid policy."""
     day_start = datetime.combine(day, time(9, 30), tzinfo=KYIV_TZ)
-    day_end = datetime.combine(day, time(20), tzinfo=KYIV_TZ)
+    day_end = datetime.combine(day, time(21), tzinfo=KYIV_TZ)
     available = _merge([(max(start, day_start), min(end, day_end)) for start, end in windows])
     step = timedelta(minutes=15)
     candidates = {left for left, _ in available}

@@ -594,7 +594,7 @@ async def test_completion_defers_only_unchanged_ineligible_visit(database, monke
     await transition(database, regular.id, BookingStatus.completed)
     valid = await create(database, pairs[0], phone="+380501234568", at=AT + timedelta(hours=1))
     assert valid.promotion_discount_amount == 200
-    closing = AT.replace(hour=20)
+    closing = AT.replace(hour=21)
     deferred = {}
     async with database() as session, database() as editor:
         await editor.execute(select(Booking).where(Booking.id == valid.id).with_for_update())

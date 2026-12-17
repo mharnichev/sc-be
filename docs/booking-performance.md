@@ -4,7 +4,7 @@
 
 This optimization changes read-side work in `BookingServiceLayer` and `BookingAlternativesService`. The HTTP alternatives endpoint calls `find_page`; `find` remains a complete-result service entry point. Public request/response schemas are unchanged. Booking creation, quote validation, canonical-calendar locking, rescheduling, repeat booking, waitlist claims, and analytics transaction boundaries remain authoritative.
 
-The starting working tree already merged touching/overlapping published windows within a Kyiv working day. It offered the start of each free interval, including starts off the grid, plus the fixed 15-minute grid anchored to the working day. Those rules are preserved. Intervals are half-open; touching bookings do not overlap. Monday closure, 09:30–20:00 hours, the two-calendar-month horizon, strict future starts, active catalog validation, and live holds continue to apply.
+The starting working tree already merged touching/overlapping published windows within a Kyiv working day. It offered the start of each free interval, including starts off the grid, plus the fixed 15-minute grid anchored to the working day. Those rules are preserved. Intervals are half-open; touching bookings do not overlap. Published Monday availability, 09:30–21:00 hours, the two-calendar-month horizon, strict future starts, active catalog validation, and live holds continue to apply.
 
 Public source services determine duration and public service IDs. Redirected calendars determine the physical resource and mapped catalog price. Hidden technical calendars never become public alternatives. Candidates with invalid redirect/service mappings are omitted; invalid requested selections still fail validation.
 
