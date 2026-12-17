@@ -56,7 +56,17 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python .github/scripts/ci_tests.py select >> "$GITHUB_OUTPUT"
-      - name: Create isolated shop ingress database
+      - name: Initialize module database
+        if: steps.tests.outputs.scope != 'full'
+        run: python -m alembic upgrade head
+      - name: Migration upgrade and downgrade round trip
+        if: steps.tests.outputs.scope == 'full'
+        run: |
+          python -m alembic upgrade 0144_master_rewards
+          python -m alembic upgrade head
+          python -m alembic downgrade 0144_master_rewards
+          python -m alembic upgrade head
+      - name: Create isolated test databases
         if: steps.tests.outputs.scope == 'full'
         run: |
           python - <<'PY'
@@ -69,49 +79,20 @@ jobs:
                   password="synthetic-funnel-test-only",
                   host="127.0.0.1",
                   port=5432,
-                  database="booking_analytics_test_release",
+                  database="postgres",
               )
               try:
                   await connection.execute("CREATE DATABASE sc_shop_r6_ingress_test_ci")
+                  await connection.execute(
+                      "CREATE DATABASE booking_analytics_test_commerce TEMPLATE booking_analytics_test_release"
+                  )
               finally:
                   await connection.close()
 
           asyncio.run(main())
           PY
-      - name: Initialize module database
-        if: steps.tests.outputs.scope != 'full'
-        run: python -m alembic upgrade head
-      - name: Migration upgrade and downgrade round trip
-        if: steps.tests.outputs.scope == 'full'
-        run: |
-          python -m alembic upgrade 0144_master_rewards
-          python -m alembic upgrade head
-          python -m alembic downgrade 0144_master_rewards
-          python -m alembic upgrade head
       - name: HTTP, PostgreSQL and sensitive booking regressions (no skips)
-        run: |
-          python - "${{ steps.tests.outputs.scope }}" <<'PY'
-          import sys
-          import pytest
-          class RequiredCoverage:
-              skipped = []
-              executed = set()
-              def pytest_runtest_logreport(self, report):
-                  if report.when == 'call':
-                      self.executed.add(report.nodeid.split('::', 1)[0])
-                  if report.skipped:
-                      self.skipped.append(report.nodeid)
-          gate = RequiredCoverage()
-          sys.path.insert(0, '.github/scripts')
-          from ci_tests import paths as selected
-          paths = selected(sys.argv[1])
-          result = pytest.main(['-p','anyio.pytest_plugin','-q','--tb=short', *paths], plugins=[gate])
-          if gate.skipped:
-              raise SystemExit('Required booking or inventory coverage skipped: ' + ', '.join(gate.skipped))
-          if not result and (missing := set(paths) - gate.executed):
-              raise SystemExit('Missing test execution: ' + ', '.join(sorted(missing)))
-          raise SystemExit(result)
-          PY
+        run: python .github/scripts/run_regressions.py "${{ steps.tests.outputs.scope }}"
       - name: Identify tested source and dependencies
         id: evidence
         run: |

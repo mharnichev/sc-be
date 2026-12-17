@@ -70,10 +70,14 @@ async def client_factory():
     await ingress_engine.dispose()
 
 
+@pytest.fixture(scope="module")
+def password_hash():
+    return get_password_hash(PASSWORD)
+
+
 @pytest.fixture
-async def accounts(client_factory):
+async def accounts(client_factory, password_hash):
     suffix = uuid4().hex
-    password_hash = get_password_hash(PASSWORD)
     async with AsyncSessionLocal() as session:
         actors = SimpleNamespace(
             admin=AdminUser(email=f"admin-{suffix}@example.com", is_superuser=True, hashed_password=password_hash),
