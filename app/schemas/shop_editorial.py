@@ -180,6 +180,7 @@ class ShopEditorialSitemapItem(BaseModel):
 
 
 class ShopEditorialSitemapResponse(BaseModel):
+    has_top_products: bool
     items: list[ShopEditorialSitemapItem]
 
 

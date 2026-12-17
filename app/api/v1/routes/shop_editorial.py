@@ -381,7 +381,11 @@ async def shop_editorial_sitemap(
                 lastmod=_lastmod(_page_content_updated_at(page, today)),
             ))
     items.sort(key=lambda item: item.url_path)
-    return ShopEditorialSitemapResponse(items=items)
+    top_products = select(Product.id).where(visibility.visible_product_clause(), Product.is_top.is_(True))
+    return ShopEditorialSitemapResponse(
+        items=items,
+        has_top_products=bool(await session.scalar(select(top_products.exists()))),
+    )
 
 
 @backoffice_router.get("/brands/{brand_id}", response_model=ShopEditorialBrandResponse)
