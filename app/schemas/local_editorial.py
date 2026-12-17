@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.schemas.common import TimestampedResponse
+from app.schemas.common import ORMModel, TimestampedResponse
 
 
 WeekdayNumber = Annotated[int, Field(ge=1, le=7)]
@@ -202,7 +202,7 @@ class LocalEditorialSeoOverrideUpdate(BaseModel):
         return normalized
 
 
-class LocalEditorialSeoOverrideResponse(BaseModel):
+class LocalEditorialSeoOverrideResponse(ORMModel):
     target_type: Literal["master", "base_service"]
     target_id: int
     seo_title_uk: str | None = None
