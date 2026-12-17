@@ -21,7 +21,9 @@ jobs:
           POSTGRES_PASSWORD: synthetic-funnel-test-only
           POSTGRES_DB: booking_analytics_test_release
         ports: ['5432:5432']
+        # Disposable database clones only. Keep the migration round trip on the same server.
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
           --health-cmd "pg_isready -U postgres -d booking_analytics_test_release"
           --health-interval 5s --health-timeout 5s --health-retries 12
     env:
@@ -39,10 +41,10 @@ jobs:
       SENTRY_DSN: ''
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.3'
           cache: pip
