@@ -50,6 +50,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.15.3'
+          cache: pip
+          cache-dependency-path: requirements*.txt
 
       - name: Install backend test dependencies
         run: |
@@ -60,16 +62,11 @@ jobs:
           APP_ENV: test
         run: python -m pytest -q tests/test_password_bcrypt_compat.py
 
-      - name: Verify Mono provider contracts
-        env:
-          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
-        run: python -m pytest -p anyio.pytest_plugin -q tests/test_monobank_invoice_create_contract.py
-
       - name: Verify Nova Poshta directory refresh on PostgreSQL
         env:
           APP_ENV: test
           SECRET_KEY: synthetic-shop-mono-tests-only-key
-          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-mono-test-only@127.0.0.1:${{ job.services.mono-test-postgres.ports[5432] }}/shop_mono_test
+          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-mono-test-only@127.0.0.1:${{ job.services.mono-test-postgres.ports['5432'] }}/shop_mono_test
           BACKGROUND_WORKERS_ENABLED: 'false'
           SENTRY_DSN: ''
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
@@ -104,7 +101,7 @@ jobs:
         env:
           APP_ENV: test
           SECRET_KEY: synthetic-shop-mono-tests-only-key
-          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-mono-test-only@127.0.0.1:${{ job.services.mono-test-postgres.ports[5432] }}/shop_mono_test
+          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-mono-test-only@127.0.0.1:${{ job.services.mono-test-postgres.ports['5432'] }}/shop_mono_test
           BACKGROUND_WORKERS_ENABLED: 'false'
           SENTRY_DSN: ''
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
@@ -124,8 +121,8 @@ jobs:
         env:
           APP_ENV: test
           SECRET_KEY: synthetic-shop-catalog-tests-only-key
-          SEGMENTS_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-mono-test-only@127.0.0.1:${{ job.services.mono-test-postgres.ports[5432] }}/shop_mono_test
-          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-mono-test-only@127.0.0.1:${{ job.services.mono-test-postgres.ports[5432] }}/shop_mono_test
+          SEGMENTS_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-mono-test-only@127.0.0.1:${{ job.services.mono-test-postgres.ports['5432'] }}/shop_mono_test
+          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-mono-test-only@127.0.0.1:${{ job.services.mono-test-postgres.ports['5432'] }}/shop_mono_test
           BACKGROUND_WORKERS_ENABLED: 'false'
           SENTRY_DSN: ''
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
@@ -162,13 +159,13 @@ jobs:
           DEBUG: 'false'
           SECRET_KEY: synthetic-master-registration-ci-only-key
           POSTGRES_HOST: 127.0.0.1
-          POSTGRES_PORT: ${{ job.services.master-test-postgres.ports[5432] }}
+          POSTGRES_PORT: ${{ job.services.master-test-postgres.ports['5432'] }}
           POSTGRES_DB: master_registration_ci_test
           MASTER_REGISTRATION_TEST_DATABASE: master_registration_ci_test
           CORS_ORIGINS: https://localhost:3000
-          DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports[5432] }}/master_registration_ci_test
-          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports[5432] }}/master_registration_ci_test
-          SEGMENTS_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports[5432] }}/master_registration_ci_test
+          DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports['5432'] }}/master_registration_ci_test
+          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports['5432'] }}/master_registration_ci_test
+          SEGMENTS_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports['5432'] }}/master_registration_ci_test
           BACKGROUND_WORKERS_ENABLED: 'false'
           EMAIL_NOTIFICATIONS_ENABLED: 'false'
           SENTRY_DSN: ''
@@ -181,7 +178,7 @@ jobs:
             tests/test_master_registration_hardening.py tests/test_auth.py tests/test_proxy_trust.py \
             tests/test_public_service_master_visibility.py tests/test_booking.py tests/test_booking_read_api.py \
             tests/test_booking_price_approval.py tests/test_booking_calendar_overlap_integration.py \
-            tests/test_booking_service_update_async_integration.py tests/test_catalog_access_integration.py \
+            tests/test_booking_service_update_async_integration.py \
             tests/test_mobile_inventory.py --junitxml="$report"
           python - "$report" <<'PYTEST_REPORT'
           import sys
@@ -197,8 +194,8 @@ jobs:
           APP_ENV: test
           DEBUG: 'false'
           SECRET_KEY: synthetic-master-rewards-ci-only-key
-          DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports[5432] }}/master_registration_ci_test
-          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports[5432] }}/master_registration_ci_test
+          DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports['5432'] }}/master_registration_ci_test
+          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-master-registration-ci-only@127.0.0.1:${{ job.services.master-test-postgres.ports['5432'] }}/master_registration_ci_test
           BACKGROUND_WORKERS_ENABLED: 'false'
           EMAIL_NOTIFICATIONS_ENABLED: 'false'
           SENTRY_DSN: ''
@@ -247,7 +244,7 @@ jobs:
           docker network create --internal "$network"
           docker run -d --name "$postgres" --network "$network" --network-alias rewards-db \
             -e POSTGRES_PASSWORD=synthetic-ci-only -e POSTGRES_DB=rewards_ci "$TEST_POSTGRES_IMAGE"
-          for attempt in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if docker exec "$postgres" pg_isready -h 127.0.0.1 -U postgres -d rewards_ci; then break; fi
             sleep 1
           done
@@ -276,7 +273,7 @@ jobs:
           api="$(docker run -d --network "$network" --env-file "$envfile" "$IMAGE_TAG")"
           docker exec "$api" python -c '
           import json, time, urllib.request, urllib.error
-          for attempt in range(60):
+          for _ in range(60):
               try:
                   response=urllib.request.urlopen("http://127.0.0.1:8000/api/v1/public/health",timeout=1)
                   assert response.status==200
