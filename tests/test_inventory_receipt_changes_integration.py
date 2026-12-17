@@ -360,24 +360,28 @@ async def test_inventory_permission_updates_lock_actor_and_target_in_id_order(ht
     assert any(response.status_code==200 for response in self_updates)
 
     async with sessions() as session:
-        version_before={
-            user.id:user.session_version
-            for user in (await session.scalars(select(AdminUser).where(AdminUser.id.in_([4,5])))).all()
+        before = {
+            user.id: (user.session_version, user.can_post_inventory)
+            for user in (await session.scalars(select(AdminUser).where(AdminUser.id.in_([4, 5])))).all()
         }
-    crossed_updates=await asyncio.wait_for(asyncio.gather(
-        update(4,5,True),update(5,4,True),
-    ),timeout=5)
-    assert all(response.status_code in {200,401} for response in crossed_updates)
-    assert any(response.status_code==200 for response in crossed_updates)
+    # The self-updates can finish in either order. Both crossed writes must
+    # actually change the permission for a successful write to revoke sessions.
+    targets = (5, 4)
+    crossed_updates = await asyncio.wait_for(asyncio.gather(
+        update(4, 5, not before[5][1]), update(5, 4, not before[4][1]),
+    ), timeout=5)
+    assert all(response.status_code in {200, 401} for response in crossed_updates)
+    assert any(response.status_code == 200 for response in crossed_updates)
     async with sessions() as session:
-        version_after={
-            user.id:user.session_version
-            for user in (await session.scalars(select(AdminUser).where(AdminUser.id.in_([4,5])))).all()
-        }
-    for response in crossed_updates:
-        if response.status_code==200:
-            target_id=response.json()['user_id']
-            assert version_after[target_id]==version_before[target_id]+1
+        for target_id, response in zip(targets, crossed_updates, strict=True):
+            target = await session.get(AdminUser, target_id)
+            version, permission = before[target_id]
+            if response.status_code == 200:
+                assert response.json()['user_id'] == target_id
+                assert target.session_version == version + 1
+                assert target.can_post_inventory is not permission
+            else:
+                assert (target.session_version, target.can_post_inventory) == (version, permission)
 
 
 async def test_live_admin_shared_guard_allows_parallel_readers_and_blocks_version_revoke(http):
