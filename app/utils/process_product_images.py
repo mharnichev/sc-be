@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import hashlib
 import json
 import logging
 import math
+import os
 import tempfile
 from collections import Counter
 from dataclasses import dataclass
@@ -92,8 +94,11 @@ async def _materialize_source(source: SourceImage) -> tuple[Path, str, tempfile.
     if source.source_url.startswith(prefix):
         try:
             upload_root = Path(settings.upload_dir).resolve()
-            candidate = (upload_root / source.source_url.removeprefix(prefix)).resolve()
-        except RuntimeError as exc:
+            original = upload_root / source.source_url.removeprefix(prefix)
+            candidate = Path(os.path.realpath(original, strict=os.path.ALLOW_MISSING))
+        except OSError as exc:
+            if exc.errno != errno.ELOOP:
+                raise
             raise ValueError("Original upload path cannot be resolved") from exc
         if not candidate.is_relative_to(upload_root):
             raise ValueError("Original upload must be inside the configured upload root")
