@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from contextlib import ExitStack, suppress
 from threading import Lock
 from time import perf_counter
@@ -49,17 +50,23 @@ class ApiMetrics:
         )
         self.busy_by_job = Gauge(
             "soulcuts_db_connections_checked_out_by_job", "Connections held by checkout owner",
-            ("pool", "job"), registry=self.registry,
+            ("pool", "job"), registry=self.registry, multiprocess_mode="livesum",
         )
         self.hold = Histogram(
             "soulcuts_db_connection_hold_seconds", "Seconds from pool checkout to return, invalidation or detach",
             ("pool", "job"), registry=self.registry,
             buckets=(.001, .005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60, 120, 300, 600),
         )
-        busy = Gauge("soulcuts_db_connections_checked_out", "Connections held by API",
-                     ("pool",), registry=self.registry)
-        for name, engine in engines.items():
-            busy.labels(name).set_function(lambda engine=engine: engine.sync_engine.pool.checkedout())
+        self.busy = Gauge("soulcuts_db_connections_checked_out", "Connections held by API",
+                          ("pool",), registry=self.registry, multiprocess_mode="livesum")
+        for name in engines:
+            self.busy.labels(name)
+
+    def instrument(self, stack: ExitStack) -> None:
+        if self.port is not None:
+            stack.enter_context(collect_jobs(self.jobs))
+        for name, engine in self.engines.items():
+            self._listen(stack, name, engine)
 
     def _listen(self, stack: ExitStack, name: str, engine: AsyncEngine) -> None:
         success = self.sql.labels(name, "ok")
@@ -84,6 +91,7 @@ class ApiMetrics:
                 key = id(connection_record)
                 if key not in active:
                     active[key] = (job, perf_counter())
+                    self.busy.labels(name).inc()
                     self.busy_by_job.labels(name, job).inc()
 
         def release(dbapi_connection, connection_record, exception=None):
@@ -92,6 +100,7 @@ class ApiMetrics:
                 held = active.pop(id(connection_record), None)
                 if held is not None:
                     job, started = held
+                    self.busy.labels(name).dec()
                     self.busy_by_job.labels(name, job).dec()
                     self.hold.labels(name, job).observe(perf_counter() - started)
 
@@ -100,6 +109,7 @@ class ApiMetrics:
             # The listener lifetime may end before a checkout does.
             with lock:
                 for job, _ in active.values():
+                    self.busy.labels(name).dec()
                     self.busy_by_job.labels(name, job).dec()
                 active.clear()
 
@@ -132,12 +142,9 @@ class ApiMetrics:
         if scope["type"] == "lifespan":
             with ExitStack() as stack:
                 try:
-                    if self.port is not None:
-                        stack.enter_context(collect_jobs(self.jobs))
-                    for name, engine in self.engines.items():
-                        self._listen(stack, name, engine)
+                    self.instrument(stack)
                     server = None
-                    if self.port is not None:
+                    if self.port is not None and not os.getenv("PROMETHEUS_MULTIPROC_DIR"):
                         server, _ = start_http_server(self.port, addr="127.0.0.1", registry=self.registry)
                 except Exception:
                     await send({"type": "lifespan.startup.failed", "message": "Cannot start API metrics"})

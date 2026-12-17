@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 import logging
 import os
 import signal
@@ -77,4 +78,10 @@ async def main() -> None:
 if __name__ == "__main__":
     if not settings.background_workers_enabled or check_schema():
         raise SystemExit(1)
-    asyncio.run(main())
+    with ExitStack() as stack:
+        if os.getenv("API_METRICS_PORT") and os.getenv("PROMETHEUS_MULTIPROC_DIR"):
+            from app.core.metrics import ApiMetrics
+
+            ApiMetrics(None, port=int(os.environ["API_METRICS_PORT"]),
+                       engines={"main": engine}).instrument(stack)
+        asyncio.run(main())
