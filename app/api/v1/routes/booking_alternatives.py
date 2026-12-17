@@ -33,6 +33,7 @@ async def booking_alternatives(
         await booking_recovery_analytics_service.record(
             session,
             event_type=BookingRecoveryEventType.alternatives_requested,
+            standalone=True,
             event_key=f"alternatives-requested:{context_key}",
             anonymous_session_id=payload.funnel_session_id,
             search_context_id=search_context_id,
@@ -49,6 +50,7 @@ async def booking_alternatives(
         await booking_recovery_analytics_service.record(
             session,
             event_type=BookingRecoveryEventType.alternatives_returned,
+            standalone=True,
             event_key=f"alternatives-returned:{context_key}:{payload.offset}:{payload.page_size}",
             anonymous_session_id=payload.funnel_session_id,
             search_context_id=search_context_id,

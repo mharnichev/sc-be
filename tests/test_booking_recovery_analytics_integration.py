@@ -75,3 +75,64 @@ async def test_cohort_keeps_session_context_pair_and_counts_late_completion_once
     ) == (2, 1, 1, 1)
     assert summary.alternative_cohort_selection_rate_percent == 100
     assert summary.alternative_cohort_completion_rate_percent == 50
+
+
+@pytest.mark.anyio
+async def test_concurrent_public_replays_are_duplicates_without_database_errors(database):
+    import asyncio
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import event, select
+
+    from app.api.v1.routes.booking_recovery import public_router
+    from app.core.database import get_db_session
+
+    app = FastAPI()
+    app.include_router(public_router, prefix="/api/v1/public")
+
+    async def session_override():
+        async with database() as session:
+            yield session
+
+    app.dependency_overrides[get_db_session] = session_override
+    errors = []
+    engine = database.kw["bind"].sync_engine
+
+    @event.listens_for(engine, "handle_error")
+    def on_error(context):
+        errors.append(context.original_exception.__class__.__name__)
+
+    payload = dict(anonymous_session_id="replay-session-0001", event_type="alternative_slot_viewed",
+                   search_context_id="replay-context-0001", offer_id="replay-offer-0001")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async def send(i):
+            response = await client.post("/api/v1/public/booking-recovery/events",
+                                         json={**payload, "event_id": f"public-replay-{i}"})
+            assert response.status_code == 200
+            return response.json()["status"]
+
+        assert sorted(await asyncio.gather(send(1), send(2))) == ["duplicate", "recorded"]
+        assert await send(3) == "duplicate"
+    async with database() as session:
+        assert len((await session.scalars(select(BookingRecoveryEvent))).all()) == 1
+    assert errors == []
+
+
+@pytest.mark.anyio
+async def test_duplicate_does_not_commit_or_roll_back_surrounding_work(database):
+    from sqlalchemy import select
+
+    service = BookingRecoveryAnalyticsService()
+    async with database() as session:
+        async def record(key):
+            return await service.record(session, event_type=BookingRecoveryEventType.alternatives_requested,
+                                        event_key=key)
+
+        assert await record("first")
+        assert not await record("first")
+        assert await record("second")
+        assert len((await session.scalars(select(BookingRecoveryEvent))).all()) == 2
+        await session.rollback()
+    async with database() as verify:
+        assert await verify.scalar(select(BookingRecoveryEvent.id)) is None

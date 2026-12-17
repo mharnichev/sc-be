@@ -449,3 +449,71 @@ async def test_independent_transactions_create_only_one_booking_for_one_slot(ava
     outcomes = [first, second]
     assert sum(item[0] == "created" for item in outcomes) == 1
     assert sum(item[0] == 409 for item in outcomes) == 1
+
+
+@pytest.mark.anyio
+async def test_public_alternatives_retries_keep_one_event_pair(availability_database):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import select
+
+    from app.api.v1.routes.booking_alternatives import public_router
+    from app.core.database import get_db_session
+    from app.models.booking_recovery import BookingRecoveryEvent
+
+    engine, sessions = availability_database
+    async with sessions() as session:
+        master = Master(full_name="Alternatives fixture", is_active=True, show_on_master_block=True)
+        session.add(master)
+        await session.flush()
+        service = BarberService(master_id=master.id, name="Test", price=100, duration_minutes=30, is_active=True)
+        session.add(service)
+        await session.commit()
+
+    async def session_override():
+        async with sessions() as session:
+            yield session
+
+    app = FastAPI()
+    app.include_router(public_router, prefix="/api/v1/public")
+    app.dependency_overrides[get_db_session] = session_override
+    errors, statements = [], []
+
+    @event.listens_for(engine.sync_engine, "handle_error")
+    def on_error(context):
+        errors.append(type(context.original_exception).__name__)
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def count_sql(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement.split()[0])
+
+    payload = dict(master_id=master.id, service_ids=[service.id], duration_minutes=30,
+                   desired_date=(datetime.now(KYIV).date() + timedelta(days=1)).isoformat(),
+                   funnel_session_id="fixture-recovery-replay")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for _ in range(4):
+            response = await client.post("/api/v1/public/booking-alternatives", json=payload)
+            assert response.status_code == 200
+            assert response.json()["total_count"] == 0
+    async with sessions() as session:
+        rows = (await session.scalars(select(BookingRecoveryEvent.event_type))).all()
+    assert sorted(rows) == ["alternatives_requested", "alternatives_returned"]
+    assert not errors
+    assert "SAVEPOINT" not in statements
+
+
+def test_repeated_diversity_group_uses_next_slot_for_ties():
+    service = BookingAlternativesService()
+    masters = [service._public_master(SimpleNamespace(id=i, full_name_uk="Fixture")) for i in (1, 2)]
+    start = datetime(2099, 1, 2, 10, tzinfo=KYIV)
+    first, second = masters
+    slots = [
+        service_slot(first, start),
+        service_slot(first, start + timedelta(minutes=45)),
+        service_slot(second, start + timedelta(minutes=15)),
+        service_slot(second, start + timedelta(minutes=30)),
+        service_slot(first, start + timedelta(days=1, hours=5)),
+    ]
+    ranked, selected = service._rank(slots, limit=3, diversify_masters=True, desired_date=start.date())
+    assert ranked == [slots[i] for i in (0, 2, 3, 1, 4)]
+    assert selected == {id(item) for item in ranked[:3]}

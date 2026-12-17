@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -125,21 +126,32 @@ class BookingAlternativesService:
         seen_masters: set[int] = set()
         seen_dayparts: set[str] = set()
         seen_dates: set[date] = set()
-        # Ranking needs the complete eligible set for exact global diversity;
-        # public DTOs and opaque offer IDs are only constructed for the page.
+        # Within a (master, daypart, day) group all diversity scores are
+        # identical on every round. Only the earliest remaining slot can win.
+        # The original sorted index resolves ties across groups exactly.
+        groups = defaultdict(deque)
+        for index, item in enumerate(ordered):
+            group = groups[item.master.id, self._daypart(item), item.date]
+            if len(group) < limit:
+                group.append(index)
+
+        def score(key):
+            master_id, daypart, day = key
+            diversity = (int(diversify_masters and master_id not in seen_masters)
+                         + int(daypart not in seen_dayparts) + int(day not in seen_dates))
+            return (diversify_masters and desired_date is not None and day != desired_date,
+                    -diversity, groups[key][0])
+
         for _ in range(min(limit, len(ordered))):
-            def score(item):
-                diversity = (int(diversify_masters and item.master.id not in seen_masters)
-                             + int(self._daypart(item) not in seen_dayparts)
-                             + int(item.date not in seen_dates))
-                return (int(diversify_masters and desired_date is not None and item.date != desired_date),
-                        -diversity, item.start_at, item.master.id, tuple(item.service_ids))
-            chosen = min((item for item in ordered if id(item) not in selected_ids), key=score)
+            key = min(groups, key=score)
+            chosen = ordered[groups[key].popleft()]
+            if not groups[key]:
+                del groups[key]
             selected.append(chosen)
             selected_ids.add(id(chosen))
-            seen_masters.add(chosen.master.id)
-            seen_dayparts.add(self._daypart(chosen))
-            seen_dates.add(chosen.date)
+            seen_masters.add(key[0])
+            seen_dayparts.add(key[1])
+            seen_dates.add(key[2])
         return [*selected, *[item for item in ordered if id(item) not in selected_ids]], selected_ids
 
     def _recommend(self, slots, *, limit, diversify_masters, desired_date=None):

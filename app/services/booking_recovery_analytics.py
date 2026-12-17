@@ -7,6 +7,8 @@ from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, distinct, exists, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -44,8 +46,10 @@ class BookingRecoveryAnalyticsService:
         metric_value: int | None = None,
         occurred_at: datetime | None = None,
         commit: bool = False,
+        standalone: bool = False,
     ) -> bool:
-        event = BookingRecoveryEvent(
+        insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else postgresql_insert
+        statement = insert(BookingRecoveryEvent).values(
             event_key_hash=self.hash_identifier("booking_recovery_event", event_key),
             event_type=event_type.value,
             anonymous_session_hash=(
@@ -69,16 +73,25 @@ class BookingRecoveryAnalyticsService:
             source_booking_id=source_booking_id,
             metric_value=metric_value,
             occurred_at=occurred_at or datetime.now(KYIV_TZ),
-        )
+        ).on_conflict_do_nothing(
+            index_elements=[BookingRecoveryEvent.event_key_hash],
+        ).returning(BookingRecoveryEvent.id)
+
+        # Standalone HTTP telemetry owns its transaction. A replay is a
+        # successful no-op, including concurrent renders of the same offer.
+        if standalone or commit:
+            inserted = await session.scalar(statement)
+            if commit and inserted is not None:
+                await session.commit()
+            return inserted is not None
+
+        # Waitlist and booking operations share a transaction with telemetry.
+        # Isolate unrelated integrity failures from the business operation.
         try:
             async with session.begin_nested():
-                session.add(event)
-                await session.flush()
+                return await session.scalar(statement) is not None
         except IntegrityError:
             return False
-        if commit:
-            await session.commit()
-        return True
 
     @staticmethod
     def period_bounds(date_from: date, date_to: date) -> tuple[datetime, datetime]:

@@ -400,8 +400,7 @@ async def test_retention_returns_eligible_denominators_for_every_window() -> Non
     period = service.period_bounds(date(2026, 1, 1), date(2026, 3, 31))
     session = SequenceSession(
         [
-            FakeResult(one=(4, 3)),
-            FakeResult(rows=[(7, 2, 1), (8, 2, 2)]),
+            FakeResult(rows=[(7, 2, 1), (None, 4, 3), (8, 2, 2)]),
             FakeResult(one=(3, 5, 2, 4, 1, 2)),
         ]
     )
@@ -417,7 +416,8 @@ async def test_retention_returns_eligible_denominators_for_every_window() -> Non
     assert result.returning_clients == 3
     assert result.repeat_metrics == {30: (3, 5), 45: (2, 4), 60: (1, 2)}
     assert result.by_master == {7: (2, 1), 8: (2, 2)}
-    repeat_sql = str(session.statements[2])
+    assert len(session.statements) == 2
+    repeat_sql = str(session.statements[1])
     assert "first_visit <=" in repeat_sql
     assert "second_visit <=" in repeat_sql
 
@@ -616,3 +616,31 @@ def test_openapi_documents_dashboard_contract_and_money_as_revenue() -> None:
         "master_id",
     }
     assert "profit" in operation["description"].lower()
+
+
+@pytest.mark.anyio
+async def test_retention_short_period_counts_shared_client_once(database):
+    async with database(sync_session_class=OperationalSession) as session:
+        masters = [Master(full_name=f"Retention {i}") for i in range(2)]
+        session.add_all(masters)
+        await session.flush()
+        for i, master in enumerate(masters):
+            service = BarberService(master_id=master.id, name="Test", duration_minutes=20, price=100)
+            session.add(service)
+            await session.flush()
+            session.add(Booking(master_id=master.id, service_id=service.id, customer_name="Fixture",
+                                customer_phone="+380000000000", status=BookingStatus.completed,
+                                source=BookingSource.web, start_at=at(3, 10+i), end_at=at(3, 10+i, 20)))
+        await session.commit()
+        service = AdminDashboardStatisticsService()
+        result = await service._retention(session, period=service.period_bounds(date(2026, 7, 1), date(2026, 7, 7)),
+                                          master_id=None, now=at(8, 0))
+        assert (result.new_clients, result.returning_clients) == (1, 0)
+        assert result.by_master == {master.id: (1, 0) for master in masters}
+        assert result.repeat_metrics == {30: (0, 0), 45: (0, 0), 60: (0, 0)}
+        long = await service._retention(session, period=service.period_bounds(date(2026, 7, 1), date(2026, 9, 30)),
+                                        master_id=None, now=datetime(2026, 10, 1, tzinfo=KYIV_TZ))
+        assert long.repeat_metrics == {30: (1, 1), 45: (1, 1), 60: (1, 1)}
+        filtered = await service._retention(session, period=service.period_bounds(date(2026, 7, 1), date(2026, 9, 30)),
+                                            master_id=masters[0].id, now=datetime(2026, 10, 1, tzinfo=KYIV_TZ))
+        assert filtered.repeat_metrics == {30: (0, 1), 45: (0, 1), 60: (0, 1)}

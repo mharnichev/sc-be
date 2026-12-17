@@ -814,31 +814,31 @@ class AdminDashboardStatisticsService:
             .cte("dashboard_period_clients")
         )
 
-        classification = (
-            await session.execute(
-                select(
-                    func.sum(case((first_visits.c.first_visit >= period.start, 1), else_=0)),
-                    func.sum(case((first_visits.c.first_visit < period.start, 1), else_=0)),
-                )
-                .select_from(period_clients)
-                .join(first_visits, first_visits.c.client_key == period_clients.c.client_key)
+        # Share the historical first-visit scan. The global cohort is distinct
+        # across masters, so summing the per-master counts would double count.
+        counts = (
+            func.sum(case((first_visits.c.first_visit >= period.start, 1), else_=0)),
+            func.sum(case((first_visits.c.first_visit < period.start, 1), else_=0)),
+        )
+        overall = select(literal(None), *counts).select_from(period_clients).join(
+            first_visits, first_visits.c.client_key == period_clients.c.client_key
+        )
+        per_master = (
+            select(period_clients_by_master.c.master_id, *counts)
+            .select_from(period_clients_by_master)
+            .join(first_visits, first_visits.c.client_key == period_clients_by_master.c.client_key)
+            .group_by(period_clients_by_master.c.master_id)
+        )
+        rows = (await session.execute(overall.union_all(per_master))).all()
+        classification = next(row for row in rows if row[0] is None)
+        by_master = {int(key): (int(new), int(returning)) for key, new, returning in rows if key is not None}
+        observation_end = min(period.end, max(period.start, now))
+        if observation_end - timedelta(days=30) < period.start or not classification[1]:
+            # No new client can have a complete observation window yet.
+            return RetentionAggregate(
+                new_clients=int(classification[1] or 0), returning_clients=int(classification[2] or 0),
+                repeat_metrics={days: (0, 0) for days in (30, 45, 60)}, by_master=by_master,
             )
-        ).one()
-        by_master_rows = (
-            await session.execute(
-                select(
-                    period_clients_by_master.c.master_id,
-                    func.sum(case((first_visits.c.first_visit >= period.start, 1), else_=0)),
-                    func.sum(case((first_visits.c.first_visit < period.start, 1), else_=0)),
-                )
-                .select_from(period_clients_by_master)
-                .join(
-                    first_visits,
-                    first_visits.c.client_key == period_clients_by_master.c.client_key,
-                )
-                .group_by(period_clients_by_master.c.master_id)
-            )
-        ).all()
 
         repeat_booking = aliased(Booking)
         second_visit_conditions = [
@@ -856,10 +856,11 @@ class AdminDashboardStatisticsService:
             )
             .select_from(first_visits)
             .outerjoin(repeat_booking, and_(*second_visit_conditions))
+            .where(first_visits.c.first_visit >= period.start,
+                   first_visits.c.first_visit <= observation_end - timedelta(days=30))
             .group_by(first_visits.c.client_key, first_visits.c.first_visit)
             .cte("dashboard_first_and_second_visits")
         )
-        observation_end = min(period.end, max(period.start, now))
         repeat_columns = []
         for window_days in (30, 45, 60):
             eligible = (
@@ -889,13 +890,10 @@ class AdminDashboardStatisticsService:
             for index, window_days in enumerate((30, 45, 60))
         }
         return RetentionAggregate(
-            new_clients=int(classification[0] or 0),
-            returning_clients=int(classification[1] or 0),
+            new_clients=int(classification[1] or 0),
+            returning_clients=int(classification[2] or 0),
             repeat_metrics=repeat_metrics,
-            by_master={
-                int(row[0]): (int(row[1] or 0), int(row[2] or 0))
-                for row in by_master_rows
-            },
+            by_master=by_master,
         )
 
     async def _master_financials(
