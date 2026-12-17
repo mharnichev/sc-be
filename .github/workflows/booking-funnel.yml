@@ -55,7 +55,7 @@ jobs:
         id: tests
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python .github/scripts/ci_tests.py >> "$GITHUB_OUTPUT"
+        run: python .github/scripts/ci_tests.py select >> "$GITHUB_OUTPUT"
       - name: Create isolated shop ingress database
         if: steps.tests.outputs.scope == 'full'
         run: |
@@ -112,3 +112,15 @@ jobs:
               raise SystemExit('Missing test execution: ' + ', '.join(sorted(missing)))
           raise SystemExit(result)
           PY
+      - name: Identify tested source and dependencies
+        id: evidence
+        run: |
+          python .github/scripts/verified_tests.py mark >> "$GITHUB_OUTPUT"
+          git rev-parse HEAD > "$RUNNER_TEMP/verified-commit"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          name: verified-${{ steps.evidence.outputs.key }}-${{ github.run_attempt }}-${{ steps.tests.outputs.scope }}
+          path: ${{ runner.temp }}/verified-commit
+          retention-days: 7
+          if-no-files-found: error

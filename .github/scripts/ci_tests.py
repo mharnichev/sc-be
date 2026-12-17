@@ -103,4 +103,12 @@ REQUIRED = {
 
 
 if __name__ == '__main__':
-    print('scope=' + scope(os.environ.get('BASE_SHA')))
+    if sys.argv[1] == 'select':
+        print('scope=' + scope(os.environ.get('BASE_SHA')))
+    elif sys.argv[1] == 'build':
+        verified = os.environ.get('VERIFIED_SCOPE')
+        covered = set(paths(verified)) if verified in ('full', *MODULES) else set()
+        remaining = [path for path in sys.argv[2:] if path not in covered]
+        if not remaining:
+            sys.exit('Expected independent image checks')
+        print(' '.join(remaining))
