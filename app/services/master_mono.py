@@ -292,8 +292,20 @@ async def project_candidate_action(session, order, result, *, owner=True):
     return True
 
 
+def payment_relationships(order_id):
+    # Each reload re-evaluates the latest observation after the row lock or flush.
+    # Keep the binding, candidate terminal evidence and receipt artifact intact.
+    latest = (select(Observation.id).where(Observation.order_id == order_id)
+              .order_by(Observation.id.desc()).limit(1).correlate(None).scalar_subquery())
+    return (
+        Order.master_mono_create_request, Order.master_mono_binding, Order.master_mono_payment,
+        Order.master_mono_receipt, Order.master_mono_observations.and_(Observation.id == latest),
+        Order.payments, Order.handovers, Order.shipments, Order.qr_payment_attempts,
+    )
+
+
 async def read(session, actor, order_id):
-    _, order = await actor_order(session, actor, order_id)
+    _, order = await actor_order(session, actor, order_id, relationships=payment_relationships(order_id))
     result = view(session, order)
     if order.status == OrderStatus.cancelled and await has_closed_conflict(session, order_id):
         result.status = "reconciliation_required"
@@ -569,8 +581,9 @@ async def verify_candidate(session, actor, order_id, payload, raw_key):
 
 async def start(session, actor, order_id, payload, raw_key):
     from app.services.monobank_provider import invoice_payload, MonobankError
+    relationships = (*payment_relationships(order_id), Order.items)
     try:
-        actor, order = await actor_order(session, actor, order_id, lock=True)
+        actor, order = await actor_order(session, actor, order_id, lock=True, relationships=relationships)
         actor_snapshot = sales_access.snapshot_admin_actor(actor)
         provider = guard(session, order.__dict__.get("master_mono_binding") or order.__dict__.get("master_mono_create_request"))
         if order.simulation:
@@ -619,7 +632,7 @@ async def start(session, actor, order_id, payload, raw_key):
             async def before_dispatch():
                 nonlocal stage
                 stage = "before_dispatch"
-                _, current = await actor_order(session, actor_snapshot, order_id, lock=True)
+                _, current = await actor_order(session, actor_snapshot, order_id, lock=True, relationships=relationships)
                 current_request = current.__dict__.get("master_mono_create_request")
                 guard(session, current_request, create=True)
                 if (not current_request or current_request.id != request_id
@@ -646,7 +659,7 @@ async def start(session, actor, order_id, payload, raw_key):
                 if proof.get("payment_url_source") == MASTER_PAYMENT_URL_SOURCE:
                     stage = "capture_create_response"
                     if not await capture_candidate(session, order_id, request_id, proof):
-                        _, archived = await actor_order(session, actor_snapshot, order_id)
+                        _, archived = await actor_order(session, actor_snapshot, order_id, relationships=relationships)
                         return view(session, archived)
                     stage = "create_url_verification"
                     return await verify_candidate(session, actor_snapshot, order_id,
@@ -688,7 +701,7 @@ async def start(session, actor, order_id, payload, raw_key):
                 diagnostic["http_status"], diagnostic["provider_code"], url_rejection,
             )
             await session.rollback()
-            _, order = await actor_order(session, actor_snapshot, order_id, lock=True)
+            _, order = await actor_order(session, actor_snapshot, order_id, lock=True, relationships=relationships)
             result = view(session, order)
             await project_candidate_action(session, order, result)
             intent = await claim_intent(session, key, request_hash)
@@ -700,14 +713,14 @@ async def start(session, actor, order_id, payload, raw_key):
             intent.response_json = {**command_snapshot(result), "dispatch_failure": diagnostic}
             await session.commit()
             return result
-        _, order = await actor_order(session, actor_snapshot, order_id, lock=True)
+        _, order = await actor_order(session, actor_snapshot, order_id, lock=True, relationships=relationships)
         if not order.__dict__.get("master_mono_binding"):
             request = await session.get(CreateRequest, request_id)
             guard(session, request)
             session.add(binding_for(request, proof))
             order.revision += 1
             await session.flush()
-        result = view(session, await local_sales.load(session, order_id))
+        result = view(session, await local_sales.load(session, order_id, relationships=relationships))
         await session.commit()
         return result
     except Exception:
@@ -882,15 +895,7 @@ async def refresh_archived(session, actor, order_id):
 
 
 async def refresh(session, actor, order_id, payload, raw_key):
-    # Each reload re-evaluates the latest observation after the row lock or flush.
-    # Keep the binding, candidate terminal evidence and receipt artifact intact.
-    latest = (select(Observation.id).where(Observation.order_id == order_id)
-              .order_by(Observation.id.desc()).limit(1).correlate(None).scalar_subquery())
-    relationships = (
-        Order.master_mono_create_request, Order.master_mono_binding, Order.master_mono_payment,
-        Order.master_mono_receipt, Order.master_mono_observations.and_(Observation.id == latest),
-        Order.payments, Order.handovers, Order.shipments, Order.qr_payment_attempts,
-    )
+    relationships = payment_relationships(order_id)
     from app.services.monobank_provider import MonobankError
     try:
         actor, order = await actor_order(session, actor, order_id, relationships=relationships)

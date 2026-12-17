@@ -191,7 +191,7 @@ async def prepare_cart(session, actor, payload, prepare_key):
         if payload.promo_code and error.status_code == 400:
             fail("promo_not_applicable")
         raise
-    order = await local_sales.load(session, prepared.id)
+    order = await local_sales.load(session, prepared.id, relationships=(Order.items,))
     actual = price_cart([
         CartQuoteItem(
             product_id=item.product_id, quantity=item.quantity,
@@ -355,7 +355,8 @@ async def project(session,order,root=None,*,history=False,actor=None,display=Non
 
 async def state(session,actor,checkout_id):
     actor=await seller(session,actor);root=await root_for(session,actor.id,checkout_id)
-    _,order=await master_mono.actor_order(session,actor,root.order_id)
+    relationships = (*master_mono.payment_relationships(root.order_id), Order.items)
+    _, order = await master_mono.actor_order(session, actor, root.order_id, relationships=relationships)
     return await project(session,order,root,actor=actor)
 
 async def by_intent(session,actor,intent_id):
@@ -397,7 +398,7 @@ async def active(session, actor, *, page=1, page_size=20, sort="newest", product
 
 async def ensure_started(session,actor,checkout_id,key):
     root=await root_for(session,actor.id,checkout_id)
-    order=await local_sales.load(session,root.order_id)
+    order = await local_sales.load(session, root.order_id, relationships=(Order.master_mono_create_request,))
     if order.status != OrderStatus.cancelled and not order.__dict__.get('master_mono_create_request'):
         await master_mono.start(session,actor,order.id,MasterMonoCommand(expected_revision=order.revision),key)
     return await state(session,actor,checkout_id)
@@ -426,7 +427,7 @@ async def create(session,actor,payload,key):
                 prepared=await local_sales.prepare(session,actor,POSOrderCreate(items=[{'product_id':payload.product_id,'quantity':1}],simulation=False),
                     prepare_key,commit=False,expected_amount_minor=payload.expected_amount_minor,
                     intent_scope="pos-quick-prepare")
-                order=await local_sales.load(session,prepared.id)
+                order=await local_sales.load(session, prepared.id, relationships=(Order.items,))
             created=True
             root=POSCheckoutIntent(id=str(uuid4()),actor_id=actor_id,intent_id=str(payload.intent_id),order_id=order.id,
                 payload_hash=body_hash,kind='quick',employee_snapshot=await employee(session,actor_id),
