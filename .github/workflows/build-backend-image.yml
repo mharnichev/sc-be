@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   packages: write
 
 concurrency:
@@ -26,6 +27,7 @@ jobs:
           POSTGRES_DB: shop_mono_test
         ports: ['5432/tcp']
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
           --health-cmd "pg_isready -U postgres -d shop_mono_test"
           --health-interval 5s --health-timeout 5s --health-retries 12
       master-test-postgres:
@@ -35,6 +37,7 @@ jobs:
           POSTGRES_DB: master_registration_ci_test
         ports: ['5432/tcp']
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
           --health-cmd "pg_isready -U postgres -d master_registration_ci_test"
           --health-interval 5s --health-timeout 5s --health-retries 12
     env:
@@ -46,6 +49,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 2
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -57,6 +61,12 @@ jobs:
         run: |
           python -m pip install -r requirements-dev.txt
           python -m pip check
+      - name: Check for matching PR coverage
+        id: verified
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/verified_tests.py check >> "$GITHUB_OUTPUT"
       - name: Verify password compatibility
         env:
           APP_ENV: test
@@ -119,6 +129,7 @@ jobs:
 
       - name: Verify catalog release and checkout contracts on PostgreSQL
         env:
+          VERIFIED_SCOPE: ${{ steps.verified.outputs.scope }}
           APP_ENV: test
           SECRET_KEY: synthetic-shop-catalog-tests-only-key
           SEGMENTS_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-mono-test-only@127.0.0.1:${{ job.services.mono-test-postgres.ports['5432'] }}/shop_mono_test
@@ -129,7 +140,7 @@ jobs:
         run: |
           set -euo pipefail
           report="$RUNNER_TEMP/catalog-release.xml"
-          python -m pytest -p anyio.pytest_plugin -q \
+          remaining=$(python .github/scripts/ci_tests.py build \
             tests/test_product_name_parts.py tests/test_product_html.py \
             tests/test_unified_catalog_http_integration.py \
             tests/test_catalog_assembly_http_integration.py \
@@ -144,7 +155,9 @@ jobs:
             tests/test_pos_cart_integration.py tests/test_pos_quick_checkout.py \
             tests/test_pos_quick_http_integration.py \
             tests/test_master_mono_integration.py tests/test_master_mono_live_integration.py \
-            tests/test_shop_ecommerce.py tests/test_product_shop_price.py --junitxml="$report"
+            tests/test_shop_ecommerce.py tests/test_product_shop_price.py)
+          read -ra files <<< "$remaining"
+          python -m pytest -p anyio.pytest_plugin -q "${files[@]}" --junitxml="$report"
           python - "$report" <<'PYTEST_REPORT'
           import sys
           from xml.etree import ElementTree
@@ -155,6 +168,7 @@ jobs:
 
       - name: Verify master registration, roles and booking on PostgreSQL
         env:
+          VERIFIED_SCOPE: ${{ steps.verified.outputs.scope }}
           APP_ENV: test
           DEBUG: 'false'
           SECRET_KEY: synthetic-master-registration-ci-only-key
@@ -174,12 +188,14 @@ jobs:
           set -euo pipefail
           report="$RUNNER_TEMP/master-registration.xml"
           python -m alembic upgrade head
-          python -m pytest -p anyio.pytest_plugin -q \
+          remaining=$(python .github/scripts/ci_tests.py build \
             tests/test_master_registration_hardening.py tests/test_auth.py tests/test_proxy_trust.py \
             tests/test_public_service_master_visibility.py tests/test_booking.py tests/test_booking_read_api.py \
             tests/test_booking_price_approval.py tests/test_booking_calendar_overlap_integration.py \
             tests/test_booking_service_update_async_integration.py \
-            tests/test_mobile_inventory.py --junitxml="$report"
+            tests/test_mobile_inventory.py)
+          read -ra files <<< "$remaining"
+          python -m pytest -p anyio.pytest_plugin -q "${files[@]}" --junitxml="$report"
           python - "$report" <<'PYTEST_REPORT'
           import sys
           from xml.etree import ElementTree
