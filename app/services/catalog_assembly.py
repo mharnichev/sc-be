@@ -29,6 +29,7 @@ from app.schemas.product import (
     ShopProductResponse,
 )
 from app.services.catalog_visibility import CatalogVisibility, VisibilityState
+from app.services.published_product_media import image_candidates
 from app.services.shop_promotion import ShopPriceResult
 
 CATALOG_IMAGE_LIMIT = 3
@@ -268,6 +269,7 @@ def build_shop_product_card(
         category_tree=category_path,
         image_url=images[0] if images else None,
         images=images,
+        image_candidates=image_candidates(images),
         attributes_json=card_attributes or None,
         is_active=product.is_active,
         is_effectively_visible=state.is_effectively_visible,
@@ -310,6 +312,7 @@ def build_shop_product_response(
         **base,
         base_price=base_price,
         images=gallery_urls,
+        image_candidates=image_candidates(gallery_urls),
         category_tree=_category_path(product.category_id, categories),
         compare_at_price=compare_at_price,
         discount_percent=pricing.discount_percent if pricing is not None else None,

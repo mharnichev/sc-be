@@ -333,6 +333,7 @@ class MasterResponse(TimestampedResponse):
     photo_upload_id: int | None
     photo: UploadResponse | None = None
     avatar_url: str | None
+    avatar_thumbnail_url: str | None = None
     avatar_upload_id: int | None
     avatar: UploadResponse | None = None
     show_on_master_block: bool = Field(serialization_alias="showOnMasterBlock")

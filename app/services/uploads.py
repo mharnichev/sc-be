@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.upload import Upload
+from app.services.published_product_media import PUBLIC_IMAGE, publish_variants, remove_variants
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +116,12 @@ async def save_image_upload(
         temporary_path.replace(destination)
         url_prefix = settings.upload_url_prefix.rstrip("/")
         file_url = f"{url_prefix}/{relative_path.as_posix()}"
+        if (folder == "images" or folder.startswith("products/")) and PUBLIC_IMAGE.fullmatch(file_url):
+            try:
+                await asyncio.to_thread(publish_variants, file_url, str(destination), upload_root.resolve())
+            except (OSError, ValueError):
+                # The original is still valid. The publication job retries it.
+                logger.exception("Could not publish image variants")
         return {
             "file_name": file.filename or stored_name,
             "file_path": str(destination),
@@ -167,3 +175,4 @@ def delete_upload_file(file_path: str | None) -> None:
     if not resolved_path.is_relative_to(upload_root):
         return
     path.unlink(missing_ok=True)
+    remove_variants(path, upload_root)

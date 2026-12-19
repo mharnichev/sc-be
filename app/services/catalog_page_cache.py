@@ -16,6 +16,7 @@ from app.schemas.product import (
     CatalogListingResponse, ProductCardCatalogResponse, ProductCatalogResponse, ShopProductCardResponse,
 )
 from app.services.catalog_assembly import new_product_until
+from app.services.published_product_media import media_revision
 
 CatalogPage = (
     ProductCatalogResponse | ProductCardCatalogResponse | CatalogListingResponse | PaginatedResponse[ShopProductCardResponse]
@@ -52,7 +53,7 @@ class CatalogPageSlot:
     async def read(self, session: AsyncSession) -> CatalogPage | None:
         now = datetime.now(UTC)
         row = (await session.execute(_REVISION, {"now": now})).one()
-        revision, has_writes, next_promotion = row[:4], row[4], row[5]
+        revision, has_writes, next_promotion = (*row[:4], media_revision()), row[4], row[5]
         if (
             not has_writes and self.page is not None and self.revision == revision
             and self.started_at <= now and datetime.now(UTC) < self.expires_at

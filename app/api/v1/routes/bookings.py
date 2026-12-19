@@ -14,7 +14,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import contains_eager, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
-from app.api.v1.routes.barber_photos import public_master_photo_widths
 from app.core.database import AsyncSessionLocal, get_db_session
 from app.core.security import get_password_hash
 from app.dependencies.auth import (
@@ -92,6 +91,7 @@ from app.services.email_notifications import NewBookingEmail, email_notification
 from app.services.master_notifications import NewBookingTelegram, master_telegram_notification_service
 from app.services.repeat_booking import repeat_booking_service
 from app.services.uploads import delete_upload_file, save_image_upload
+from app.services.published_barber_media import published_master_metadata, refresh_published_barber_media
 from app.services.waitlist_offers import FreedBookingSlot, offer_freed_booking_slot
 from app.models.booking_recovery import BookingRecoveryEventType
 from app.services.booking_recovery_analytics import booking_recovery_analytics_service
@@ -781,12 +781,19 @@ async def list_public_masters(session: AsyncSession = Depends(get_db_session)) -
     masters = (await session.execute(stmt)).scalars().unique().all()
     photos = [
         (master.photo_url, master.photo_upload.file_url, master.photo_upload.file_path)
-        for master in masters if master.photo_upload is not None
+        if master.photo_upload is not None else (master.photo_url, None, None)
+        for master in masters if master.photo_upload is not None or master.photo_upload_id is None
     ]
-    promotions, photo_widths = await asyncio.gather(
+    avatars = [
+        (master.avatar_url, master.avatar_upload.file_url, master.avatar_upload.file_path)
+        if master.avatar_upload is not None else (master.avatar_url, None, None)
+        for master in masters if master.avatar_upload is not None or master.avatar_upload_id is None
+    ]
+    promotions, media = await asyncio.gather(
         list_public_catalog_promotions(session),
-        run_in_threadpool(public_master_photo_widths, photos),
+        run_in_threadpool(published_master_metadata, photos, avatars),
     )
+    photo_widths, avatar_thumbnails = media
     responses: list[MasterResponse] = []
     for master in masters:
         public_services = [item for item in master.services if is_public_barber_service_active(item)]
@@ -798,6 +805,7 @@ async def list_public_masters(session: AsyncSession = Depends(get_db_session)) -
         }
         data["services"] = public_services
         data["photo_width"] = photo_widths.get(master.photo_url)
+        data["avatar_thumbnail_url"] = avatar_thumbnails.get(master.avatar_url)
         responses.append(MasterResponse.model_validate(data))
     return responses
 
@@ -1560,6 +1568,8 @@ async def admin_create_master(
     await session.flush()
     await service.copy_active_base_services_to_master(session, master)
     await session.commit()
+    if master.is_active and (master.photo_url or master.avatar_url):
+        await refresh_published_barber_media()
     stmt = (
         select(Master)
         .options(*master_response_options(include_login=True))
@@ -1611,6 +1621,10 @@ async def admin_update_master(
             source_master_id=master_id,
         )
     await apply_master_upload_data(session, data)
+    publication_changed = any(
+        key in data and getattr(master, key) != data[key]
+        for key in ("is_active", "photo_url", "photo_upload_id", "avatar_url", "avatar_upload_id")
+    )
     old_upload_ids = {
         getattr(master, upload_field)
         for upload_field in ("photo_upload_id", "avatar_upload_id", "passport_photo_upload_id")
@@ -1625,6 +1639,8 @@ async def admin_update_master(
         )
     image_file_paths = await cleanup_replaced_master_uploads(session, master, old_upload_ids)
     await session.commit()
+    if publication_changed:
+        await refresh_published_barber_media()
     for file_path in image_file_paths:
         delete_upload_file(file_path)
     master = (await session.execute(stmt.execution_options(populate_existing=True))).scalar_one()
@@ -1653,6 +1669,7 @@ async def admin_upload_master_photo(
     master.photo_url = upload.file_url
     image_file_paths = await cleanup_replaced_master_uploads(session, master, {old_upload_id})
     await session.commit()
+    await refresh_published_barber_media()
     for file_path in image_file_paths:
         delete_upload_file(file_path)
 
@@ -1687,6 +1704,7 @@ async def admin_upload_master_avatar(
     master.avatar_url = upload.file_url
     image_file_paths = await cleanup_replaced_master_uploads(session, master, {old_upload_id})
     await session.commit()
+    await refresh_published_barber_media()
     for file_path in image_file_paths:
         delete_upload_file(file_path)
 
@@ -1760,6 +1778,7 @@ async def admin_delete_master(
         ).scalar_one_or_none()
         if getattr(master, "admin_user_id", None) is not None:
             await set_master_login(session, master.admin_user_id, enabled=False, detaching=True)
+        had_public_media = bool(getattr(master, "photo_url", None) or getattr(master, "avatar_url", None))
         image_file_paths = await cleanup_master_images(session, master)
         if has_bookings is not None:
             master.is_active = False
@@ -1773,6 +1792,8 @@ async def admin_delete_master(
             except Exception:
                 logger.exception("Failed to roll back master deletion")
         raise
+    if had_public_media:
+        await refresh_published_barber_media()
     for file_path in image_file_paths:
         delete_upload_file(file_path)
 
