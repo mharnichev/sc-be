@@ -5,10 +5,10 @@ import asyncio
 from functools import lru_cache
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
-import time
 from typing import TypedDict
 
 from sqlalchemy import select
@@ -70,11 +70,19 @@ def publish_variants(url: str, file_path: str, uploads: Path) -> bool:
     atomic_write(manifest, json.dumps({
         "fingerprint": fingerprint, "width": width, "variants": variants,
     }).encode())
+    os.utime(uploads / ".published-media/product-variants")
     return True
 
 
+def media_revision() -> int:
+    try:
+        return (Path(settings.upload_dir) / ".published-media/product-variants").stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 @lru_cache(maxsize=16384)
-def _candidates(url: str, minute: int) -> tuple[tuple[int, ...], int | None] | None:
+def _candidates(url: str, revision: int) -> tuple[tuple[int, ...], int | None] | None:
     directory = variant_directory(url, Path(settings.upload_dir))
     try:
         manifest = json.loads((directory / "manifest.json").read_text())
@@ -89,11 +97,15 @@ def _candidates(url: str, minute: int) -> tuple[tuple[int, ...], int | None] | N
 
 
 def image_candidates(urls: list[str]) -> dict[str, PublishedImageCandidates]:
-    minute = int(time.monotonic() // 60)
     result = {}
+    uploads = Path(settings.upload_dir)
     for url in urls:
         if PUBLIC_IMAGE.fullmatch(url):
-            candidates = _candidates(url, minute)
+            try:
+                revision = (variant_directory(url, uploads) / "manifest.json").stat().st_mtime_ns
+            except OSError:
+                continue
+            candidates = _candidates(url, revision)
             if candidates:
                 widths, original = candidates
                 result[url] = {"widths": list(widths), "original_width": original, "version": VERSION}
@@ -109,6 +121,7 @@ def remove_variants(file_path: Path, uploads: Path) -> None:
         directory = variant_directory(url, uploads)
         if directory.exists():
             shutil.rmtree(directory)
+            os.utime(uploads / ".published-media/product-variants")
     except (OSError, ValueError):
         logger.exception("Could not remove published image variants")
 
@@ -129,6 +142,23 @@ async def product_publication_loop(stopping: asyncio.Event) -> None:
             logger.exception("Could not publish image variants for upload %s", row.id)
             return False
 
+    # Imported galleries may reference files without a matching Upload row.
+    # Walk public trees once per scheduler start, outside request handling.
+    for folder in ("products", "images"):
+        for parent, _, names in os.walk(uploads / folder):
+            if stopping.is_set():
+                return
+            for name in names:
+                if stopping.is_set():
+                    return
+                source = Path(parent) / name
+                url = "/media/" + source.relative_to(uploads).as_posix()
+                if PUBLIC_IMAGE.fullmatch(url):
+                    try:
+                        if await asyncio.to_thread(publish_variants, url, str(source), uploads):
+                            await asyncio.sleep(1)
+                    except (OSError, ValueError):
+                        logger.exception("Could not publish imported image %s", url)
     while not stopping.is_set():
         try:
             async with AsyncSessionLocal() as session:

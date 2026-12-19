@@ -29,7 +29,12 @@ def test_publish_variants_and_revoke(tmp_path):
             assert image.size == (actual_width, round(1200 * actual_width / 1000))
     with Image.open(root / "variants" / AVATAR / "160.webp") as image:
         assert image.size == (160, 192)
+    revision = root / "barbers.revision"
+    previous = revision.read_bytes()
+    publish_files(entries, tmp_path)
+    assert revision.read_bytes() == previous
     publish_files(entries[1:], tmp_path)
+    assert revision.read_bytes() != previous
     assert not (root / "original/media/barbers" / PHOTO).exists()
     assert not (root / "variants" / PHOTO / "160.webp").exists()
     assert (root / "original/media/barbers/avatars" / AVATAR).exists()
@@ -58,10 +63,10 @@ def test_advertise_only_published_variants(tmp_path, monkeypatch):
     assert published_master_metadata(photos, avatars) == ({}, {})
     publish_files([(photo_url, str(photo)), (avatar_url, str(avatar))], tmp_path)
     assert published_master_metadata(photos, avatars) == (
-        {photo_url: 1000}, {avatar_url: avatar_url + "?width=160"},
+        {photo_url: 1000}, {avatar_url: f"/media/display/v2/barbers/avatars/{AVATAR}/160.webp"},
     )
     assert published_master_metadata([(photo_url, None, None)], [(avatar_url, None, None)]) == (
-        {photo_url: 1000}, {avatar_url: avatar_url + "?width=160"},
+        {photo_url: 1000}, {avatar_url: f"/media/display/v2/barbers/avatars/{AVATAR}/160.webp"},
     )
     (tmp_path / ".published-media/variants" / PHOTO / "800.webp").unlink()
     assert published_master_metadata(photos, avatars)[0] == {}

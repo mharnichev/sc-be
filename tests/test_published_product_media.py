@@ -26,12 +26,10 @@ def test_publish_only_complete_variants_and_reuse(tmp_path, monkeypatch):
     for width in (160, 320, 640):
         with Image.open(directory / f"{width}.webp") as image:
             assert image.size == (width, round(1000 * width / 850))
-    _candidates.cache_clear()
     candidates = image_candidates([url])[url]
     assert candidates == {"widths": [160, 320, 640], "original_width": 850, "version": 1}
     assert not publish_variants(url, str(source), tmp_path)
     remove_variants(source, tmp_path)
-    _candidates.cache_clear()
     assert image_candidates([url]) == {}
 
 

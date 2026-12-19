@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 from functools import lru_cache
+from hashlib import sha256
 import json
 import logging
 import os
@@ -100,15 +101,17 @@ def published_master_metadata(
                     if width > 800 and _published(url, source, uploads, PHOTO_WIDTHS):
                         photo_widths[url] = width
                 elif _published(url, source, uploads, (160,)):
-                    avatar_thumbnails[url] = f"{url}?width=160"
+                    avatar_thumbnails[url] = f"/media/display/v{VERSION}/{url.removeprefix('/media/')}/160.webp"
             except (OSError, ValueError):
                 continue
     return photo_widths, avatar_thumbnails
 
 
-def publish_files(entries: list[tuple[str, str]], uploads: Path) -> None:
+def publish_files(entries: list[tuple[str, str]], uploads: Path, *, strict: bool = False) -> None:
     root = uploads / ".published-media"
     sources = [(url, source) for url, path in entries if (source := source_for(url, path, uploads))]
+    if strict and len(sources) != len(entries):
+        raise RuntimeError("Active master media missing or inconsistent")
     keep: set[Path] = set()
     publications = []
     for url, source in sources:
@@ -152,10 +155,18 @@ def publish_files(entries: list[tuple[str, str]], uploads: Path) -> None:
                     atomic_write(paths[width], variant.body)
             atomic_write(state, fingerprint)
         except (OSError, ValueError):
+            if strict:
+                raise
             logger.exception("Could not publish barber photo")
 
+    # Invalidate both home snapshots across workers once the new files are ready.
+    revision = root / "barbers.revision"
+    generation = sha256(json.dumps([VERSION, sorted(url for url, _ in sources)]).encode()).hexdigest().encode()
+    if not revision.is_file() or revision.read_bytes() != generation:
+        atomic_write(revision, generation)
 
-async def sync_published_barber_media() -> None:
+
+async def sync_published_barber_media(*, strict: bool = False) -> None:
     uploads = Path(settings.upload_dir).resolve()
     root = uploads / ".published-media"
     root.mkdir(parents=True, exist_ok=True)
@@ -190,7 +201,7 @@ async def sync_published_barber_media() -> None:
                 (r.url, r.file_path or str(uploads / r.url.removeprefix("/media/")))
                 for r in rows if ORIGINAL.fullmatch(r.url)
             ]
-            work = asyncio.create_task(asyncio.to_thread(publish_files, entries, uploads))
+            work = asyncio.create_task(asyncio.to_thread(publish_files, entries, uploads, strict=strict))
             try:
                 await asyncio.shield(work)
             except asyncio.CancelledError:
@@ -218,4 +229,4 @@ async def publication_loop(stopping: asyncio.Event) -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(sync_published_barber_media())
+    asyncio.run(sync_published_barber_media(strict=True))
