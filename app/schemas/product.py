@@ -273,6 +273,12 @@ class ProductVolumeVariantResponse(BaseModel):
     is_available: bool
 
 
+class ImageCandidates(BaseModel):
+    widths: list[int]
+    original_width: int | None
+    version: int
+
+
 class ShopProductResponse(PublicProductResponse):
     is_effectively_visible: bool
     hidden_reason: HiddenReason | None
@@ -282,6 +288,7 @@ class ShopProductResponse(PublicProductResponse):
         default_factory=list,
         description="Active gallery URLs in display order: up to 3 in catalog/search lists, full gallery in product details.",
     )
+    image_candidates: dict[str, ImageCandidates] = Field(default_factory=dict)
     category_tree: list[CategoryPathItem] = Field(default_factory=list)
     compare_at_price: Decimal | None = None
     discount_percent: Decimal | None = None
@@ -315,6 +322,7 @@ class ShopProductCardResponse(BaseModel):
     category_tree: list[CategoryPathItem]
     image_url: str | None
     images: list[str]
+    image_candidates: dict[str, ImageCandidates] = Field(default_factory=dict)
     attributes_json: dict[str, Any] | None
     is_active: bool
     is_effectively_visible: bool

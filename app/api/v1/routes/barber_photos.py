@@ -2,11 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass
 from enum import IntEnum
 from functools import lru_cache
-from hashlib import sha256
-from io import BytesIO
 from pathlib import Path
 import re
 
@@ -14,12 +11,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
-from PIL import Image, ImageOps
+from PIL import Image
 
 from app.core.config import settings
 from app.core.database import get_db_session
 from app.models.booking import Master
 from app.models.upload import Upload
+from app.services.image_codec import (
+    CachedVariant, _MAX_SOURCE_BYTES, _render_variant, photo_width,
+)
 
 public_router = APIRouter(prefix="/barber-photos")
 
@@ -31,14 +31,8 @@ class VariantWidth(IntEnum):
 
 
 _FILENAME = re.compile(r"^[a-z0-9_-]+-[0-9a-f]{32}\.(?:webp|jpg|png)$")
-_FORMATS = {".jpg": "JPEG", ".png": "PNG", ".webp": "WEBP"}
-_MAX_SOURCE_BYTES = min(settings.max_upload_size_bytes, 20 * 1024 * 1024)
-_MAX_DIMENSION = 8192
-_MAX_PIXELS = 25_000_000
-_MAX_ASPECT_RATIO = 4
 _MAX_CACHE_ENTRIES = 64
 _MAX_CACHE_BYTES = 16 * 1024 * 1024
-_MAX_CACHE_ENTRY_BYTES = 4 * 1024 * 1024
 
 
 def _source_path(file_path: str, filename: str) -> Path:
@@ -52,49 +46,6 @@ def _source_path(file_path: str, filename: str) -> Path:
     return source
 
 
-def _validate_header(image: Image.Image, path: Path) -> None:
-    if image.format != _FORMATS[path.suffix.lower()] or getattr(image, "is_animated", False):
-        raise ValueError("Unsupported image format")
-    if (max(image.size) > _MAX_DIMENSION or image.width * image.height > _MAX_PIXELS
-            or min(image.size) <= 0 or max(image.size) / min(image.size) > _MAX_ASPECT_RATIO):
-        raise ValueError("Unsupported image dimensions")
-    if image.mode not in {"RGB", "RGBA", "P", "L", "LA"}:
-        raise ValueError("Unsupported image mode")
-    if image.info.get("icc_profile") and image.mode not in {"RGB", "RGBA", "P"}:
-        raise ValueError("Unsupported image profile")
-
-
-def _render_variant(path: Path, width: int) -> "CachedVariant":
-    source_size = path.stat().st_size
-    if source_size <= 0 or source_size > _MAX_SOURCE_BYTES:
-        raise ValueError("Unsupported image size")
-    try:
-        with Image.open(path, formats=tuple(_FORMATS.values())) as source:
-            _validate_header(source, path)
-            icc_profile = source.info.get("icc_profile")
-            image = ImageOps.exif_transpose(source)
-            image.load()
-        if "A" in image.getbands() or "transparency" in image.info:
-            image = image.convert("RGBA")
-        else:
-            image = image.convert("RGB")
-        if image.width > width:
-            height = max(1, round(image.height * width / image.width))
-            image = image.resize((width, height), Image.Resampling.LANCZOS, reducing_gap=3.0)
-        output = BytesIO()
-        image.save(output, format="WEBP", lossless=True, method=2, exact=True, icc_profile=icc_profile or b"")
-        body = output.getvalue()
-        if not body or len(body) > _MAX_CACHE_ENTRY_BYTES:
-            raise ValueError("Unsupported image size")
-        return CachedVariant(body, f'"{sha256(body).hexdigest()}"')
-    except (Image.DecompressionBombError, OSError, SyntaxError, ValueError, TypeError) as exc:
-        raise ValueError("Invalid image") from exc
-
-
-@dataclass(frozen=True)
-class CachedVariant:
-    body: bytes
-    etag: str
 
 
 VariantKey = tuple[int, int, int, int]
@@ -144,11 +95,7 @@ def _photo_width(photo_url: str, file_path: str) -> int:
     if not _FILENAME.fullmatch(filename):
         raise ValueError("Unsupported photo URL")
     path = _source_path(file_path, filename)
-    if not 0 < path.stat().st_size <= _MAX_SOURCE_BYTES:
-        raise ValueError("Unsupported image size")
-    with Image.open(path, formats=tuple(_FORMATS.values())) as image:
-        _validate_header(image, path)
-        return image.height if image.getexif().get(274) in {5, 6, 7, 8} else image.width
+    return photo_width(path)
 
 
 def public_master_photo_widths(entries: list[tuple[str | None, str | None, str | None]]) -> dict[str, int]:

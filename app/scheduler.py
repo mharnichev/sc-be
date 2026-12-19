@@ -16,6 +16,8 @@ from app.core.database import engine
 from app.core.migration_readiness import main as check_schema
 from app.main import configured_schedulers
 from app.utils import send_booking_sms_reminders as reminders
+from app.services.published_barber_media import publication_loop
+from app.services.published_product_media import product_publication_loop
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +50,8 @@ async def supervise(stopping: asyncio.Event) -> None:
     if interval < 1:
         raise ValueError("Booking reminder interval must be positive")
     jobs = configured_schedulers()
+    jobs.append(("barber-media-publication", partial(publication_loop, stopping)))
+    jobs.append(("product-media-publication", partial(product_publication_loop, stopping)))
     jobs.append(("booking-sms-reminders", partial(reminder_loop, stopping, interval)))
     async with BackgroundWorkers(
         jobs, require_ownership=True, heartbeat_seconds=settings.background_owner_heartbeat_seconds,
