@@ -96,11 +96,12 @@ async def _admit(action: IngressAction, identity: str, limit: int, window: int, 
                         session.add(ShopIngressAdmission(source_key=key, action=action, admitted_at=now))
                 if count >= limit:
                     retry_after = max(1, math.ceil((oldest + timedelta(seconds=window) - now).total_seconds()))
-                if action in {"backoffice_auth", "master_register"} and randbelow(128) == 0:
+                if action in {"backoffice_auth", "master_register", "search"} and randbelow(128) == 0:
                     # Retire buckets for sources and account names that never return.
+                    retention = timedelta(seconds=settings.source_limit_window_seconds) if action == "search" else timedelta(minutes=15)
                     expired = select(ShopIngressAdmission.id).where(
                         ShopIngressAdmission.action == action,
-                        ShopIngressAdmission.admitted_at <= now - timedelta(minutes=15),
+                        ShopIngressAdmission.admitted_at <= now - retention,
                     ).order_by(ShopIngressAdmission.admitted_at).limit(512).with_for_update(skip_locked=True)
                     await session.execute(delete(ShopIngressAdmission).where(ShopIngressAdmission.id.in_(expired)))
     except Exception:
@@ -119,6 +120,13 @@ async def admit_shop_ingress(request: Request, action: IngressAction, *, session
     Only trusted proxy middleware may rewrite request.client. Admission survives
     worker restarts. Expired rows are removed when the same bucket is reused.
     """
+    # Exact detail reads have a distinct per-source window. Reuse the indexed
+    # search admission query and keep the existing action constraint intact.
+    if action == 'search' and request.scope.get('route') and request.scope['route'].name == 'get_product_by_slug':
+        await _admit(action, f'shop-ingress:v1:product-detail:{_source(request)}',
+                     settings.product_detail_source_limit, settings.source_limit_window_seconds,
+                     session_factory=session_factory)
+        return
     limits = {'otp_send': settings.otp_source_send_limit,
               'otp_verify': settings.otp_source_verify_limit,
               'checkout': settings.checkout_source_limit,

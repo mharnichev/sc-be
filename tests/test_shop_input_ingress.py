@@ -80,7 +80,9 @@ async def rows(database):
         return (await session.scalars(select(ShopIngressAdmission))).all()
 
 
-async def test_search_admission_batches_window_work_and_leaves_other_actions_unchanged(database):
+async def test_search_admission_batches_window_work_and_leaves_other_actions_unchanged(database, monkeypatch):
+    # Measure the normal path separately from occasional cleanup.
+    monkeypatch.setattr(ingress, 'randbelow', lambda _: 1)
     engine = database.first.kw['bind'].sync_engine
     statements = []
 
@@ -391,3 +393,36 @@ async def test_search_minimum_applies_after_sanitization(database, apps, query):
         response = await client.get('/api/v1/public/products/search', params={'q': query})
     assert response.status_code == 422, response.text
     assert [row.action for row in await rows(database)] == ['search']
+
+
+async def test_public_product_detail_has_its_own_shared_source_budget(database, apps, monkeypatch):
+    from app.api.v1.routes import products
+
+    monkeypatch.setattr(settings, 'product_detail_source_limit', 2)
+    monkeypatch.setattr(settings, 'search_source_limit', 1)
+
+    async def missing(session, *, slug):
+        raise HTTPException(status_code=404, detail='Missing product')
+
+    monkeypatch.setattr(products, '_public_product_detail', missing)
+    for index, expected in enumerate((404, 404, 429)):
+        transport = httpx.ASGITransport(app=apps[index % 2])
+        async with httpx.AsyncClient(transport=transport, base_url='http://local.test/api/v1/public/') as client:
+            response = await client.get(f'products/by-slug/item-{index}')
+            assert response.status_code == expected
+            if expected == 429:
+                assert 1 <= int(response.headers['Retry-After']) <= 60
+                assert (await client.get('products/search', params={'q': 'x'})).status_code == 422
+                assert (await client.get('products/by-slug/item-1/recommendations')).status_code == 429
+    assert len({row.source_key for row in await rows(database)}) == 2
+
+
+async def test_catalog_cleanup_retires_only_inactive_sources(database, monkeypatch):
+    monkeypatch.setattr(ingress, 'randbelow', lambda _: 0)
+    await ingress.admit_shop_ingress(request(), 'search')
+    async with database.first() as session:
+        await session.execute(text("UPDATE shop_ingress_admissions SET admitted_at = clock_timestamp() - interval '61 seconds'"))
+        await session.commit()
+    await ingress.admit_shop_ingress(request('203.0.113.91'), 'search')
+    await ingress.admit_shop_ingress(request('203.0.113.92'), 'search')
+    assert len(await rows(database)) == 2

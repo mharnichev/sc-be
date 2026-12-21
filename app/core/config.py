@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     feedback_source_limit: int = Field(default=5, ge=1, le=10000, alias="FEEDBACK_SOURCE_LIMIT")
     review_source_limit: int = Field(default=10, ge=1, le=10000, alias="REVIEW_SOURCE_LIMIT")
     profile_source_limit: int = Field(default=30, ge=1, le=10000, alias="PROFILE_SOURCE_LIMIT")
+    product_detail_source_limit: int = Field(default=480, ge=1, le=10000, alias="PRODUCT_DETAIL_SOURCE_LIMIT")
     search_source_limit: int = Field(default=180, ge=1, le=10000, alias="SEARCH_SOURCE_LIMIT")
     cart_source_limit: int = Field(default=120, ge=1, le=10000, alias="CART_SOURCE_LIMIT")
     source_limit_window_seconds: int = Field(default=60, ge=1, le=3600, alias="SOURCE_LIMIT_WINDOW_SECONDS")
