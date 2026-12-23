@@ -368,6 +368,20 @@ class DashboardCreatedBooking(BaseModel):
     status: BookingStatus
 
 
+class DashboardDailyRevenue(BaseModel):
+    day: date
+    gross_revenue: Decimal
+    previous_day: date | None
+    previous_gross_revenue: Decimal | None
+
+
+class DashboardHourlyLoad(BaseModel):
+    weekday: int = Field(ge=1, le=7, description="ISO weekday in Kyiv (Monday = 1)")
+    hour: int = Field(ge=0, le=23, description="Start of local hour in Kyiv")
+    available_minutes: int = Field(gt=0)
+    booked_minutes: int = Field(ge=0)
+
+
 class AdminDashboardStatisticsResponse(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
@@ -488,6 +502,12 @@ class AdminDashboardStatisticsResponse(BaseModel):
     )
 
     period: DashboardPeriodMetadata
+    daily_revenue: list[DashboardDailyRevenue] = Field(
+        description="Completed visits by Kyiv start date, aligned by day index with the optional previous period."
+    )
+    hourly_load: list[DashboardHourlyLoad] = Field(
+        description="Minutes summed over masters and dates by weekday and hour. Missing cells have no availability."
+    )
     executive: DashboardExecutiveMetrics
     capacity_and_leakage: DashboardCapacityLeakage
     retention: DashboardRetention

@@ -164,3 +164,38 @@ async def test_timezone_change_preserves_inner_join_legacy_and_completed_status_
         assert summary["total_income"] == Decimal("75.00")
         assert summary["completed_appointments"] == 1
         assert summary["cancelled_appointments"] == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("zone", SESSION_TIMEZONES)
+async def test_dashboard_daily_revenue_and_hourly_load_match_filtered_totals(database, zone):
+    from app.models.booking import MasterAvailabilityWindow, MasterTimeBlock
+    from app.services.admin_dashboard_statistics import AdminDashboardStatisticsService
+
+    async with database() as session:
+        await session_timezone(session, zone)
+        start = datetime(2026, 7, 2, 0, 15, tzinfo=KYIV)
+        first = await saved_booking(session, suffix=1, start_at=start)
+        master = await session.get(Master, first.master_id)
+        master.show_on_master_block = True
+        await saved_booking(session, suffix=2, start_at=start, saved_price=90)
+        await saved_booking(session, suffix=3, start_at=start - timedelta(days=2), master=master,
+                            service=await session.get(BarberService, first.service_id), saved_price=60)
+        await saved_booking(session, suffix=4, start_at=start + timedelta(hours=1), master=master,
+                            service=await session.get(BarberService, first.service_id), status=BookingStatus.cancelled)
+        session.add(MasterAvailabilityWindow(master_id=master.id, start_at=start, end_at=start + timedelta(hours=2)))
+        session.add(MasterTimeBlock(master_id=master.id, start_at=start + timedelta(minutes=15),
+                                    end_at=start + timedelta(minutes=45)))
+        await session.flush()
+        service = AdminDashboardStatisticsService()
+        args = dict(date_from=start.date(), date_to=start.date() + timedelta(days=1))
+        result = await service.get_dashboard(session, master_id=master.id, **args)
+        assert [row.gross_revenue for row in result.daily_revenue] == [75, 0]
+        assert [row.previous_gross_revenue for row in result.daily_revenue] == [60, 0]
+        assert sum(row.gross_revenue for row in result.daily_revenue) == result.executive.gross_revenue.current
+        assert [(cell.hour, cell.available_minutes, cell.booked_minutes) for cell in result.hourly_load] == [
+            (0, 15, 15), (1, 60, 0), (2, 15, 0),
+        ]
+        combined = await service.get_dashboard(session, compare_to_previous=False, **args)
+        assert combined.daily_revenue[0].gross_revenue == 165
+        assert combined.daily_revenue[0].previous_gross_revenue is None
