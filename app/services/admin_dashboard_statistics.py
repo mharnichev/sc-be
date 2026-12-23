@@ -7,7 +7,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Iterable, Sequence
 
 from fastapi import HTTPException, status
-from sqlalchemy import Numeric, String, and_, case, cast, distinct, func, literal, select
+from sqlalchemy import Date, Numeric, String, and_, case, cast, distinct, func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -28,7 +28,9 @@ from app.schemas.statistics import (
     DashboardCapacityLeakage,
     DashboardCountMetric,
     DashboardCreatedBooking,
+    DashboardDailyRevenue,
     DashboardDatePeriod,
+    DashboardHourlyLoad,
     DashboardDefinitions,
     DashboardExecutiveMetrics,
     DashboardMasterBreakdownItem,
@@ -244,6 +246,19 @@ def interval_minutes(intervals: Iterable[Interval]) -> int:
     )
 
 
+def add_hourly_seconds(totals: dict[tuple[int, int], float], intervals: Iterable[Interval]) -> None:
+    # Split elapsed time, so a repeated Kyiv hour contributes twice and a skipped hour never appears.
+    for start, end in intervals:
+        cursor = start.timestamp()
+        stop = end.timestamp()
+        while cursor < stop:
+            local = datetime.fromtimestamp(cursor, KYIV_TZ)
+            boundary = min(stop, (cursor // 3600 + 1) * 3600)
+            key = (local.isoweekday(), local.hour)
+            totals[key] = totals.get(key, 0) + boundary - cursor
+            cursor = boundary
+
+
 def build_actionable_signals(
     *,
     pending_upcoming: int,
@@ -392,7 +407,10 @@ class AdminDashboardStatisticsService:
             if previous is not None
             else None
         )
-        capacity_by_master, prime_windows = await self._capacity(
+        daily_revenue = await self._daily_revenue(
+            session, current=current, previous=previous, master_id=master_id,
+        )
+        capacity_by_master, prime_windows, hourly_load = await self._capacity(
             session,
             period=current,
             masters=masters,
@@ -462,6 +480,8 @@ class AdminDashboardStatisticsService:
         upcoming_empty_rate = percent(upcoming_empty, upcoming_available)
 
         return AdminDashboardStatisticsResponse(
+            daily_revenue=daily_revenue,
+            hourly_load=hourly_load,
             period=self._period_metadata(
                 current=current,
                 previous=previous,
@@ -574,6 +594,43 @@ class AdminDashboardStatisticsService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Master not found")
         return rows
 
+    @staticmethod
+    def _revenue_amount():
+        return cast(func.coalesce(Booking.total_amount, Booking.subtotal_amount, 0), Numeric(14, 2))
+
+    async def _daily_revenue(
+        self,
+        session: AsyncSession,
+        *,
+        current: PeriodBounds,
+        previous: PeriodBounds | None,
+        master_id: int | None,
+    ) -> list[DashboardDailyRevenue]:
+        day = cast(func.timezone("Europe/Kyiv", Booking.start_at), Date)
+        statement = self._master_filter(
+            select(day, func.sum(self._revenue_amount()))
+            .where(
+                Booking.status == BookingStatus.completed,
+                Booking.start_at >= (previous or current).start,
+                Booking.start_at < current.end,
+            )
+            .group_by(day),
+            master_id,
+        )
+        amounts = {key: as_money(amount) for key, amount in (await session.execute(statement)).all()}
+        result = []
+        for index in range(current.days):
+            offset = timedelta(days=index)
+            current_day = current.date_from + offset
+            previous_day = previous.date_from + offset if previous else None
+            result.append(DashboardDailyRevenue(
+                day=current_day,
+                gross_revenue=amounts.get(current_day, MONEY_ZERO),
+                previous_day=previous_day,
+                previous_gross_revenue=amounts.get(previous_day, MONEY_ZERO) if previous_day else None,
+            ))
+        return result
+
     async def _executive_aggregate(
         self,
         session: AsyncSession,
@@ -582,10 +639,7 @@ class AdminDashboardStatisticsService:
         master_id: int | None,
         now: datetime,
     ) -> ExecutiveAggregate:
-        total_amount = cast(
-            func.coalesce(Booking.total_amount, Booking.subtotal_amount, 0),
-            Numeric(14, 2),
-        )
+        total_amount = self._revenue_amount()
         subtotal_amount = cast(
             func.coalesce(Booking.subtotal_amount, Booking.total_amount, 0),
             Numeric(14, 2),
@@ -665,10 +719,10 @@ class AdminDashboardStatisticsService:
         period: PeriodBounds,
         masters: Sequence[tuple[int, str]],
         now: datetime,
-    ) -> tuple[dict[int, CapacityByMaster], list[DashboardPrimeTimeWindow]]:
+    ) -> tuple[dict[int, CapacityByMaster], list[DashboardPrimeTimeWindow], list[DashboardHourlyLoad]]:
         master_ids = [item[0] for item in masters]
         if not master_ids:
-            return {}, []
+            return {}, [], []
         window_rows = (
             await session.execute(
                 select(
@@ -717,6 +771,8 @@ class AdminDashboardStatisticsService:
         master_names = dict(masters)
         result: dict[int, CapacityByMaster] = {}
         prime_windows: list[DashboardPrimeTimeWindow] = []
+        available_seconds: dict[tuple[int, int], float] = {}
+        booked_seconds: dict[tuple[int, int], float] = {}
 
         for selected_master_id in master_ids:
             available = subtract_intervals(
@@ -727,6 +783,8 @@ class AdminDashboardStatisticsService:
                 available,
                 bookings_by_master.get(selected_master_id, []),
             )
+            add_hourly_seconds(available_seconds, available)
+            add_hourly_seconds(booked_seconds, booked)
             upcoming_available = (
                 [
                     clipped
@@ -767,7 +825,17 @@ class AdminDashboardStatisticsService:
                 item.master_id,
             )
         )
-        return result, prime_windows[:MAX_PRIME_WINDOWS]
+        hourly_load = [
+            DashboardHourlyLoad(
+                weekday=key[0],
+                hour=key[1],
+                available_minutes=int(seconds / 60),
+                booked_minutes=int(booked_seconds.get(key, 0) / 60),
+            )
+            for key, seconds in sorted(available_seconds.items())
+            if seconds >= 60
+        ]
+        return result, prime_windows[:MAX_PRIME_WINDOWS], hourly_load
 
     async def _retention(
         self,

@@ -21,6 +21,7 @@ from app.services.admin_dashboard_statistics import (
     ExecutiveAggregate,
     RetentionAggregate,
     TelegramBookingAggregate,
+    add_hourly_seconds,
     build_actionable_signals,
     merge_intervals,
     percent,
@@ -145,13 +146,16 @@ async def test_capacity_subtracts_blocks_and_counts_only_bookings_inside_availab
         ]
     )
 
-    by_master, prime_windows = await service._capacity(
+    by_master, prime_windows, hourly = await service._capacity(
         session,  # type: ignore[arg-type]
         period=period,
         masters=[(7, "Gleb")],
         now=at(1, 8),
     )
 
+    assert sum(item.available_minutes for item in hourly) == 600
+    assert [(item.weekday, item.hour, item.booked_minutes) for item in hourly if item.booked_minutes] == [(3, 17, 60)]
+    assert 12 not in {item.hour for item in hourly}
     assert by_master[7] == CapacityByMaster(
         available_minutes=600,
         booked_minutes=60,
@@ -285,7 +289,7 @@ async def test_empty_dashboard_is_typed_and_no_show_is_unavailable(monkeypatch) 
         return empty_executive()
 
     async def capacity(*args, **kwargs):
-        return {}, []
+        return {}, [], []
 
     async def retention(*args, **kwargs):
         return RetentionAggregate(
@@ -343,13 +347,15 @@ async def test_empty_dashboard_is_typed_and_no_show_is_unavailable(monkeypatch) 
     monkeypatch.setattr(service, "_telegram_booking_aggregate", telegram)
 
     response = await service.get_dashboard(
-        SimpleNamespace(),
+        SequenceSession([FakeResult()]),
         date_from=date(2026, 7, 1),
         date_to=date(2026, 7, 1),
         compare_to_previous=True,
         now=at(1, 8),
     )
 
+    assert response.hourly_load == []
+    assert response.daily_revenue[0].gross_revenue == response.daily_revenue[0].previous_gross_revenue == 0
     assert response.executive.gross_revenue.current == Decimal("0.00")
     assert response.executive.gross_revenue.previous == Decimal("0.00")
     assert response.executive.gross_revenue.percent_change is None
@@ -644,3 +650,36 @@ async def test_retention_short_period_counts_shared_client_once(database):
         filtered = await service._retention(session, period=service.period_bounds(date(2026, 7, 1), date(2026, 9, 30)),
                                             master_id=masters[0].id, now=datetime(2026, 10, 1, tzinfo=KYIV_TZ))
         assert filtered.repeat_metrics == {30: (0, 1), 45: (0, 1), 60: (0, 1)}
+
+
+@pytest.mark.anyio
+async def test_daily_revenue_aligns_previous_dates_and_fills_gaps():
+    service = AdminDashboardStatisticsService()
+    current = service.period_bounds(date(2026, 1, 1), date(2026, 1, 3))
+    session = SequenceSession([FakeResult(rows=[
+        (date(2025, 12, 30), Decimal("42.50")), (date(2026, 1, 1), 500),
+    ]), FakeResult()])
+    rows = await service._daily_revenue(
+        session, current=current, previous=service.previous_period(current), master_id=7,
+    )
+    assert [row.gross_revenue for row in rows] == [500, 0, 0]
+    assert [row.previous_gross_revenue for row in rows] == [0, Decimal("42.50"), 0]
+    assert rows[1].previous_day == date(2025, 12, 30)
+    sql = str(session.statements[0])
+    assert "GROUP BY" in sql and "timezone" in sql and "bookings.master_id =" in sql
+    assert BookingStatus.completed in session.statements[0].compile().params.values()
+    rows = await service._daily_revenue(session, current=current, previous=None, master_id=None)
+    assert all(row.previous_day is None and row.previous_gross_revenue is None for row in rows)
+
+
+def test_hourly_totals_combine_partial_hours_and_handle_clock_changes():
+    totals = {}
+    add_hourly_seconds(totals, [(at(1, 9) + timedelta(minutes=30), at(1, 11)), (at(8, 9), at(8, 10))])
+    assert totals == {(3, 9): 5400, (3, 10): 3600}
+    for month, day, hours in [(3, 29, 2), (10, 25, 4)]:
+        totals = {}
+        add_hourly_seconds(totals, [(
+            datetime(2026, month, day, 2, tzinfo=KYIV_TZ),
+            datetime(2026, month, day, 5, tzinfo=KYIV_TZ),
+        )])
+        assert sum(totals.values()) == hours * 3600
