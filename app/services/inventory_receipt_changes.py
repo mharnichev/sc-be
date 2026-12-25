@@ -2,6 +2,11 @@
 from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha256
 import json
+from datetime import UTC, datetime
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+from app.models.admin_user import AdminUser
+from app.models.shop_balance import ShopBalanceEntry
 
 from fastapi import HTTPException
 from sqlalchemy import delete, func, or_, select
@@ -29,6 +34,35 @@ def snapshot(item):
                 expiration_date=item.expiration_date.isoformat() if item.expiration_date else None,
                 allocations=sorted([dict(order_item_id=a.order_item_id,quantity=a.quantity)
                                     for a in item.allocations],key=lambda a:a['order_item_id']))
+
+
+async def sync_receipt_expense(session, receipt, actor_id, amount, *, posting=False, payment_date=None):
+    """The caller holds the receipt lock and commits both ledgers together."""
+    entry = None if posting else await session.scalar(
+        select(ShopBalanceEntry).where(ShopBalanceEntry.receipt_id == receipt.id).with_for_update()
+    )
+    if entry is None and not receipt.record_payment and payment_date is None:
+        return
+    minor = int(money(amount) * 100)
+    if minor < 0 or minor > 999_999_999_999 or (posting and not minor):
+        fail(422, 'receipt_payment_amount_invalid')
+    if not minor:
+        # A fully reversed receipt retains its immutable correction history.
+        if entry is not None:
+            await session.delete(entry)
+        return
+    actor = await session.get(AdminUser, actor_id)
+    if entry is None:
+        session.add(ShopBalanceEntry(
+            id=uuid4(), receipt_id=receipt.id, kind='expense', amount_minor=minor,
+            description=f'Закупівля товарів · Приймання №{receipt.id}',
+            entry_date=payment_date or receipt.posted_at.astimezone(ZoneInfo('Europe/Kyiv')).date(),
+            author_id=actor.id, author_email=actor.email,
+        ))
+    elif entry.amount_minor != minor:
+        entry.amount_minor = minor
+        entry.updated_at = datetime.now(UTC)
+        entry.updated_by_email = actor.email
 
 
 def weighted_receipt_cost(items, product_id, overrides):
@@ -66,9 +100,16 @@ async def project_receipts(session, receipts):
         fail(404,'Receipt disappeared during projection')
     receipts=[by_id[identifier] for identifier in ids]
     corrections=await latest_corrections(session,[r.id for r in receipts if r.status==InventoryReceiptStatus.posted])
+    # The immutable header only describes payment at posting time.
+    payments = dict((await session.execute(
+        select(ShopBalanceEntry.receipt_id, ShopBalanceEntry.entry_date)
+        .where(ShopBalanceEntry.receipt_id.in_(ids))
+    )).all())
     result=[]
     for receipt in receipts:
         response=ReceiptResponse.model_validate(receipt)
+        response.payment_date = payments.get(receipt.id)
+        response.record_payment = receipt.record_payment or receipt.id in payments
         original=Decimal('0.00');effective=Decimal('0.00')
         for line in response.items:
             change=corrections.get((receipt.id,line.id))
@@ -83,6 +124,41 @@ async def project_receipts(session, receipts):
         response.effective_purchase_value=money(effective)
         result.append(response)
     return result
+
+
+async def pay_receipt(session, receipt_id, payload, actor_id):
+    """Serialize payment with corrections. Never post the stock a second time."""
+    try:
+        receipt = await session.scalar(
+            select(InventoryReceipt).where(InventoryReceipt.id == receipt_id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
+        if receipt is None:
+            fail(404, 'Receipt not found')
+        if receipt.status != InventoryReceiptStatus.posted or not receipt.posted_at:
+            fail(409, 'receipt_not_posted')
+        current = (await project_receipts(session, [receipt]))[0]
+        if current.record_payment:
+            if current.payment_date != payload.payment_date:
+                fail(409, 'receipt_payment_conflict')
+            return current
+        if receipt.revision != payload.expected_revision:
+            fail(409, 'receipt_revision_conflict')
+        kyiv = ZoneInfo('Europe/Kyiv')
+        if not receipt.posted_at.astimezone(kyiv).date() <= payload.payment_date <= datetime.now(kyiv).date():
+            fail(422, 'receipt_payment_date_invalid')
+        await sync_receipt_expense(
+            session, receipt, actor_id, current.effective_purchase_value,
+            posting=True, payment_date=payload.payment_date,
+        )
+        receipt.revision += 1
+        await session.flush()
+        result = (await project_receipts(session, [receipt]))[0]
+        await session.commit()
+        return result
+    except Exception:
+        await session.rollback()
+        raise
 
 
 async def mutate_receipt(session, receipt_id, item_id, *, operation, payload, actor_id, idempotency_key):
@@ -154,9 +230,15 @@ async def mutate_receipt(session, receipt_id, item_id, *, operation, payload, ac
                     .order_by(InventoryReceipt.posted_at.desc().nullslast(),InventoryReceipt.id.desc()).limit(1))
                 if newest==receipt_id:
                     product.purchase_cost_receipt_id=receipt_id
+            overrides={line.id:latest[(receipt_id,line.id)].after for line in receipt.items if (receipt_id,line.id) in latest}
+            overrides[item.id]=after
+            amount = sum(
+                Decimal(overrides[line.id]['purchase_unit_cost']) * overrides[line.id]['quantity']
+                if line.id in overrides else line.quantity * line.purchase_unit_cost
+                for line in receipt.items
+            )
+            await sync_receipt_expense(session, receipt, actor_id, amount)
             if product.purchase_cost_receipt_id==receipt_id:
-                overrides={line.id:latest[(receipt_id,line.id)].after for line in receipt.items if (receipt_id,line.id) in latest}
-                overrides[item.id]=after
                 product.purchase_unit_cost=weighted_receipt_cost(receipt.items,product.id,overrides)
             after['product_purchase_unit_cost']=format(product.purchase_unit_cost,'f') if product.purchase_unit_cost is not None else None
             after['product_cost_source_receipt_id']=product.purchase_cost_receipt_id

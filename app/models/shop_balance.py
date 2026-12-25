@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, CheckConstraint, Date, DateTime, String, Uuid, func
+from sqlalchemy import BigInteger, ForeignKey, CheckConstraint, Date, DateTime, String, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -15,6 +15,7 @@ class ShopBalanceEntry(Base):
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    receipt_id: Mapped[int | None] = mapped_column(ForeignKey("inventory_receipts.id", ondelete="RESTRICT"), unique=True)
     kind: Mapped[str] = mapped_column(String(7))
     description: Mapped[str] = mapped_column(String(1000))
     amount_minor: Mapped[int] = mapped_column(BigInteger)

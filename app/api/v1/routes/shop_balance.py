@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_serializer, field_validator
-from sqlalchemy import Date, cast, delete, func, select, update
+from sqlalchemy import Date, case, cast, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +14,9 @@ from app.dependencies.auth import get_current_admin_user
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.shop_balance import ShopBalanceEntry
+from app.services.product_sales.report import Report, build_report
+from app.services.product_sales.source import attach_product_images, read_source
+
 from app.services.browser_access_tokens import AdminPrincipal
 
 ALLOWED_EMAILS = {
@@ -55,6 +58,7 @@ class EntryResponse(EntryDetails):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    receipt_id: int | None = None
     author_email: str
     created_at: datetime
     entry_date: date | None = None
@@ -96,6 +100,20 @@ async def require_balance_editor(
 BalanceEditor = Annotated[AdminUser | AdminPrincipal, Depends(require_balance_editor)]
 
 
+def effective_entry_day():
+    return func.coalesce(
+        ShopBalanceEntry.entry_date, cast(func.timezone(KYIV.key, ShopBalanceEntry.created_at), Date),
+    )
+
+
+def journal_balance_query(through: date):
+    signed = case(
+        (ShopBalanceEntry.kind == "income", ShopBalanceEntry.amount_minor),
+        else_=-ShopBalanceEntry.amount_minor,
+    )
+    return select(func.coalesce(func.sum(signed), 0)).where(effective_entry_day() <= through)
+
+
 @backoffice_router.get("/entries", response_model=list[EntryResponse], dependencies=[Depends(require_balance_editor)])
 async def list_entries(
     session: Session,
@@ -105,9 +123,7 @@ async def list_entries(
     year, month_number = map(int, month.split("-"))
     start = date(year, month_number, 1)
     end = date(year + month_number // 12, month_number % 12 + 1, 1)
-    entry_day = func.coalesce(
-        ShopBalanceEntry.entry_date, cast(func.timezone(KYIV.key, ShopBalanceEntry.created_at), Date),
-    )
+    entry_day = effective_entry_day()
     entries = await session.scalars(
         select(ShopBalanceEntry)
         .where(entry_day >= start, entry_day < end)
@@ -167,7 +183,7 @@ async def edit_entry(
 ) -> ShopBalanceEntry:
     statement = (
         update(ShopBalanceEntry)
-        .where(ShopBalanceEntry.id == entry_id)
+        .where(ShopBalanceEntry.id == entry_id, ShopBalanceEntry.receipt_id.is_(None))
         .values(
             **payload.model_dump(exclude_none=True),
             updated_at=datetime.now(UTC),
@@ -187,10 +203,27 @@ async def edit_entry(
 async def delete_entry(entry_id: UUID, user: BalanceEditor, session: Session) -> Response:
     statement = (
         delete(ShopBalanceEntry)
-        .where(ShopBalanceEntry.id == entry_id)
+        .where(ShopBalanceEntry.id == entry_id, ShopBalanceEntry.receipt_id.is_(None))
         .returning(ShopBalanceEntry.id)
     )
     if (await session.scalars(statement)).one_or_none() is None:
         raise HTTPException(404, "Shop balance entry not found")
     await session.commit()
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@backoffice_router.get("/product-sales")
+async def product_sales(
+    user: BalanceEditor, session: Session, response: Response,
+    month: Annotated[str | None, Query(pattern=r"^20[0-9]{2}-(0[1-9]|1[0-2])$")] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+) -> Report:
+    if not user.is_active:
+        raise HTTPException(403, "Shop balance access denied")
+    response.headers["Cache-Control"] = "private, no-store"
+    report = build_report(await read_source(session), month, page, limit)
+    # Stock and cash describe today's position, independently of the sales period.
+    report.journal_balance_minor = int(await session.scalar(journal_balance_query(report.as_of.astimezone(KYIV).date())))
+    await attach_product_images(session, report)
+    return report

@@ -343,7 +343,8 @@ def test_http_requires_auth_and_poster_can_post(monkeypatch):
     authorization_session = AuthorizationSession(live_admin_record(user))
     app.dependency_overrides[get_db_session] = lambda: authorization_session
     calls = []
-    async def post(session, receipt_id, admin_user_id, key):
+    async def post(session, receipt_id, admin_user_id, key, *, record_payment, expected_revision):
+        assert record_payment is False and expected_revision is None
         from datetime import UTC, datetime
         calls.append((receipt_id, admin_user_id, key))
         now = datetime.now(UTC)
