@@ -117,6 +117,8 @@ jobs:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
         run: |
           set -euo pipefail
+          export ATTENTION_TEST_URL="$INVENTORY_TEST_DATABASE_URL"
+          export SEGMENTS_TEST_DATABASE_URL="$INVENTORY_TEST_DATABASE_URL"
           report="$RUNNER_TEMP/notice-finance.xml"
           python -m pytest -p anyio.pytest_plugin -q tests/test_{admin_telegram,attention,customer_tracking,feedback_api,inventory_receipt_changes_integration,master_notice,mobile_inventory,notice_bootstrap,product_sales,shop_delivery,shop_notice,shop_notice_facts}.py --junitxml="$report"
           python - "$report" <<'PYTEST_REPORT'
