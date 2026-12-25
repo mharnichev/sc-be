@@ -32,12 +32,12 @@ from app.schemas.inventory import (
     ReceiptItemCreateRequest,
     SupplierPurchasePriceBatch,
     SupplierPurchasePriceResult,
-    ReceiptResponse,
+    ReceiptResponse, ReceiptPostRequest, ReceiptPaymentRequest,
     ReceiptItemUpdateRequest, ReceiptItemCorrectionRequest, ReceiptChangeRequest, ReceiptChangeResponse,
 )
 from app.services.inventory import inventory_service
 from app.services.sales_access import restricted_master
-from app.services.inventory_receipt_changes import mutate_receipt, project_receipts
+from app.services.inventory_receipt_changes import mutate_receipt, pay_receipt, project_receipts
 from app.models.inventory import InventoryDocumentStatus, InventoryReceipt, InventoryReceiptChange, InventoryReceiptItem
 from sqlalchemy import func, select
 
@@ -320,11 +320,26 @@ async def add_receipt_item(
 async def post_receipt(
     receipt_id: int,
     idempotency_key: IdempotencyKey,
+    payload: ReceiptPostRequest | None = None,
     current_user: AdminUser = Depends(get_inventory_poster),
     session: AsyncSession = Depends(get_db_session),
 ) -> ReceiptResponse:
-    receipt = await inventory_service.post_receipt(session, receipt_id, current_user.id, idempotency_key)
+    receipt = await inventory_service.post_receipt(
+        session, receipt_id, current_user.id, idempotency_key,
+        record_payment=payload.record_payment if payload else False,
+        expected_revision=payload.expected_revision if payload else None,
+    )
     return (await project_receipts(session, [receipt]))[0]
+
+
+@backoffice_router.put("/receipts/{receipt_id}/payment", response_model=ReceiptResponse)
+async def record_receipt_payment(
+    receipt_id: int,
+    payload: ReceiptPaymentRequest,
+    current_user: AdminUser = Depends(get_inventory_poster),
+    session: AsyncSession = Depends(get_db_session),
+) -> ReceiptResponse:
+    return await pay_receipt(session, receipt_id, payload, current_user.id)
 
 
 async def _manual_operation(

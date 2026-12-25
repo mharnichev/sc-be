@@ -184,6 +184,9 @@ async def cancel(session, actor, order_id, payload, raw_key):
             order.status = OrderStatus.cancelled
             order.revision += 1
             await session.flush()
+            if not sales.r2_test_context(order):
+                from app.services.shop_notice import record as notify_order
+                await notify_order(session, order.id, "cancelled")
             result = await state(session, await sales.load_order(session, order.id))
             applied = True
         intent.order_id = order_id

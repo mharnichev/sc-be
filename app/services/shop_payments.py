@@ -234,6 +234,13 @@ async def record(session, order, actor, binding, proof, *, authority, source, re
     order.revision += 1
 
 
+async def _notify_payment(session, state: PaymentState):
+    # Only called for new facts staged in the current transaction.
+    if state.payment and not state.test_context and state.authority in {"manual", "provider"}:
+        from app.services.shop_notice import record as notify_order
+        await notify_order(session, state.order_id, "paid")
+
+
 async def command(session, actor, order_id, payload, raw_key, operation):
     from app.services.monobank_provider import MonobankError
     paid_observed = False
@@ -352,6 +359,9 @@ async def command(session, actor, order_id, payload, raw_key, operation):
                     await record(session, order, actor, binding, proof, authority=proof["authority"],source="provider",
                         reference=effective, identity=digest([binding.profile_id,effective]),method="card",correction_id=correction.id if correction else None)
                 result = await read(session, actor, order_id, verification_status=status)
+                # Money arriving after owner cancellation requires reconciliation, not a new sale.
+                if not late and paid_observed:
+                    await _notify_payment(session, result)
                 session.add(ShopOperationAudit(order_id=order.id,operator_id=actor.id,operation="r2_verify",request_key=key,
                     facts={"intent_id":binding.id,"status":status,"revision":order.revision},created_at=datetime.now(UTC)))
                 command_intent.response_json = result.model_dump(mode="json")
@@ -399,6 +409,8 @@ async def command(session, actor, order_id, payload, raw_key, operation):
             facts={"intent_id":binding.id,"revision":order.revision},created_at=datetime.now(UTC)))
         await session.flush()
         result = await read(session,actor,order_id)
+        if operation == "manual_cod":
+            await _notify_payment(session, result)
         command_intent.response_json = result.model_dump(mode="json")
         await guard(session,provider if operation == "invoice_intent" else None)
         if operation == "invoice_intent":

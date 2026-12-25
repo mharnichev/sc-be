@@ -86,6 +86,9 @@ def configured_schedulers():
         from app.services.checkout_reminders import run_checkout_reminder_scheduler, scheduler_allowed
         if scheduler_allowed():
             schedulers.append(("checkout-reminder-scheduler", run_checkout_reminder_scheduler))
+    if getattr(settings, "shop_notice_scheduler_enabled", False):
+        from app.services.shop_notice import scheduler
+        schedulers.append(("shop-notices", scheduler))
     return schedulers
 
 

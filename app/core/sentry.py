@@ -215,7 +215,8 @@ def _should_throttle(event: dict[str, Any]) -> bool:
 def _private_rewards(value: Any) -> bool:
     """Never export this internal accounting domain, even as SQL breadcrumbs."""
     if isinstance(value, str):
-        return any(marker in value for marker in ('/backoffice/master-rewards',
+        return any(marker in value for marker in ('/backoffice/master-rewards', '/public/shop-status', '/backoffice/admin-telegram', 'admin_telegram', '/telegram/webhook', '/public/feedback/email',
+            '/backoffice/attention', 'app.services.shop_delivery', 'app.services.shop_notice', 'app.services.attention', '/backoffice/shop-notices', '/shop/status#', 'shop_deliveries', 'shop_feedback',
             'master_reward_', 'app.services.master_rewards', 'app.schemas.master_rewards',
             'app.api.v1.routes.master_rewards', 'app.models.master_rewards'))
     if isinstance(value, dict):

@@ -1,0 +1,91 @@
+diff --git a/app/api/v1/routes/inventory.py b/app/api/v1/routes/inventory.py
+--- a/app/api/v1/routes/inventory.py
++++ b/app/api/v1/routes/inventory.py
+@@ -3,9 +3,10 @@
+
+ from typing import Annotated
+
+-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
++from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+ from sqlalchemy.ext.asyncio import AsyncSession
+
++from app.core.config import settings
+ from app.core.database import get_db_session
+ from app.dependencies.auth import get_backoffice_staff, get_catalog_manager, get_current_admin_user, get_inventory_poster
+ from app.dependencies.common import PaginationDep
+@@ -100,7 +101,15 @@
+     return _inventory_product_response(product, show_shop_price=actor.is_superuser)
+
+
+-backoffice_router = APIRouter(dependencies=[Depends(get_current_admin_user)])
++async def recovery_receipt_gate(request: Request):
++    # Check the matched template, never client-supplied raw paths or query parameters.
++    template = request.scope["route"].path
++    if (settings.notice_recovery_0200 and request.method not in {"GET", "HEAD", "OPTIONS"}
++            and ("receipts" in template.split("/") or template.endswith("/operations/receipt"))):
++        raise HTTPException(503, detail={"code": "receipt_writes_paused"}, headers={"Cache-Control": "no-store"})
++
++
++backoffice_router = APIRouter(dependencies=[Depends(get_current_admin_user), Depends(recovery_receipt_gate)])
+ IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
+
+
+diff --git a/app/core/config.py b/app/core/config.py
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -5,7 +5,7 @@
+ from ipaddress import ip_address
+ from datetime import date
+ from string import Formatter
+-from typing import Literal
++from typing import ClassVar, Literal
+ from urllib.parse import urlsplit
+
+ from pydantic import Field, SecretStr, computed_field, field_validator, model_validator
+@@ -13,6 +13,14 @@
+
+
+ class Settings(BaseSettings):
++    # Separate recovery artifact only. No environment variable can re-enable dispatch.
++    notice_recovery_0200: ClassVar[bool] = True
++
++    @field_validator("sms_queue_worker_enabled", "sms_delivery_status_scheduler_enabled")
++    @classmethod
++    def freeze_sms_schedulers(cls, enabled: bool) -> bool:
++        return False if cls.notice_recovery_0200 else enabled
++
+     shop_notice_scheduler_enabled: bool = Field(True, alias="SHOP_NOTICE_SCHEDULER_ENABLED")
+     shop_notices_enabled: bool = Field(False, alias="SHOP_NOTICES_ENABLED")
+     shop_notice_key: str = Field("", alias="SHOP_NOTICE_KEY", repr=False)
+diff --git a/app/services/shop_notice.py b/app/services/shop_notice.py
+--- a/app/services/shop_notice.py
++++ b/app/services/shop_notice.py
+@@ -180,5 +180,6 @@
+             from app.services import admin_telegram
+             group.create_task(loop("admin-telegram", admin_telegram.tick, 3))
+         if settings.shop_notices_enabled:
+-            for channel in ("sms", "email"):
++            channels = ("email",) if settings.notice_recovery_0200 else ("sms", "email")
++            for channel in channels:
+                 group.create_task(loop(channel, lambda session, c=channel: drain(session, c), 10))
+diff --git a/app/services/sms_queue.py b/app/services/sms_queue.py
+--- a/app/services/sms_queue.py
++++ b/app/services/sms_queue.py
+@@ -201,6 +201,8 @@
+             return await session.get(SmsQueueJob, job_id)
+
+     async def request(self, operation: str, payload: dict, **kwargs) -> dict:
++        if settings.notice_recovery_0200:
++            raise HTTPException(503, detail={"code": "sms_dispatch_paused"})
+         job = await self.enqueue(operation, payload, **kwargs)
+         deadline = asyncio.get_running_loop().time() + settings.sms_queue_wait_seconds
+         while True:
+@@ -372,6 +374,8 @@
+         return processed
+
+     async def process_one(self) -> bool:
++        if settings.notice_recovery_0200:
++            return False
+         job = None
+         recovered = []
+         async with self.session_factory() as session:

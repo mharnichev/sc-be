@@ -158,6 +158,9 @@ async def apply_observation(session, shipment, observation, now):
             session.add(TrackingEvent(shipment_id=shipment.id, event_key=key,
                 raw_status=observation.raw_status, normalized_status=status,
                 event_at=incoming_time, observed_at=now))
+            if settings.shop_notices_enabled or settings.shop_notice_key:
+                from app.services.shop_notice import observed
+                await observed(session, shipment, incoming_time, current)
     interval = settings.np_tracking_terminal_interval_seconds if shipment.tracking_status in TERMINAL else settings.np_tracking_interval_seconds
     shipment.next_poll_at = now + timedelta(seconds=max(interval, settings.np_tracking_cooldown_seconds))
 

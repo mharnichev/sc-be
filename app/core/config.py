@@ -13,6 +13,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    shop_notice_scheduler_enabled: bool = Field(True, alias="SHOP_NOTICE_SCHEDULER_ENABLED")
+    shop_notices_enabled: bool = Field(False, alias="SHOP_NOTICES_ENABLED")
+    shop_notice_key: str = Field("", alias="SHOP_NOTICE_KEY", repr=False)
+
+    @model_validator(mode="after")
+    def shop_notice_config(self):
+        if self.shop_notices_enabled and (len(self.shop_notice_key) < 32 or self.shop_notice_key == self.secret_key):
+            raise ValueError("A dedicated SHOP_NOTICE_KEY is required")
+        return self
+
     sentry_incident_store: str = Field(default="data/private/sentry-incidents.sqlite3", alias="SENTRY_INCIDENT_STORE")
     # Explicit switches preserve existing barber automation; checkout is unrelated.
     background_workers_enabled: bool = Field(default=True, alias="BACKGROUND_WORKERS_ENABLED")
@@ -403,6 +413,7 @@ class Settings(BaseSettings):
         ge=1,
         alias="SERVICE_POPULARITY_WINDOW_DAYS",
     )
+    admin_telegram_orders_enabled: bool = Field(False, alias="ADMIN_TELEGRAM_ORDERS_ENABLED")
     telegram_bot_token: str | None = Field(default=None, alias="TELEGRAM_BOT_TOKEN")
     telegram_bot_username: str | None = Field(default=None, alias="TELEGRAM_BOT_USERNAME")
     telegram_api_base_url: str = Field(default="https://api.telegram.org", alias="TELEGRAM_API_BASE_URL")

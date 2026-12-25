@@ -42,6 +42,7 @@ class SmsRequestContext:
     idempotency_key: str | None = None
     enqueue_only: bool = False
     otp_record_id: int | None = None
+    shop_delivery_id: str | None = None
 
 
 sms_request_context: ContextVar[SmsRequestContext | None] = ContextVar("sms_request_context", default=None)
@@ -284,6 +285,9 @@ class SmsQueueService:
             try:
                 if self.after_outcome is not None:
                     await self.after_outcome(job)
+                elif job.context_json.get("shop_delivery_id") is not None:
+                    from app.services.shop_delivery import sms_outcome
+                    await sms_outcome(session, job)
                 elif job.context_json.get("waitlist_offer_id") is not None:
                     from app.services.sms_notification_queue import sms_job_outcome
                     await sms_job_outcome(job)
@@ -556,6 +560,11 @@ class SmsQueueService:
         async with self.session_factory() as session:
             # Acquire business locks before account/job locks. These remain held
             # through the durable transport-start commit, never provider I/O.
+            if claimed.context_json.get("shop_delivery_id") is not None:
+                from app.services.shop_delivery import sms_payload
+                decision = await sms_payload(session, claimed)
+                if decision:
+                    return decision
             campaign_id = await self._lock_admission_context(session, claimed)
             account = await self._account(session)
             now = await self._now(session)
@@ -661,6 +670,8 @@ class SmsQueueService:
                     info = (result or {}).get("success_request", {}).get("info", {})
                     job.provider_message_id = str(next(iter(info))) if isinstance(info, dict) and info else None
                     job.accepted_at = now
+                    if job.context_json.get('shop_delivery_id') is not None:
+                        job.result_json = {}
                 else:
                     statuses = (result or {}).get("success_request", {}).get("info", {})
                     if isinstance(statuses, dict) and statuses:

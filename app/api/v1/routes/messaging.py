@@ -3424,6 +3424,11 @@ async def _process_telegram_update(update, session, background_tasks):
     if await _telegram_update_already_processed(session, update):
         return {"ok": True, "handled": True, "action": "duplicate_update"}
 
+    token = _telegram_start_token(update)
+    if token and token.startswith("a_"):
+        from app.services.admin_telegram import redeem
+        return await redeem(session, token, update)
+
     text = _telegram_message_text(update)
     if _telegram_is_draft_action(text) and not await _telegram_draft_action_is_current(session, update):
         return {"ok": True, "handled": True, "action": "stale_draft_action"}

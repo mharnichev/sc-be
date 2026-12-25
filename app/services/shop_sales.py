@@ -479,6 +479,18 @@ async def read(session, actor, order_id):
     return await response(session, order, actor)
 
 
+async def _pickup_received(session, result: ShopOperationResponse):
+    # Shop pickup records physical receipt, never readiness or carrier delivery.
+    fact = result.fulfillment
+    if (not fact or fact.kind != "pickup" or fact.authority != "production"
+            or result.authority not in {"manual", "provider"}):
+        return
+    from app.services.shop_notice import expiry, locked
+    link = await locked(session, result.order_id)
+    if link and link.expires_at is None:
+        link.expires_at = expiry(fact.created_at)
+
+
 async def command(session, actor, order_id, payload, raw_key, operation):
     actor_snapshot = sales_access.snapshot_admin_actor(actor)
     try:
@@ -674,6 +686,11 @@ async def command(session, actor, order_id, payload, raw_key, operation):
         await session.flush()
         order = await load_order(session, order.id)
         result = await response(session, order, actor)
+        if operation in {"manual_payment", "provider_payment"} and result.payment and result.authority in {"provider", "manual"}:
+            from app.services.shop_notice import record as notify_order
+            await notify_order(session, order.id, "paid")
+        elif operation == "handover":
+            await _pickup_received(session, result)
         intent.order_id, intent.response_json = order.id, result.model_dump(mode="json")
         await session.commit()
         return result

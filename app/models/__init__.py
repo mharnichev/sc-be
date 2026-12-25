@@ -223,3 +223,5 @@ all_models.append(ShopEditorialPage)
 
 from app.models.catalog_attribute import CatalogAttribute, CatalogAttributeValue, ProductCatalogAttributeValue
 all_models.extend([CatalogAttribute, CatalogAttributeValue, ProductCatalogAttributeValue])
+
+from app.models import shop_notice, attention, shop_delivery, master_notice, admin_telegram  # noqa: F401

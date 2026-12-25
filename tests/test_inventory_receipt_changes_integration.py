@@ -617,3 +617,144 @@ async def test_manual_unowned_cost_is_not_overwritten_by_legacy_correction(http)
     await correction(client,receipt,purchase_unit_cost='12')
     async with sessions() as session:
         p=await session.get(Product,pid);assert p.purchase_unit_cost==0 and p.purchase_cost_receipt_id is None
+
+
+async def test_paid_receipt_journal_and_weighted_stock(http):
+    from app.models.shop_balance import ShopBalanceEntry
+    from app.services.product_sales.source import VALUATION, value_inventory, LEGACY_COSTS
+    from app.api.v1.routes.shop_balance import journal_balance_query
+    from datetime import date
+    client,pid,_,_,sessions=http
+    async def check(expected, cash):
+        async with sessions() as session:
+            rows=(await session.execute(text(VALUATION))).mappings().all()
+            stock, shipped=value_inventory(rows)
+            assert stock['cost_minor']==expected
+            assert await session.scalar(journal_balance_query(date.max))==cash
+            await session.execute(text(LEGACY_COSTS))
+            return shipped
+    first=await post(client,await draft(client,pid,quantity=2,cost='10'))
+    await check(2000,0)
+    second=await draft(client,pid,quantity=3,cost='20',key='second')
+    path=f"/receipts/{second['id']}/post"
+    body=dict(record_payment=True,expected_revision=second['revision'])
+    await request(client,'POST',path,'stale',dict(body,expected_revision=1),409)
+    await check(2000,0)
+    posted, retry = await asyncio.gather(
+        request(client,'POST',path,'paid',body),
+        request(client,'POST',path,'paid',body),
+    )
+    assert posted == retry
+    assert posted['record_payment']
+    await request(client,'POST',path,'paid',body)
+    await request(client,'POST',path,'another',dict(body,record_payment=False),409)
+    await check(8000,-6000)
+    async with sessions() as session:
+        expense=(await session.scalars(select(ShopBalanceEntry))).one()
+        assert expense.receipt_id==second['id'] and expense.kind=='expense'
+        assert expense.author_id==1 and expense.entry_date is not None
+        expense_id=expense.id
+    changed=await correction(client,posted,purchase_unit_cost='22')
+    await correction(client,posted,purchase_unit_cost='22')
+    await check(8600,-6600)
+    await correction(client,first,key='old-lot',purchase_unit_cost='12')
+    await check(9000,-6600)
+    async with sessions() as session:
+        assert (await session.scalars(select(ShopBalanceEntry))).one().id==expense_id
+        product=await session.get(Product,pid)
+        product.stock_quantity-=2
+        session.add(InventoryMovement(product_id=pid,movement_type='write_off',quantity=2,
+            on_hand_delta=-2,reserved_delta=0,reason='Two units removed'))
+        await session.commit()
+    await check(5400,-6600)
+    await post(client,await draft(client,pid,quantity=2,cost='13',key='third'),'third-post')
+    await check(8000,-6600)
+    await correction(client,changed,key='after-writeoff',purchase_unit_cost='17')
+    await check(7100,-5100)
+
+
+async def test_paid_reversal_zero_and_invalid_amount(http):
+    from app.models.shop_balance import ShopBalanceEntry
+    client,pid,_,_,sessions=http
+    receipt=await draft(client,pid,quantity=2,cost='0')
+    path=f"/receipts/{receipt['id']}/post"
+    await request(client,'POST',path,'zero',dict(record_payment=True,expected_revision=receipt['revision']),422)
+    async with sessions() as session:
+        assert (await session.get(Product,pid)).stock_quantity==0
+        assert not await session.scalar(select(ShopBalanceEntry))
+    receipt=await draft(client,pid,quantity=2,cost='5',key='paid')
+    posted=await request(client,'POST',f"/receipts/{receipt['id']}/post",'paid',dict(record_payment=True,expected_revision=receipt['revision']))
+    await correction(client,posted,quantity=0)
+    async with sessions() as session:
+        assert not await session.scalar(select(ShopBalanceEntry))
+        assert (await session.get(Product,pid)).stock_quantity==0
+
+
+async def test_receipt_expense_migration(database):
+    path = Path(__file__).parents[1] / 'alembic/versions/0200_receipt_expenses.py'
+    spec = spec_from_file_location('receipt_expenses', path)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def migrate(connection):
+        module.op = Operations(MigrationContext.configure(connection))
+        module.downgrade()
+        module.upgrade()
+        connection.execute(text('SELECT receipt_id FROM shop_balance_entries LIMIT 0'))
+        module.downgrade()
+        module.upgrade()
+
+    async with database.kw['bind'].begin() as connection:
+        await connection.run_sync(migrate)
+
+
+async def test_late_payment_uses_corrected_total_and_never_reposts_stock(http, monkeypatch):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from app.models.shop_balance import ShopBalanceEntry
+
+    client, pid, _, _, sessions = http
+    today = datetime.now(ZoneInfo('Europe/Kyiv')).date()
+    receipt = await draft(client, pid)
+    path = f"/receipts/{receipt['id']}/payment"
+
+    async def pay(doc, day=today, status=200):
+        response = await client.put(PREFIX + path, json={
+            'expected_revision': doc['revision'], 'payment_date': day.isoformat(),
+        })
+        assert response.status_code == status, response.text
+        return response.json()
+
+    await pay(receipt, status=409)
+    posted = await post(client, receipt)
+    await pay(posted, today + timedelta(days=1), 422)
+    await pay(posted, today - timedelta(days=1), 422)
+    corrected = await correction(client, posted, purchase_unit_cost='12')
+    await pay(posted, status=409)
+    # Record yesterday's payment after two days have elapsed since posting.
+    from app.services import inventory_receipt_changes
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(days=2)
+
+    monkeypatch.setattr(inventory_receipt_changes, 'datetime', Later)
+    paid_on = today + timedelta(days=1)
+    paid, retry = await asyncio.gather(pay(corrected, paid_on), pay(corrected, paid_on))
+    assert paid == retry and paid['record_payment']
+    assert paid['payment_date'] == paid_on.isoformat()
+    assert paid['revision'] == corrected['revision'] + 1
+    await pay(corrected, today - timedelta(days=1), 409)
+    async with sessions() as session:
+        entry = (await session.scalars(select(ShopBalanceEntry))).one()
+        assert entry.amount_minor == 6000 and entry.entry_date == paid_on
+        assert entry.receipt_id == receipt['id']
+        entry_id = entry.id
+        assert (await session.get(Product, pid)).stock_quantity == 5
+        assert await session.scalar(select(func.count()).select_from(InventoryMovement)
+            .where(InventoryMovement.movement_type == 'receipt')) == 1
+    await correction(client, paid, key='late-fix', purchase_unit_cost='11')
+    async with sessions() as session:
+        entry = (await session.scalars(select(ShopBalanceEntry))).one()
+        assert entry.id == entry_id and entry.entry_date == paid_on and entry.amount_minor == 5500

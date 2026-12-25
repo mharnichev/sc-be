@@ -716,6 +716,9 @@ async def apply_proof(session, actor, row, op, proof):
     audit(session, actor, "provider_acceptance", operation_id=op.id, provider_id=provider_id)
     await session.flush()
     await session.refresh(op, ["acceptance"])
+    if not existing and op.kind == "sale" and op.authority == "provider" and truth_valid(op):
+        from app.services.shop_notice import record as notify_order
+        await notify_order(session, op.order_id, "receipt")
 
 
 async def provider_effect(provider, op, *, dispatch, candidate=None):
@@ -1053,6 +1056,9 @@ async def return_command(session, actor, identifier, payload, key, operation):
                 evidence=payload.evidence, operator_id=actor.id, created_at=datetime.now(UTC)))
         item.revision += 1
         await session.flush()
+        if operation == "refund" and row.authority == "provider":
+            from app.services.shop_notice import record as notify_order
+            await notify_order(session, order.id, "refunded", event_key=f"checkbox:{item.id}")
         return await finish(session, actor, command, await return_view(session, actor, item), operation, order.id)
     except IntegrityError:
         await session.rollback()

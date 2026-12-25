@@ -461,6 +461,9 @@ async def command(session,actor,identifier,payload,raw_key,operation):
                 session.add(Finalization(case_id=case.id,order_id=order.id,snapshot=snap,snapshot_hash=digest(snap),operator_id=actor.id,created_at=datetime.now(UTC)))
                 await session.flush()
                 order.status=OrderStatus.cancelled
+                if not snap["test_context"]:
+                    from app.services.shop_notice import record as notify_order
+                    await notify_order(session, order.id, "cancelled")
             else:raise ValueError('Unknown resolution operation')
             case.revision+=1;order.revision+=1
         intent=command_intent

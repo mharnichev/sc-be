@@ -69,6 +69,7 @@ async def test_populated_0152_upgrade_and_forward_recovery(database, template_da
         "usage": None,
         "usage_en": None,
         "supplier_purchase_unit_cost": None,
+        "opening_purchase_unit_cost": None,
         "barbershop_price_override": None,
         "content_updated_at": None,
         "public_state_updated_at": None,

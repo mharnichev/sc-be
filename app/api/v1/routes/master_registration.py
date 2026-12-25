@@ -208,6 +208,7 @@ class RegistrationResponse(RegistrationProfile):
     email: EmailStr
     submitted_at: datetime
     has_avatar: bool
+    approved: bool
     master_id: int | None
 
 
@@ -222,6 +223,7 @@ def registration_response(registration: MasterRegistration) -> RegistrationRespo
         email=registration.email,
         submitted_at=registration.submitted_at,
         has_avatar=registration.avatar_type is not None,
+        approved=registration.approved_at is not None,
         master_id=registration.master_id,
     )
 
@@ -487,6 +489,9 @@ async def confirm_email(verification_id: str, request: Request, session: Session
         registration.photo = registration.avatar = None
         registration.photo_type = registration.avatar_type = None
     registration.verified_at = datetime.now(UTC)
+    if registration.submitted_at is not None and registration.approved_at is None:
+        from app.services.attention import notify
+        await notify(session, 'master_verified', registration.id)
     registration.code_digest = None
     await session.commit()
     return PendingResponse()

@@ -96,6 +96,7 @@ class InventoryReceipt(TimestampMixin, Base):
         "posted_by_admin_id", ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
     )
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    record_payment: Mapped[bool] = mapped_column(default=False, server_default="false")
     posted_idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     items = relationship("InventoryReceiptItem", back_populates="receipt", cascade="all, delete-orphan")
