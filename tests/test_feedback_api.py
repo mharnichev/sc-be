@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -15,10 +16,17 @@ class Session:
     def __init__(self, owned_order_id=None):
         self.owned_order_id = owned_order_id
         self.statements = []
+        self.added = []
+        self.commit = AsyncMock()
+        self.execute = AsyncMock()
+        self.get = AsyncMock(return_value=SimpleNamespace(id=42, email='example@example.com'))
+
+    def add(self, row):
+        self.added.append(row)
 
     async def scalar(self, statement):
         self.statements.append(statement)
-        return self.owned_order_id
+        return self.owned_order_id if statement.is_select else 42
 
 
 def request(ip="127.0.0.1"):
@@ -34,24 +42,21 @@ def payload(**overrides):
 
 @pytest.mark.anyio
 async def test_feedback_submission_delivers_and_checks_optional_owned_order(monkeypatch):
-    delivered = []
-    async def send(item):
-        delivered.append(item)
-    monkeypatch.setattr(feedback.email_notification_service, "send_feedback", send)
+    session = Session(42)
     customer = SimpleNamespace(id=7)
-    response = await feedback.send_feedback_email(payload(orderReference=42), request(), customer, Session(42))
+    response = await feedback.send_feedback_email(payload(orderReference=42), request(), customer, session)
     assert response.message == "Feedback accepted"
-    assert delivered[0].order_id == 42
+    assert session.statements[1].compile().params["order_id"] == 42
+    assert [row.purpose for row in session.added] == ["inbox", "ack"]
+    session.commit.assert_awaited_once()
 
 
 @pytest.mark.anyio
-async def test_feedback_delivery_failure_is_not_reported_as_success(monkeypatch):
-    async def fail(_item):
-        raise RuntimeError("smtp unavailable")
-    monkeypatch.setattr(feedback.email_notification_service, "send_feedback", fail)
-    with pytest.raises(HTTPException) as error:
-        await feedback.send_feedback_email(payload(), request(), None, Session())
-    assert error.value.status_code == 503
+async def test_feedback_storage_failure_is_not_reported_as_success():
+    session = Session()
+    session.commit.side_effect = RuntimeError("storage unavailable")
+    with pytest.raises(RuntimeError):
+        await feedback.send_feedback_email(payload(), request(), None, session)
 
 
 @pytest.mark.anyio
@@ -66,9 +71,6 @@ async def test_feedback_order_reference_requires_authenticated_ownership(monkeyp
 
 @pytest.mark.anyio
 async def test_feedback_source_rate_limit_applies_across_email_addresses(monkeypatch):
-    async def accept(_item):
-        return None
-    monkeypatch.setattr(feedback.email_notification_service, "send_feedback", accept)
     for index in range(10):
         await feedback.send_feedback_email(
             payload(email=f"shop-contact-{index}@example.com"), request("198.51.100.100"), None, Session(),

@@ -35,6 +35,8 @@ class MonobankQueryFilter(logging.Filter):
         if record.msg == 'HTTP Request: %s %s "%s %d %s"' and isinstance(record.args, tuple) and len(record.args) == 5:
             method, url, version, status, reason = record.args
             url_text = str(url)
+            if "/admin-telegram" in url_text or "/telegram/webhook" in url_text or "/public/shop-status" in url_text or "/shop/status" in url_text:
+                return False
             if url_text.startswith("https://api.monobank.ua/api/merchant/invoice/"):
                 record.args = method, url_text.partition("?")[0], version, status, reason
         return True
@@ -46,6 +48,8 @@ class RegistrationAccessFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.args, tuple) and len(record.args) == 5:
             peer, method, path, version, status = record.args
+            if isinstance(path, str) and ("/admin-telegram" in path or "/telegram/webhook" in path or "/public/shop-status" in path or "/shop/status" in path):
+                return False
             if isinstance(path, str) and self._verification_path.search(path):
                 redacted = self._verification_path.sub(r"\1[redacted]", path.partition("?")[0])
                 record.args = peer, method, redacted, version, status

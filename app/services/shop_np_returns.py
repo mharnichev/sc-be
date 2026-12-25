@@ -457,6 +457,9 @@ async def command(session,actor,identifier,payload,raw_key,operation):
                 session.add(Closure(case_id=case.id,order_id=order.id,receipt_id=case.receipt.id,snapshot=state,snapshot_hash=digest(state),
                     evidence=payload.evidence,operator_id=actor.id,created_at=datetime.now(UTC)))
                 await session.flush();order.status=OrderStatus.cancelled;order.revision+=1
+                if not case.test_context:
+                    from app.services.shop_notice import record as notify_order
+                    await notify_order(session, order.id, "cancelled")
             elif operation=="financial_claim":
                 if case.financial_mode!="paid":fail("np_return_sale_required","Unpaid refusal cannot create a financial return")
                 if not valid_receipt(case.receipt,case):fail("np_return_receipt_required","Receive exact parcel contents before claiming money")

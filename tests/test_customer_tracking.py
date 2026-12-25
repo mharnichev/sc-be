@@ -67,7 +67,7 @@ def test_safe_projection_never_infers_legacy_receipt_or_item_delivery():
 @pytest.mark.anyio
 async def test_return_allocation_is_bounded_to_parent(monkeypatch):
     parent = shipment(shipment_items=[SimpleNamespace(order_item_id=11, quantity=1)], active=True)
-    order = SimpleNamespace(id=9, revision=1, simulation=False, fulfillment_method='nova_poshta',
+    order = SimpleNamespace(id=9, revision=1, archived=False, simulation=False, fulfillment_method='nova_poshta',
         shipments=[parent], items=[SimpleNamespace(id=11, quantity=10)])
     async def load(*args, **kwargs):
         return order

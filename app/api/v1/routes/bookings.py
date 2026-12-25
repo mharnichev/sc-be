@@ -232,6 +232,13 @@ async def list_public_catalog_promotions(session: AsyncSession):
     )
 
 
+async def notice_actor(session, master_id):
+    # Only a server-verified master can suppress their own bell for this transaction.
+    if isinstance(session, AsyncSession) and session.get_bind().dialect.name == "postgresql":
+        from sqlalchemy import text
+        await session.execute(text("SELECT set_config('sc.notice_actor', :actor, true)"), {"actor": str(master_id)})
+
+
 def booking_owner_filter(master: Master):
     if getattr(master, "booking_redirect_master_id", None) is None:
         return Booking.master_id == master.id
@@ -1110,6 +1117,7 @@ async def create_my_booking(
     if getattr(principal, "master_id", master_id) != master_id:
         raise HTTPException(status_code=409, detail="principal_context_changed")
 
+    await notice_actor(session, master_id)
     request = PublicBookingCreate(
         master_id=master_id, service_id=payload.service_id, service_ids=payload.service_ids,
         customer_name=payload.customer_name, customer_phone=payload.customer_phone,
@@ -1216,6 +1224,7 @@ async def update_my_booking_status(
     session: AsyncSession = Depends(get_db_session),
     background_tasks: BackgroundTasks = None,
 ) -> BookingBackofficeResponse:
+    await notice_actor(session, current_master.id)
     booking = (await session.execute(
         select(Booking).where(Booking.id == booking_id)
         .options(*booking_response_options()).with_for_update()
@@ -1268,6 +1277,7 @@ async def update_my_booking(
     session: AsyncSession = Depends(get_db_session),
     background_tasks: BackgroundTasks = None,
 ) -> BookingBackofficeResponse:
+    await notice_actor(session, current_master.id)
     booking = (await session.execute(
         select(Booking).where(Booking.id == booking_id)
         .options(*booking_response_options()).with_for_update()

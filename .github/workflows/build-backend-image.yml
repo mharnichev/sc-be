@@ -107,6 +107,26 @@ jobs:
               raise SystemExit("Nova Poshta directory tests must run without skips")
           PYTEST_REPORT
 
+      - name: Verify notifications and product finance on PostgreSQL
+        env:
+          APP_ENV: test
+          SECRET_KEY: synthetic-shop-mono-tests-only-key
+          INVENTORY_TEST_DATABASE_URL: postgresql+asyncpg://postgres:synthetic-mono-test-only@127.0.0.1:${{ job.services.mono-test-postgres.ports['5432'] }}/shop_mono_test
+          BACKGROUND_WORKERS_ENABLED: 'false'
+          SENTRY_DSN: ''
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/notice-finance.xml"
+          python -m pytest -p anyio.pytest_plugin -q tests/test_{admin_telegram,attention,customer_tracking,feedback_api,inventory_receipt_changes_integration,master_notice,mobile_inventory,notice_bootstrap,product_sales,shop_delivery,shop_notice,shop_notice_facts}.py --junitxml="$report"
+          python - "$report" <<'PYTEST_REPORT'
+          import sys
+          from xml.etree import ElementTree
+          cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
+          if not cases or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("PostgreSQL notice and finance checks must run without skips")
+          PYTEST_REPORT
+
       - name: Verify unpaid cancellation on PostgreSQL
         env:
           APP_ENV: test
@@ -317,6 +337,29 @@ jobs:
           '
           test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE_TAG")" = "$GITHUB_SHA"
 
+      - name: Verify separate recovery image on isolated schema 0200
+        run: |
+          set -euo pipefail
+          recovery="$IMAGE_REPOSITORY:recovery-0200-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          stage=$(mktemp -d)
+          git archive HEAD | tar -x -C "$stage"
+          (cd "$stage" && git apply --whitespace=error .github/scripts/recovery-only.patch)
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "io.soulcuts.mode=recovery-0200" -t "$recovery" "$stage"
+          db=$(docker run --pull never --rm -d --network none -e POSTGRES_PASSWORD=localtest -e POSTGRES_DB=notice_test "$TEST_POSTGRES_IMAGE")
+          trap 'docker rm -fv "$db" >/dev/null' EXIT
+          timeout 60 docker exec "$db" sh -c 'until pg_isready -h 127.0.0.1 -U postgres -d notice_test; do sleep 1; done'
+          proof() {
+            docker run --rm --pull never --network "container:$db" -i \
+              -e APP_ENV=test -e BACKGROUND_WORKERS_ENABLED=false -e EMAIL_NOTIFICATIONS_ENABLED=false \
+              -e SECRET_KEY=synthetic-local-only-for-background-job-tests-23 -e SMS_PROVIDER=smsclub \
+              -e SMS_QUEUE_WORKER_ENABLED=true -e SMS_DELIVERY_STATUS_SCHEDULER_ENABLED=true \
+              -e DATABASE_URL=postgresql+asyncpg://postgres:localtest@127.0.0.1:5432/notice_test \
+              "$1" python - "$2" < .github/scripts/verify-recovery.py
+          }
+          proof "$IMAGE_TAG" prepare
+          proof "$recovery" verify
+          echo "RECOVERY_IMAGE=$recovery" >> "$GITHUB_ENV"
+
       - name: Login to own registry
         env:
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -325,6 +368,10 @@ jobs:
       - name: Publish verified image and record immutable digest
         run: |
           set -euo pipefail
+          docker push "$RECOVERY_IMAGE"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$RECOVERY_IMAGE")
+          [[ "$digest" == "$IMAGE_REPOSITORY@"* && "$digest" =~ @sha256:[0-9a-f]{64}$ ]]
+          echo "Recovery only: $digest" | tee -a "$GITHUB_STEP_SUMMARY"
           docker push "$IMAGE_TAG"
           docker image inspect "$IMAGE_TAG" > "$RUNNER_TEMP/backend-image.json"
           python3 - <<'PY'

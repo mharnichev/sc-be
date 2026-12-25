@@ -319,6 +319,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
             status, check = check_proof(proof, binding, invoice_id)
         else:
             check = None
+        imported = False
         if status == "accepted":
             receipt = order.__dict__.get("shop_mono_checkbox_receipt")
             if receipt and receipt.receipt_id != check["id"]:
@@ -332,6 +333,7 @@ async def refresh(session, actor, order_id, payload, raw_key):
                     proof_hash=digest(proof), operator_id=actor.id, created_at=datetime.now(UTC))
                 session.add(receipt)
                 await session.flush()
+                imported = True
             if status == "accepted" and check.get("file") and not receipt.proof["checks"][0].get("file"):
                 artifact = await session.scalar(select(Artifact).where(Artifact.receipt_id == receipt.id))
                 if not artifact:
@@ -355,6 +357,9 @@ async def refresh(session, actor, order_id, payload, raw_key):
         await session.flush()
         order = await _receipt_order(session, order_id)
         result = await view(session, actor, order)
+        if imported and result.accepted and result.authority == "provider" and not sales.r2_test_context(order):
+            from app.services.shop_notice import record as notify_order
+            await notify_order(session, order.id, "receipt")
         command.order_id, command.response_json = order.id, result.model_dump(mode="json")
         await guard(session, order)
         await session.commit()

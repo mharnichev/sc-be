@@ -157,7 +157,21 @@ class ReceiptItemResponse(ORMModel):
     allocations: list[ReceiptAllocationRequest] = Field(default_factory=list)
 
 
+class ReceiptPostRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    record_payment: bool = Field(strict=True)
+    expected_revision: int = Field(strict=True, gt=0)
+
+
+class ReceiptPaymentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    payment_date: date
+    expected_revision: int = Field(strict=True, gt=0)
+
+
 class ReceiptResponse(TimestampedResponse):
+    payment_date: date | None = None
+    record_payment: bool = False
     revision: int = 1
     original_purchase_value: Decimal = Decimal("0.00")
     effective_purchase_value: Decimal = Decimal("0.00")

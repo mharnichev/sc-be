@@ -259,6 +259,9 @@ class OrderService:
             if not pos:
                 from app.services.checkout_reminders import queue_order_payment
                 queue_order_payment(session, order, current_customer, reminder.locale if reminder else "uk")
+            if not pos and not simulation:
+                from app.services.shop_notice import enrol
+                await enrol(session, order, reminder.locale if reminder else "uk")
             document = make_document(order)
             session.add(document)
             await session.flush()
@@ -449,6 +452,9 @@ class OrderService:
                     evidence="legacy_status_completion", simulation=False, created_at=datetime.now(UTC)))
             order.revision = (order.revision or 1) + 1
             order.status = new_status
+            if new_status == OrderStatus.cancelled and order.channel == "shop" and not order.simulation:
+                from app.services.shop_notice import record
+                await record(session, order.id, "cancelled")
             if commit:
                 await session.commit()
             else:
