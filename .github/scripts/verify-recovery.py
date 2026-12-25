@@ -60,7 +60,6 @@ async def verify():
     assert not settings.sms_queue_worker_enabled and not settings.sms_delivery_status_scheduler_enabled
     names = {n for n,_ in configured_schedulers()}
     assert "sms-queue-worker" not in names and "sms-delivery-status-scheduler" not in names
-    assert "shop-notices" in names
     async def forbidden(*args):
         raise AssertionError("unexpected SMS transport")
     q = SmsQueueService(session_factory=AsyncSessionLocal,transport=forbidden)
@@ -88,6 +87,12 @@ async def verify():
 
 
 mode=sys.argv[1]
+if mode in {"prepare", "verify"}:
+    assert settings.shop_notice_scheduler_enabled is False
+    assert settings.shop_notices_enabled is False
+    assert settings.admin_telegram_orders_enabled is False
+    assert "shop-notices" not in dict(configured_schedulers())
+    print("PASS notice writers default off")
 if mode=="prepare":
     cfg=Config("alembic.ini")
     command.upgrade(cfg,"0198_admin_telegram")

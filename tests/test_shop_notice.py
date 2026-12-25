@@ -191,3 +191,17 @@ def test_capability_not_logged_or_traced():
     assert sentry.before_send_transaction(event, {}) is None
     assert sentry.before_breadcrumb({"data": {"url": "/shop/status#" + secret}}, {}) is None
     assert sentry.traces_sampler({"asgi_scope": {"path": path, "method": "POST"}}) == 0
+
+
+def test_shop_notice_writers_default_off(monkeypatch):
+    from app import main
+    from app.core.config import Settings
+
+    for flag in ("SHOP_NOTICE_SCHEDULER_ENABLED", "SHOP_NOTICES_ENABLED", "ADMIN_TELEGRAM_ORDERS_ENABLED"):
+        monkeypatch.delenv(flag, raising=False)
+    config = Settings(_env_file=None)
+    assert config.shop_notice_scheduler_enabled is False
+    assert config.shop_notices_enabled is False
+    assert config.admin_telegram_orders_enabled is False
+    monkeypatch.setattr(main, "settings", config)
+    assert "shop-notices" not in dict(main.configured_schedulers())

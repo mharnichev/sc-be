@@ -13,7 +13,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    shop_notice_scheduler_enabled: bool = Field(True, alias="SHOP_NOTICE_SCHEDULER_ENABLED")
+    shop_notice_scheduler_enabled: bool = Field(False, alias="SHOP_NOTICE_SCHEDULER_ENABLED")
     shop_notices_enabled: bool = Field(False, alias="SHOP_NOTICES_ENABLED")
     shop_notice_key: str = Field("", alias="SHOP_NOTICE_KEY", repr=False)
 
