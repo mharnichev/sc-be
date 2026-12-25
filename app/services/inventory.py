@@ -634,6 +634,9 @@ class InventoryService:
         receipt_id: int,
         admin_user_id: int,
         idempotency_key: str | None,
+        *,
+        record_payment: bool = False,
+        expected_revision: int | None = None,
     ) -> InventoryReceipt:
         receipt = (
             await session.execute(
@@ -650,7 +653,11 @@ class InventoryService:
         if receipt is None:
             raise _not_found("Receipt not found")
         if receipt.status == InventoryReceiptStatus.posted:
+            if bool(receipt.record_payment) != record_payment:
+                raise _conflict("receipt_payment_conflict")
             return receipt
+        if expected_revision is not None and receipt.revision != expected_revision:
+            raise _conflict("receipt_revision_conflict")
         if not receipt.items:
             raise _bad_request("A receipt must contain at least one item")
         if idempotency_key:
@@ -725,8 +732,11 @@ class InventoryService:
                 if allocated_by_order_item[order_item.id] > remaining:
                     raise _conflict("Receipt allocation exceeds the outstanding order requirement")
 
-        from app.services.inventory_receipt_changes import weighted_receipt_cost
+        from app.services.inventory_receipt_changes import sync_receipt_expense, weighted_receipt_cost
         for product_id, product in products.items():
+            # Keep the catalog's latest purchase price independent of stock valuation.
+            if product.purchase_cost_receipt_id is None and product.stock_quantity > 0:
+                product.opening_purchase_unit_cost = product.purchase_unit_cost
             product.purchase_unit_cost = weighted_receipt_cost(receipt.items, product_id, {})
             product.purchase_cost_receipt_id = receipt.id
 
@@ -775,7 +785,11 @@ class InventoryService:
         receipt.status = InventoryReceiptStatus.posted
         receipt.posted_at = datetime.now(timezone.utc)
         receipt.posted_by_user_id = admin_user_id
+        receipt.record_payment = record_payment
         try:
+            if record_payment:
+                await sync_receipt_expense(session, receipt, admin_user_id,
+                    sum(line.quantity * line.purchase_unit_cost for line in receipt.items), posting=True)
             await session.commit()
         except IntegrityError as exc:
             await session.rollback()

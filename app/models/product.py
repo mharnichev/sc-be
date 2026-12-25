@@ -63,6 +63,7 @@ class Product(TimestampMixin, Base):
     price: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     purchase_unit_cost: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
     supplier_purchase_unit_cost: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
+    opening_purchase_unit_cost: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
     purchase_cost_receipt_id: Mapped[int | None] = mapped_column(ForeignKey("inventory_receipts.id", ondelete="RESTRICT"), nullable=True)
     recommended_retail_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
     barbershop_price_override: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
