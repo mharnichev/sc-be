@@ -54,7 +54,7 @@ diff --git a/app/core/config.py b/app/core/config.py
 +    def freeze_sms_schedulers(cls, enabled: bool) -> bool:
 +        return False if cls.notice_recovery_0200 else enabled
 +
-     shop_notice_scheduler_enabled: bool = Field(True, alias="SHOP_NOTICE_SCHEDULER_ENABLED")
+     shop_notice_scheduler_enabled: bool = Field(False, alias="SHOP_NOTICE_SCHEDULER_ENABLED")
      shop_notices_enabled: bool = Field(False, alias="SHOP_NOTICES_ENABLED")
      shop_notice_key: str = Field("", alias="SHOP_NOTICE_KEY", repr=False)
 diff --git a/app/services/shop_notice.py b/app/services/shop_notice.py
