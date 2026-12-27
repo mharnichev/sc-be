@@ -61,6 +61,8 @@ class CartQuoteRequest(Command):
 
 
 class CartCheckout(CartQuoteRequest):
+    # Only supplied after the seller confirms both receipt of cash and handover.
+    cash_received_and_handed_over_minor: int | None = Field(default=None, strict=True, gt=0)
     intent_id: UUID4
     currency: Literal["UAH"]
     quote_revision: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -152,7 +154,7 @@ class CheckoutItem(BaseModel):
     total_minor:int
 
 class Payment(BaseModel):
-    provider:Literal['monobank']='monobank'
+    provider:Literal['monobank','cash']='monobank'
     status:Literal['not_started','pending','processing','paid','failed','expired','reversed','unknown']
     invoice_id:str|None
     confirmed_at:datetime|None
@@ -161,7 +163,7 @@ class Payment(BaseModel):
     payment_url_expires_at: datetime | None = None
 
 class Receipt(BaseModel):
-    issuer:Literal['checkbox']='checkbox'
+    issuer:Literal['checkbox'] | None='checkbox'
     status:Literal['not_requested','pending','accepted','failed','requires_review']
     recorded_at:datetime|None
     pdf_url:str|None
@@ -247,6 +249,7 @@ class Capabilities(BaseModel):
     max_quantity:Literal[1]
     cart_limits: CartLimits
     can_search:bool
+    can_start_cash:bool = False
     can_start:bool
     can_view_admin_sales:bool
     automatic_reconciliation_enabled:bool

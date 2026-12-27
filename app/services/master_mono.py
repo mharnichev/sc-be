@@ -47,7 +47,7 @@ async def actor_order(session, actor, order_id, *, lock=False, manager=False, ch
         await sales_access.own_sale(session, actor, order)
     if order.channel != "backoffice_pos" or (not manager and order.created_by_user_id != actor.id):
         raise HTTPException(404, "Order not found")
-    if check_test and not order.simulation and gateway().test_only:
+    if check_test and not order.simulation and order.payment_method != "cash" and gateway().test_only:
         await direct.sales.require_test_database(session, "master_mono_test_unsafe")
     return actor, order
 

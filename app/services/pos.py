@@ -11,7 +11,7 @@ from app.core.config import settings
 from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.brand import Brand
-from app.models.order import Order,OrderItem,OrderStatus
+from app.models.order import Order,OrderItem,OrderStatus,OrderPayment,OrderHandover
 from app.models.fiscal import FiscalDocument
 from app.models.master_mono import MasterMonoCreateRequest, MasterMonoExpiredClosure
 from app.models.master_mono_refund import MasterMonoRefund
@@ -53,8 +53,9 @@ async def manager(session,actor):
 
 async def capabilities(session,actor):
     actor=await seller(session,actor)
+    cash = local_sales.permitted(actor, inventory=not await sales_access.restricted_master(session, actor))
     enabled=local_sales.live_available(session)
-    return dict(mode='mono_checkbox',currency='UAH',max_quantity=1,can_search=True,can_start=enabled,
+    return dict(mode='mono_checkbox',currency='UAH',max_quantity=1,can_search=True,can_start=enabled,can_start_cash=cash,
         cart_limits={'max_items': CART_MAX_ITEMS, 'max_quantity': CART_MAX_QUANTITY},
         can_view_admin_sales=actor.is_superuser,automatic_reconciliation_enabled=settings.mono_checkbox_auto_enabled,
         poll_after_ms=max(10000,settings.mono_checkbox_poll_seconds*1000),blocking_reasons=[] if enabled else ['master_mono_disabled'])
@@ -185,7 +186,7 @@ async def prepare_cart(session, actor, payload, prepare_key):
         prepared = await local_sales.prepare(
             session, actor,
             POSOrderCreate(items=[item.model_dump() for item in payload.items], promo_code=payload.promo_code),
-            prepare_key, commit=False, intent_scope="pos-quick-prepare", pos_promotion_id=payload.promotion_id,
+            prepare_key, commit=False, cash=payload.cash_received_and_handed_over_minor is not None, intent_scope="pos-quick-prepare", pos_promotion_id=payload.promotion_id,
         )
     except HTTPException as error:
         if payload.promo_code and error.status_code == 400:
@@ -205,6 +206,18 @@ async def prepare_cart(session, actor, payload, prepare_key):
         options = await shop_promotion_service.pos_promotion_options(session, list(products.values()), barbershop_pricing=master or "supplier")
         actual.available_promotions = [CartPromotion.model_validate(option) for option in options]
         fail("price_changed", current_quote=actual.model_dump(mode="json"))
+    if payload.cash_received_and_handed_over_minor is not None:
+        if payload.cash_received_and_handed_over_minor != minor(order.total_amount):
+            fail("cash_amount_mismatch")
+        now = datetime.now(UTC)
+        await local_sales.OrderService().update_status(session, order.id, OrderStatus.completed,
+            admin_user_id=actor.id, profile_handover=True, commit=False)
+        session.add(OrderPayment(order_id=order.id, amount_minor=minor(order.total_amount), method="cash",
+            source="pos_cash", evidence="Cash received in full", operator_id=actor.id, simulation=False, created_at=now))
+        session.add(OrderHandover(order_id=order.id, operator_id=actor.id, evidence="Goods handed over for cash",
+            simulation=False, created_at=now))
+        await session.flush()
+        return order
     # Reject unsupported fiscal lines before persisting an order and reservation.
     basket, _policy = master_mono.basket_for(order)
     try:
@@ -296,6 +309,28 @@ def checkout_status(order, mono, refund, *, expired_closed=False, quarantined=Fa
 
 
 async def project(session,order,root=None,*,history=False,actor=None,display=None):
+    metadata=root.product_snapshot if root else await capture_items(session,order)
+    snapshots={i['order_item_id']:i for i in metadata}
+    items=[]
+    for item in order.items:
+        snap=snapshots[item.id]
+        items.append({**{k:v for k,v in snap.items() if k!='order_item_id'},'quantity':item.quantity,
+            'unit_minor':minor(item.price),'total_minor':minor(item.total_price if item.total_price is not None else item.price*item.quantity)})
+    base = dict(checkout_id=root.id if root else None,intent_id=root.intent_id if root else None,
+        order_id=order.id,order_status=order.status.value,revision=order.revision,created_at=order.created_at,
+        employee=root.employee_snapshot if root else display or await employee(session,order.created_by_user_id),items=items,
+        amount_minor=minor(order.total_amount),subtotal_minor=minor(order.subtotal_amount),
+        discount_minor=minor(order.discount_amount),currency='UAH')
+    if order.cash_completed:
+        hand = order.handovers[0]
+        return jsonable_encoder(dict(**base, status="completed",
+            payment=dict(provider="cash", status="paid", invoice_id=None,
+                         confirmed_at=order.payments[0].created_at, qr_payload=None),
+            receipt=dict(issuer=None, status="not_requested", recorded_at=None, pdf_url=None),
+            handover=dict(status="handed_over", actor_user_id=hand.operator_id, handed_over_at=hand.created_at),
+            actions=dict(can_resume=False, can_refresh=False, can_handover=False,
+                         can_recover_invoice=False, can_start_new=not history),
+            invoice_recovery=None, poll_after_ms=0, blocking_reasons=[]))
     mono=master_mono.view(session,order)
     binding=order.__dict__.get('master_mono_binding');request=order.__dict__.get('master_mono_create_request')
     refund = await session.get(MasterMonoRefund, order.id) if binding else None
@@ -315,13 +350,6 @@ async def project(session,order,root=None,*,history=False,actor=None,display=Non
         captured = await master_mono.project_candidate_action(
             session, order, mono, owner=not history and actor.id == order.created_by_user_id,
         )
-    metadata=root.product_snapshot if root else await capture_items(session,order)
-    snapshots={i['order_item_id']:i for i in metadata}
-    items=[]
-    for item in order.items:
-        snap=snapshots[item.id]
-        items.append({**{k:v for k,v in snap.items() if k!='order_item_id'},'quantity':item.quantity,
-            'unit_minor':minor(item.price),'total_minor':minor(item.total_price if item.total_price is not None else item.price*item.quantity)})
     recovery = None
     if request and not captured and not binding and not order.simulation and actor and order.status in {OrderStatus.pending, OrderStatus.confirmed}:
         may_recover = actor.is_superuser or (
@@ -338,11 +366,7 @@ async def project(session,order,root=None,*,history=False,actor=None,display=Non
     if history:actions={key:False for key in actions}
     qr=mono.payment_url if not paid and payment_status=='pending' and mono.enabled else None
     hand=order.handovers[0] if order.handovers else None
-    return jsonable_encoder(dict(checkout_id=root.id if root else None,intent_id=root.intent_id if root else None,
-        order_id=order.id,order_status=order.status.value,revision=order.revision,created_at=order.created_at,
-        employee=root.employee_snapshot if root else display or await employee(session,order.created_by_user_id),items=items,
-        amount_minor=minor(order.total_amount),subtotal_minor=minor(order.subtotal_amount),
-        discount_minor=minor(order.discount_amount),currency='UAH',status=workflow,
+    return jsonable_encoder(dict(**base,status=workflow,
         payment=dict(provider='monobank',status=payment_status,invoice_id=binding.invoice_id if binding else None,
             confirmed_at=order.master_mono_payment.created_at if paid else None,qr_payload=None if history else qr,
             payment_url_source=mono.payment_url_source if qr and not history else None,
@@ -410,14 +434,15 @@ async def create(session,actor,payload,key):
         actor=await seller(session,actor)
         actor_snapshot=sales_access.snapshot_admin_actor(actor)
         scope=operation_key(key,f'pos-quick-create:{actor_id}')
-        body_hash=digest(payload.model_dump(mode='json'))
+        cash = isinstance(payload, CartCheckout) and payload.cash_received_and_handed_over_minor is not None
+        body_hash=digest(payload.model_dump(mode='json', exclude=set() if cash else {'cash_received_and_handed_over_minor'}))
         alias=await claim_intent(session,scope,body_hash)
         await session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f'pos:{actor_id}:{payload.intent_id}',0))))
         root=await session.scalar(select(POSCheckoutIntent).where(POSCheckoutIntent.actor_id==actor_id,POSCheckoutIntent.intent_id==str(payload.intent_id)))
         if root:
             if root.payload_hash!=body_hash:fail('idempotency_conflict')
         else:
-            if not local_sales.live_available(session):fail('master_mono_disabled')
+            if not cash and not local_sales.live_available(session):fail('master_mono_disabled')
             prepare_key = digest(['quick-pos-order', str(payload.intent_id)])
             if isinstance(payload, CartCheckout):
                 order = await prepare_cart(session, actor, payload, prepare_key)
@@ -448,7 +473,7 @@ async def create(session,actor,payload,key):
         await session.rollback();fail('idempotency_conflict')
     except Exception:
         await session.rollback();raise
-    result=await ensure_started(session,actor_snapshot,checkout_id,key)
+    result = await state(session, actor_snapshot, checkout_id) if cash else await ensure_started(session,actor_snapshot,checkout_id,key)
     result["_created"]=created
     return result
 

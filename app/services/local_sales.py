@@ -103,11 +103,17 @@ async def load(session, order_id, *, lock=False, relationships=None):
 
 async def prepare(
     session, actor, payload: POSOrderCreate, raw_key, *,
-    commit=True, expected_amount_minor=None, intent_scope="pos", pos_promotion_id=None,
+    commit=True, expected_amount_minor=None, intent_scope="pos", pos_promotion_id=None, cash=False,
 ):
     require_permission(actor)
     master = await sales_access.restricted_master(session, actor)
-    if master:
+    if cash:
+        if payload.simulation or commit or intent_scope != "pos-quick-prepare":
+            raise HTTPException(400, "Cash requires atomic POS checkout")
+        require_permission(actor, inventory=not master)
+        if master and not actor.can_accept_qr_payments:
+            raise HTTPException(403, "POS access required")
+    elif master:
         if not actor.can_accept_qr_payments:
             raise HTTPException(403, "Sales and QR payment permissions required")
         if payload.simulation:
@@ -118,6 +124,8 @@ async def prepare(
             from app.services.shop_sales import require_test_database
             await require_test_database(session, "master_mono_test_unsafe")
     intent_body = payload.model_dump(mode="json")
+    if cash:
+        intent_body["payment_method"] = "cash"
     if pos_promotion_id is not None:
         intent_body["pos_promotion_id"] = pos_promotion_id
     intent = await claim_intent(session, operation_key(raw_key, f"{intent_scope}:{actor.id}"), digest(intent_body))
@@ -128,7 +136,7 @@ async def prepare(
     # POS has its own validation contract: no customer identity or delivery required.
     checkout = OrderCreate.model_construct(customer_name=payload.customer_name or "Анонімний покупець",
         customer_phone=payload.customer_phone, promo_code=payload.promo_code, items=payload.items,
-        shipping_method="pickup")
+        shipping_method="pickup", payment_method="cash" if cash else None)
     order = await OrderService().create_order(
         session, checkout, pos=True, simulation=payload.simulation, commit=False,
         pos_promotion_id=pos_promotion_id, barbershop_pricing=master,
