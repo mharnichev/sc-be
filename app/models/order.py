@@ -218,7 +218,17 @@ class Order(TimestampMixin, Base):
             "reconciliation_required": True}
 
     @property
+    def cash_completed(self) -> bool:
+        return (self.channel == "backoffice_pos" and not self.simulation and self.payment_method == "cash"
+                and self.status == OrderStatus.completed and len(self.payments) == len(self.handovers) == 1
+                and not self.handovers[0].simulation and not self.payments[0].simulation
+                and self.payments[0].source == "pos_cash" and self.payments[0].method == "cash"
+                and self.payments[0].amount_minor == self.total_amount * 100)
+
+    @property
     def payment_status(self) -> str:
+        if self.cash_completed:
+            return "paid"
         from app.services.shop_sales import payment_projection
         projected = payment_projection(self)
         if projected:
@@ -247,6 +257,8 @@ class Order(TimestampMixin, Base):
     def fulfillment_status(self) -> str:
         if self.archived and (archive := self.owner_archive) and archive.facts.get("fulfillment_status"):
             return archive.facts["fulfillment_status"]
+        if self.cash_completed:
+            return "handed_over"
         from app.services.shop_sales import fulfillment_projection
         projected = fulfillment_projection(self)
         if projected:

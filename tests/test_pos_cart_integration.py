@@ -376,3 +376,31 @@ async def test_selected_automatic_promotion_removed_after_quote(client, database
     denied = await checkout(client, {**checkout_body(cart, response.json()), "promotion_id": promotion_id})
     assert denied.status_code == 409 and denied.json()["detail"]["code"] == "promotion_not_applicable"
     assert mock_provider["post_calls"] == 0
+
+
+@pytest.mark.parametrize("actor", [1, 2])
+async def test_pos_cash_atomic_without_provider(client, database, cart, actor, monkeypatch):
+    from app.services import master_mono
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "master_mono_enabled", False)
+    monkeypatch.setattr(master_mono, "gateway", lambda *a, **kw: pytest.fail("unexpected bank call"))
+    priced = await quote(client, cart, actor=actor)
+    body = checkout_body(cart, priced)
+    body["cash_received_and_handed_over_minor"] = 1
+    assert (await checkout(client, body, actor)).status_code == 409
+    body["cash_received_and_handed_over_minor"] = priced["amount_minor"]
+    a, b = await asyncio.gather(checkout(client, body, actor), checkout(client, body, actor))
+    assert sorted([a.status_code,b.status_code]) == [200,201], (a.text,b.text)
+    view = a.json()
+    assert view == b.json() and view["status"] == "completed"
+    assert view["payment"]["provider"] == "cash" and view["payment"]["status"] == "paid"
+    assert view["receipt"]["issuer"] is None and view["receipt"]["status"] == "not_requested"
+    assert view["handover"]["status"] == "handed_over" and view["actions"]["can_start_new"]
+    url = BASE + "/checkouts/by-intent/" + body["intent_id"]
+    assert (await client.get(url, headers=auth(actor))).json() == view
+    assert (await client.get(url, headers=auth(3))).status_code == 404
+    async with database() as session:
+        order = await session.get(Order, view["order_id"])
+        assert order.cash_completed and order.payment_status == "paid" and order.fulfillment_status == "handed_over"
+        product = await session.get(Product, cart[1]["product_id"])
+        assert (product.stock_quantity,product.reserved_quantity) == (2,0)
