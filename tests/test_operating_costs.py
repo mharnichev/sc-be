@@ -61,7 +61,8 @@ async def test_sms_response(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_expense_ledger(database):
+@pytest.mark.parametrize('external', [True, False])
+async def test_expense_ledger(database, external):
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
     from pathlib import Path
@@ -70,7 +71,8 @@ async def test_expense_ledger(database):
 
     def migrate(conn):
         # Exercise the fallback installation without a separate masters ledger.
-        conn.execute(text("ALTER TABLE master_reward_entries RENAME TO disabled_reward_entries"))
+        if not external:
+            conn.execute(text("ALTER TABLE master_reward_entries RENAME TO disabled_reward_entries"))
         with Operations.context(MigrationContext.configure(conn)):
             conn.execute(text("ALTER TABLE shop_balance_entries DROP COLUMN capital"))
             conn.execute(text("ALTER TABLE order_shipments DROP COLUMN sender_delivery_minor"))
@@ -101,11 +103,18 @@ async def test_expense_ledger(database):
         data = await read_source(session)
         assert data['rewards'][0]['reward_minor'] == 800
         result = await schedule(session, *month_range(day))
-        item = next(i for i in result['items'] if i['key'].startswith('reward/'))
-        assert item['amount'] == 800
+        assert result['external_rewards'] is external
         assert len(await journal(session)) == 2
-        command = PaidCost(key=item['key'], paid=day, day=day, amount=800)
-        await record_cost(command, admin, session)
+        command = PaidCost(key=f'reward/{order.id}', paid=day, day=day, amount=800)
+        if external:
+            assert not any(i['key'].startswith('reward/') for i in result['items'])
+            from app.models.master_rewards import RewardSettlement
+            session.add(RewardSettlement(master_id=await session.scalar(text("SELECT id FROM masters WHERE admin_user_id=2")),
+                        beneficiary_user_id=2, master_name='Test', total_minor=800, paid_at=now, created_at=now, created_by=2))
+            await session.commit()
+        else:
+            assert next(i for i in result['items'] if i['key'] == command.key)['amount'] == 800
+            await record_cost(command, admin, session)
         assert len(await journal(session)) == 3
         report = await product_sales(admin, session, Response(), None, 1, 25)
         assert report.owner_capital_minor == 20000

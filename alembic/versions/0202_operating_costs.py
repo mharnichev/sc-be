@@ -34,9 +34,9 @@ def upgrade():
         master_name varchar(255) NOT NULL, rate_bps integer NOT NULL)""")
     op.execute("""CREATE FUNCTION capture_balance_seller() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-          IF NOT NEW.simulation AND to_regclass('master_reward_entries') IS NULL THEN
+          IF NOT NEW.simulation THEN
             INSERT INTO balance_sellers
-            SELECT o.id,m.id,m.full_name,r.rate_bps
+            SELECT o.id,m.id,m.full_name,coalesce((SELECT rate_bps FROM master_reward_policy WHERE id=1), r.rate_bps)
             FROM orders o JOIN admin_users a ON a.id=o.created_by_user_id
             JOIN masters m ON m.admin_user_id=a.id CROSS JOIN balance_reward_rate r
             WHERE o.id=NEW.order_id AND o.channel='backoffice_pos' AND NOT o.simulation

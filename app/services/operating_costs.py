@@ -124,7 +124,10 @@ async def schedule(session, start, end):
             items.append(dict(key=f'np/{row.id}', label=f'Нова пошта · замовлення №{row.order_id}',
                               day=row.day, currency='UAH', amount=row.sender_delivery_minor, order_id=row.order_id))
     rewards = {}
-    for r in await local_rewards(session):
+    external = bool(await session.scalar(text("SELECT to_regclass('master_reward_entries') IS NOT NULL")))
+    # Estimated commissions affect product profit only. In the presence of the
+    # masters ledger only its recorded settlements can reduce cash.
+    for r in ([] if external else await local_rewards(session)):
         if r['needs_review'] or not r['reward_minor']:
             continue
         order_id = r['order_id']
@@ -135,4 +138,4 @@ async def schedule(session, start, end):
     paid = set(await session.scalars(text('SELECT source_key FROM balance_costs')))
     return dict(items=[item for item in items if item['key'] not in paid],
                 plans=[dict(p) for p in plans if not p['stopped_from']],
-                external_rewards=bool(await session.scalar(text("SELECT to_regclass('master_reward_entries') IS NOT NULL"))))
+                external_rewards=external)
