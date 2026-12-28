@@ -133,6 +133,11 @@ def test_authorization_and_cache(monkeypatch):
         return [SimpleNamespace(id=1, image_url="/shampoo.jpg", attributes_json={})]
     async def source(_):
         return fixture()
+    async def journal(_):
+        from datetime import date
+        return [SimpleNamespace(kind='expense', amount_minor=7500, entry_date=date.min),
+                SimpleNamespace(kind='income', amount_minor=7500, entry_date=date.min, review_reason='pending')]
+    monkeypatch.setattr(shop_balance, 'journal', journal)
     monkeypatch.setattr(shop_balance, 'read_source', source)
     app.dependency_overrides[shop_balance.get_current_admin_user] = lambda: user
     app.dependency_overrides[shop_balance.get_db_session] = lambda: SimpleNamespace(scalar=scalar, scalars=products)

@@ -49,7 +49,9 @@ WITH corrections AS (
     SELECT 1 FROM inventory_receipt_changes c WHERE c.movement_id=m.id
  )
 )
-SELECT p.id AS product_id, p.stock_quantity, p.reserved_quantity,
+SELECT p.id AS product_id, p.stock_quantity, p.reserved_quantity,p.name,
+       (100*coalesce(p.supplier_purchase_unit_cost,p.purchase_unit_cost))::bigint AS replacement_price,
+       p.supplier_purchase_unit_cost IS NULL AS fallback_price,
        (coalesce(p.shop_price,p.price)*100)::bigint AS retail,
        (100 * CASE WHEN p.purchase_cost_receipt_id IS NULL THEN p.purchase_unit_cost
                     ELSE p.opening_purchase_unit_cost END)::bigint AS opening_cost,
@@ -205,7 +207,9 @@ async def read_source(session):
     for key, sql in [('sales', SALES),
                      ('returns', RETURNS), ('restock', RESTOCK)]:
         data[key] = await query(sql)
-    stock, shipped = value_inventory(await query(VALUATION))
+    movements = await query(VALUATION)
+    stock, shipped = value_inventory(movements)
+    data['replenishment'] = replenish(movements, {s['item_id'] for s in data['sales']})
     data['stock'] = [stock]
     for movement in data['restock']:
         if movement['item_id'] in shipped:
@@ -223,6 +227,8 @@ async def read_source(session):
         data[key] = await query(sql) if exists else []
     if await session.scalar(text("SELECT to_regclass('master_mono_refunds') IS NOT NULL")):
         data['returns'].extend(await query(MASTER_RETURNS))
+    known = {r['item_id'] for r in data['rewards']}
+    data['rewards'].extend(r for r in await local_rewards(session) if r['item_id'] not in known)
     return data
 
 
@@ -237,3 +243,55 @@ async def attach_product_images(session, report: Report) -> None:
     photos = {product.id: next(iter(product_image_urls(product)), None) for product in products}
     for row in report.products:
         row.display_image_url = photos.get(row.product_id)
+
+
+async def local_rewards(session):
+    """Use the rate and seller frozen at handover. Round once per discounted order."""
+    from app.services.product_sales.report import allocate, KYIV
+    from app.services.balance_events import MOVEMENTS
+    if not await session.scalar(text("SELECT to_regclass('balance_sellers') IS NOT NULL")):
+        return []
+    query = """
+        SELECT s.*,seller.master_name,seller.master_id,seller.rate_bps,
+               b.refunds, EXISTS (SELECT FROM inventory_movements mv
+                   WHERE mv.order_id=s.order_id AND mv.movement_type='customer_return') AS restocked
+        FROM (""" + SALES + """) s
+        JOIN balance_sellers seller USING (order_id)
+        JOIN (""" + MOVEMENTS + """) b ON b.payment_id=s.payment_id
+        ORDER BY s.order_id,s.item_id
+    """
+    held = set()
+    if await session.scalar(text("SELECT to_regclass('master_mono_refunds') IS NOT NULL")):
+        held.update(await session.scalars(text("SELECT order_id FROM master_mono_refunds")))
+    result = []
+    for order, group in groupby(await session.execute(text(query)), key=lambda r: r.order_id):
+        rows = list(group)
+        row = rows[0]
+        lines = [r.line_minor for r in rows]
+        total = (row.amount_minor * row.rate_bps + 5000) // 10000
+        if not sum(lines):
+            continue
+        for line, amount in zip(rows, allocate(total, lines)):
+            result.append(dict(item_id=line.item_id, order_id=order, reward_minor=amount,
+                               rate_bps=row.rate_bps, master_id=row.master_id, master_name=row.master_name,
+                               avatar_url=None, day=row.sold_at.astimezone(KYIV).date(),
+                               needs_review=bool(row.refunds or row.restocked or order in held)))
+    return result
+
+
+def replenish(movements, sold_items):
+    """Restore sold units, consuming later receipts and physical returns per SKU."""
+    result = []
+    for product_id, group in groupby(movements, key=lambda r: r['product_id']):
+        missing = 0
+        for row in group:
+            if row['kind'] == 'shipment' and row['item_id'] in sold_items:
+                missing -= row['delta']
+            elif row['kind'] == 'receipt' or (row['kind'] == 'customer_return' and row['item_id'] in sold_items):
+                missing = max(0, missing - row['delta'])
+        if missing:
+            price = row['replacement_price']
+            result.append(dict(product_id=product_id, name=row['name'], units=missing,
+                               amount_minor=price * missing if price else None,
+                               estimate=row['fallback_price']))
+    return result

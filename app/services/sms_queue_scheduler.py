@@ -2,6 +2,7 @@
 import asyncio
 import logging
 from asyncio import TaskGroup, timeout
+from datetime import UTC, datetime
 
 from app.core.config import settings
 from app.core.job_metrics import job_iteration, job_metrics_enabled, observe_queue, record_poll
@@ -23,6 +24,7 @@ async def run_sms_queue_worker() -> None:
     queue = SmsQueueService()
     loop = asyncio.get_running_loop()
     next_projection_check = 0.0
+    next_balance = 0.0
     next_sample = 0.0
     sample = None
     # Cancellation drains the separate sample session before the worker exits.
@@ -35,6 +37,10 @@ async def run_sms_queue_worker() -> None:
                     # Only the recovery scan touches terminal history. Keep OTP,
                     # expiration and lease checks at the configured polling rate.
                     now = loop.time()
+                    if now >= next_balance and settings.sms_provider == "smsclub" and settings.sms_club_token:
+                        next_balance = now + 900
+                        await queue.enqueue("balance", {}, priority=0,
+                                            idempotency_key=f"account-snapshot:{int(datetime.now(UTC).timestamp()) // 900}")
                     check_projections = now >= next_projection_check
                     has_work = await queue.has_due_work(check_projections=check_projections)
                     record_poll(has_work)

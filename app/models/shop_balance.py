@@ -15,6 +15,7 @@ class ShopBalanceEntry(Base):
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    capital: Mapped[bool] = mapped_column(default=False, server_default="false")
     receipt_id: Mapped[int | None] = mapped_column(ForeignKey("inventory_receipts.id", ondelete="RESTRICT"), unique=True)
     kind: Mapped[str] = mapped_column(String(7))
     description: Mapped[str] = mapped_column(String(1000))

@@ -54,7 +54,17 @@ class Stock(BaseModel):
     missing_cost_units: int
 
 
+class Replacement(BaseModel):
+    product_id: int
+    name: str
+    units: int
+    amount_minor: int | None
+    estimate: bool
+
+
 class Report(BaseModel):
+    owner_capital_minor: int = 0
+    replenishment: list[Replacement] = []
     journal_balance_minor: int | None = None
     as_of: datetime
     total: Amounts
@@ -289,7 +299,7 @@ def build_report(data, month=None, page=1, limit=25):
         taxes = sum(months[m]['taxes_minor'] for m in required)
     else:
         issues.add('Загальні витрати та податки не звірені за весь період')
-    return Report(as_of=now, stock=data['stock'][0], channels=channels, total=total,
+    return Report(as_of=now, replenishment=data.get("replenishment", []), stock=data['stock'][0], channels=channels, total=total,
                   products=products[(page-1)*limit:page*limit], product_count=len(products),
                   overhead_minor=overhead, taxes_minor=taxes, issues=sorted(issues),
                   net_profit_minor=subtract(total['contribution_minor'], overhead, taxes))

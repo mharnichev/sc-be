@@ -41,7 +41,7 @@ async def prepare():
         await shop_notice.enrol(session,o,"uk")
         await session.commit()
         assert await shop_delivery.tick(session,"sms")
-    print("PASS normal 0200 created receipt + queued synthetic v4 job")
+    print("PASS normal 0202 created receipt + queued synthetic v4 job")
     await engine.dispose()
 
 
@@ -55,7 +55,7 @@ async def snapshot():
 async def verify():
     before = await snapshot()
     assert len(before["sms_queue_jobs"]) == 1 and before["sms_queue_jobs"][0]["status"] == "queued"
-    assert before["alembic_version"] == [{"version_num":"0200_receipt_expenses"}]
+    assert before["alembic_version"] == [{"version_num":"0202_operating_costs"}]
     assert settings.sms_provider == "smsclub"
     assert not settings.sms_queue_worker_enabled and not settings.sms_delivery_status_scheduler_enabled
     names = {n for n,_ in configured_schedulers()}
@@ -82,7 +82,7 @@ async def verify():
             result=await c.request(method,path,headers=h,json={"reason":"Synthetic receipt"})
             assert result.status_code==503 and result.json()["detail"]["code"]=="receipt_writes_paused",(path,result.status_code)
     assert before==await snapshot()
-    print("PASS recovery 0200 exact head, health, auth, 3 GET, 8 writes denied, SMS scheduler and inline dispatch stopped, unchanged rows")
+    print("PASS recovery 0202 exact head, health, auth, 3 GET, 8 writes denied, SMS scheduler and inline dispatch stopped, unchanged rows")
     await engine.dispose()
 
 
@@ -102,7 +102,7 @@ if mode=="prepare":
     asyncio.run(prepare())
 elif mode=="previous":
     assert readiness()==1
-    print("PASS 413ad3218 refused on 0200")
+    print("PASS 413ad3218 refused on 0202")
 elif mode=="verify":
     assert readiness()==0
     asyncio.run(verify())

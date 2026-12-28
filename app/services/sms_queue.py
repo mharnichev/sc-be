@@ -142,13 +142,13 @@ class SmsQueueService:
                       context: dict | SmsRequestContext | None = None,
                       idempotency_key: str | None = None, expires_at: datetime | None = None,
                       external_session=None) -> SmsQueueJob:
-        if operation not in {"send", "status"}:
+        if operation not in {"send", "status", "balance"}:
             raise ValueError("Unsupported SMSClub queue operation")
         allowed_payload = {"phone", "message", "src_addr", "lifetime"} if operation == "send" else {"id_sms"}
-        if set(payload) - allowed_payload:
+        if (operation == "balance" and (payload or not idempotency_key)) or set(payload) - allowed_payload:
             raise ValueError("Unsupported SMSClub payload fields")
         numbers = payload.get("phone", []) if operation == "send" else payload.get("id_sms", [])
-        if not isinstance(numbers, list) or not 1 <= len(numbers) <= 100:
+        if operation != "balance" and (not isinstance(numbers, list) or not 1 <= len(numbers) <= 100):
             raise ValueError("SMSClub operations require between 1 and 100 recipients or message IDs")
         if operation == "send" and len(numbers) != 1:
             # Business delivery is one durable recipient, allowing independent
@@ -672,6 +672,8 @@ class SmsQueueService:
                     job.accepted_at = now
                     if job.context_json.get('shop_delivery_id') is not None:
                         job.result_json = {}
+                elif job.operation == "balance":
+                    job.accepted_at = now
                 else:
                     statuses = (result or {}).get("success_request", {}).get("info", {})
                     if isinstance(statuses, dict) and statuses:

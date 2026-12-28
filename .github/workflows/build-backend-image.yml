@@ -339,14 +339,14 @@ jobs:
           '
           test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE_TAG")" = "$GITHUB_SHA"
 
-      - name: Verify separate recovery image on isolated schema 0200
+      - name: Verify separate recovery image on isolated schema 0202
         run: |
           set -euo pipefail
-          recovery="$IMAGE_REPOSITORY:recovery-0200-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          recovery="$IMAGE_REPOSITORY:recovery-0202-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           stage=$(mktemp -d)
           git archive HEAD | tar -x -C "$stage"
           (cd "$stage" && git apply --whitespace=error .github/scripts/recovery-only.patch)
-          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "io.soulcuts.mode=recovery-0200" -t "$recovery" "$stage"
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "io.soulcuts.mode=recovery-0202" -t "$recovery" "$stage"
           db=$(docker run --pull never --rm -d --network none -e POSTGRES_PASSWORD=localtest -e POSTGRES_DB=notice_test "$TEST_POSTGRES_IMAGE")
           trap 'docker rm -fv "$db" >/dev/null' EXIT
           timeout 60 docker exec "$db" sh -c 'until pg_isready -h 127.0.0.1 -U postgres -d notice_test; do sleep 1; done'
