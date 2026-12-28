@@ -1,25 +1,31 @@
 """Run separately with python -m app.services.product_sales.mono."""
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime
 
 from sqlalchemy import text
 
-from app.services.product_sales.source import SALES
+from app.services.balance_events import PAYMENTS
 
 CANDIDATES = """
-SELECT DISTINCT s.payment_id, s.binding, s.channel, s.amount_minor,
-       coalesce(m.proof,e.proof)->>'merchant_id' AS merchant,
-       coalesce(m.proof,e.proof)->>'invoice_id' AS invoice,
-       coalesce(m.proof,e.proof)->>'created_at' AS issued
-FROM (""" + SALES + """) s
-LEFT JOIN master_mono_payments m ON m.payment_id=s.payment_id
-LEFT JOIN shop_payment_evidence e ON e.payment_id=s.payment_id
-WHERE coalesce(m.proof,e.proof)->>'authority'='provider'
- AND coalesce(m.proof,e.proof)->>'transport'='https'
- AND coalesce(m.proof,e.proof)->>'currency'='UAH'
- AND coalesce(m.proof,e.proof)->>'status'='success'
-ORDER BY s.payment_id
+SELECT s.payment_id, s.binding, s.channel, s.amount_minor,
+       s.proof->>'merchant_id' AS merchant, s.proof->>'invoice_id' AS invoice,
+       s.proof->>'created_at' AS issued
+FROM (""" + PAYMENTS + """) s
+WHERE s.proof->>'authority'='provider'
+ AND s.proof->>'transport'='https'
+ AND s.proof->>'currency'='UAH'
+ AND s.proof->>'status'='success'
+"""
+BATCH = """
+INSERT INTO balance_bank_attempts (payment_id)
+SELECT s.payment_id FROM (""" + CANDIDATES + """) s
+LEFT JOIN balance_bank_attempts a USING (payment_id)
+WHERE a.attempted_at IS NULL OR a.attempted_at < now() - interval '6 hours'
+ORDER BY a.attempted_at NULLS FIRST, s.payment_id DESC LIMIT 40
+ON CONFLICT (payment_id) DO UPDATE SET attempted_at=now()
+RETURNING payment_id
 """
 UPSERT = """
 INSERT INTO product_sales_bank (payment_id, binding, fee_minor, refunds, checked_at)
@@ -69,11 +75,19 @@ def reconcile(row, status, statement):
                 refunds=refunds, checked_at=datetime.now(UTC))
 
 
-async def collect(session, pause=2):
+async def collect(session, pause=2, *, scheduled=False):
     from app.services import master_mono, shop_payments
     from app.services.monobank_provider import MonobankError
 
-    candidates = (await session.execute(text(CANDIDATES))).mappings().all()
+    if scheduled:
+        ids = list(await session.scalars(text(BATCH)))
+        await session.commit()
+        if not ids:
+            return [], 0
+        query = text(CANDIDATES + " AND s.payment_id = ANY(:ids)")
+        candidates = (await session.execute(query, {"ids": ids})).mappings().all()
+    else:
+        candidates = (await session.execute(text(CANDIDATES))).mappings().all()
     # Release the database connection while waiting for the bank.
     await session.rollback()
     observations, failures = [], 0
@@ -111,13 +125,30 @@ async def collect(session, pause=2):
     return observations, failures
 
 
-async def main():
+async def sync_bank(*, scheduled=False):
     from app.core.database import AsyncSessionLocal
     async with AsyncSessionLocal() as session:
-        rows, failures = await collect(session)
+        rows, failures = await collect(session, scheduled=scheduled)
         for row in rows:
             await session.execute(text(UPSERT), {**row, 'refunds': json.dumps(row['refunds'])})
         await session.commit()
+    return rows, failures
+
+
+async def run_balance_scheduler():
+    logger = logging.getLogger(__name__)
+    while True:
+        try:
+            _, failures = await sync_bank(scheduled=True)
+            if failures:
+                logger.warning("Unreconciled balance payments: %d", failures)
+        except Exception:
+            logger.exception("Balance bank reconciliation failed")
+        await asyncio.sleep(300)
+
+
+async def main():
+    rows, failures = await sync_bank()
     print(f'Checked {len(rows)}, unresolved {failures}')
     if failures:
         raise SystemExit(1)

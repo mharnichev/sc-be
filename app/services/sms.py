@@ -177,6 +177,15 @@ class SmsService:
             if not isinstance(response_data, dict):
                 raise SmsTransportError(503, "Unexpected SMS provider response", code="malformed_response",
                                         ambiguous=job.operation == "send", retryable=job.operation == "status")
+            if job.operation == "balance":
+                from decimal import Decimal, ROUND_HALF_UP
+                info = response_data["success_request"]["info"]
+                if isinstance(info, list) and len(info) == 1:
+                    info = info[0]
+                value = Decimal(str(info["money"]))
+                if info["currency"] != "UAH" or not value.is_finite() or abs(value) > 9999999999:
+                    raise ValueError("Invalid SMS account balance")
+                return {"balance_minor": int((value * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))}
             if job.operation == "send":
                 message_id = self._validate_smsclub_response(response_data, job.payload["phone"][0])
                 return {"success_request": {"info": {message_id: self._smsclub_phone(job.payload["phone"][0])}}}

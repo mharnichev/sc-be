@@ -4,6 +4,7 @@ import hashlib
 import logging
 import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -52,6 +53,20 @@ class Observation:
     number: str
     raw_status: str
     event_at: datetime | None = None
+    sender_delivery_minor: int | None = None
+
+
+def sender_cost(row):
+    # Tracking reports freight in DocumentCost. AnnouncedPrice is the declared value.
+    if row.get("PayerType") != "Sender":
+        return None
+    try:
+        amount = Decimal(str(row.get("DocumentCost") or row.get("CostOnSite"))) * 100
+        if amount.is_finite() and 0 < amount <= 2_147_483_647 and amount == int(amount):
+            return int(amount)
+    except InvalidOperation:
+        pass
+    return None
 
 
 def aware(value):
@@ -111,7 +126,7 @@ class NovaPoshtaTracking:
             code = str(code)
             if not re.fullmatch(r'[0-9]{1,16}', code):
                 raise TrackingError('invalid_response')
-            observations[number] = Observation(number, code, event_time(row))
+            observations[number] = Observation(number, code, event_time(row), sender_cost(row))
         if set(observations) != set(numbers):
             raise TrackingError('invalid_response')
         return observations
@@ -149,6 +164,7 @@ async def apply_observation(session, shipment, observation, now):
         # Keep the watermark independently of undated observations. Their event
         # journal date remains unknown rather than borrowing an earlier date.
         undated_repeat = incoming_time is None and observation.raw_status == shipment.raw_status and status == current
+        shipment.sender_delivery_minor = observation.sender_delivery_minor
         shipment.raw_status = observation.raw_status
         shipment.tracking_status = status
         shipment.provider_event_at = incoming_time or previous_time

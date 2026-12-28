@@ -80,6 +80,10 @@ def configured_schedulers():
         schedulers.append(("nova-poshta-tracking-scheduler", run_np_tracking_scheduler))
     if getattr(settings, "nova_poshta_directory_enabled", False) and getattr(settings, "nova_poshta_api_key", None):
         schedulers.append(("nova-poshta-directory-scheduler", run_nova_poshta_directory_scheduler))
+    if ((getattr(settings, "master_monobank_token", None) and settings.master_monobank_live_transport_enabled)
+            or (getattr(settings, "shop_monobank_token", None) and settings.shop_monobank_live_transport_enabled)):
+        from app.services.product_sales.mono import run_balance_scheduler
+        schedulers.append(("balance-bank-reconciliation", run_balance_scheduler))
     if getattr(settings, "mono_checkbox_auto_enabled", False):
         schedulers.append(("mono-checkbox-payment-receipt-scheduler", run_mono_checkbox_scheduler))
     if getattr(settings, "checkout_reminder_scheduler_enabled", False):
