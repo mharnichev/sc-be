@@ -234,3 +234,34 @@ def test_public_and_admin_order_responses_expose_receipt_snapshots():
         "items": [{**raw["items"][0], "product_image_url": None, "product_variant": None}]})
     assert historical.callback_requested is None
     assert historical.items[0].product_image_url is None
+
+
+@pytest.mark.anyio
+async def test_backoffice_list_includes_preview_but_customer_summary_stays_minimal(monkeypatch):
+    from app.schemas.order import OrderSummaryResponse
+
+    row = order()
+    row.created_by_user_id = 12
+    row.customer_name = "Test"
+    row.customer_email = row.customer_phone = None
+    row.updated_at = row.created_at
+    row.items[0].quantity_from_stock = 2
+    row.items[0].quantity_to_order = row.items[0].quantity_received_for_order = 0
+    row.items[0].procurement_status = "not_required"
+
+    async def read_page(session, *, stmt, page, page_size):
+        return [row], 1
+
+    async def current_actor(session, actor):
+        return actor
+
+    monkeypatch.setattr(orders.sales_access, "current_admin_actor", current_actor)
+    monkeypatch.setattr(orders.repo, "list", read_page)
+    result = await orders.list_orders(
+        pagination=SimpleNamespace(page=1, page_size=20), search=None,
+        current_admin=SimpleNamespace(is_superuser=True), session=Session([]),
+    )
+    assert result.items[0].created_by_user_id == 12
+    assert result.items[0].items[0].product_name == "Pomade"
+    summary = OrderSummaryResponse.model_validate(row).model_dump()
+    assert "items" not in summary and "created_by_user_id" not in summary

@@ -361,6 +361,12 @@ class OrderSummaryResponse(OrderProjections):
     updated_at: datetime
 
 
+class BackofficeOrderSummaryResponse(OrderSummaryResponse):
+    # Reuse the authorized list's loaded snapshots for product previews.
+    items: list[BackofficeOrderItemResponse]
+    created_by_user_id: int | None = None
+
+
 class CustomerOrderItemResponse(ORMModel):
     id: int
     product_id: int
