@@ -7,7 +7,7 @@ from fastapi.responses import HTMLResponse
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, raiseload, selectinload
 
 from app.core.database import get_db_session
 from app.core.config import settings
@@ -22,6 +22,7 @@ from app.dependencies.common import PaginationDep
 from app.models.admin_user import AdminUser
 from app.models.order import Order, OrderItem, OrderStatus, PreliminaryDocument
 from app.models.product import Product
+from app.models.shipment import Shipment
 from app.models.customer import Customer
 from app.repositories.base import BaseRepository
 from app.schemas.common import PaginatedResponse
@@ -38,7 +39,7 @@ from app.schemas.order import (
     PreliminaryDocumentCreate,
     document_response,
     OrderStatusUpdate,
-    OrderSummaryResponse,
+    BackofficeOrderSummaryResponse,
     OrderCancellationCommand,
     OrderCancellationState,
 )
@@ -60,6 +61,24 @@ service = OrderService()
 tracking_rate_limiter = SlidingWindowRateLimiter()
 
 
+# Only join facts with a unique order_id. Keep collections batched so that
+# pagination is applied to orders and status projections see all their facts.
+_ORDER_LIST_OPTIONS = (
+    # Lists project shipment summaries. Event histories belong to detail views.
+    selectinload(Order.shipments).options(
+        raiseload(Shipment.events),
+        raiseload(Shipment.tracking_events),
+        joinedload(Shipment.shop_np_return_case),
+        joinedload(Shipment.shop_carrier_return_case),
+    ),
+    joinedload(Order.shop_payment_confirmation),
+    joinedload(Order.shop_payment_intent),
+    joinedload(Order.shop_fulfillment_fact),
+    joinedload(Order.shop_completion),
+    joinedload(Order.shop_checkbox_binding),
+)
+
+
 @public_router.get("/me", response_model=PaginatedResponse[CustomerOrderResponse])
 async def list_my_orders(
     page: int = Query(default=1, ge=1),
@@ -69,9 +88,10 @@ async def list_my_orders(
 ) -> PaginatedResponse[CustomerOrderResponse]:
     base = select(Order).where(Order.customer_id == current_customer.id)
     total = await session.scalar(select(func.count()).select_from(base.subquery())) or 0
+    # Keep the English display name, but use the stored order image.
     stmt = base.options(
-        selectinload(Order.items).selectinload(OrderItem.product).selectinload(Product.images),
-        selectinload(Order.items).selectinload(OrderItem.product).selectinload(Product.image_variants),
+        *_ORDER_LIST_OPTIONS,
+        selectinload(Order.items).joinedload(OrderItem.product).load_only(Product.name_en),
     ).order_by(Order.created_at.desc(), Order.id.desc())
     stmt = stmt.offset((page - 1) * page_size).limit(page_size)
     orders = (await session.execute(stmt)).scalars().all()
@@ -175,15 +195,15 @@ async def require_order_access(
     raise HTTPException(403, "Order operations permission required")
 
 
-@backoffice_router.get("", response_model=PaginatedResponse[OrderSummaryResponse])
+@backoffice_router.get("", response_model=PaginatedResponse[BackofficeOrderSummaryResponse])
 async def list_orders(
     pagination: PaginationDep,
     archive: Literal["active", "archived", "all"] = "all",
     search: str | None = Query(default=None, max_length=120),
     current_admin: AdminUser = Depends(get_current_admin_user),
     session: AsyncSession = Depends(get_db_session),
-) -> PaginatedResponse[OrderSummaryResponse]:
-    stmt = select(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc(), Order.id.desc())
+) -> PaginatedResponse[BackofficeOrderSummaryResponse]:
+    stmt = select(Order).options(*_ORDER_LIST_OPTIONS, selectinload(Order.items)).order_by(Order.created_at.desc(), Order.id.desc())
     if archive == "active":
         stmt = stmt.where(Order.status != OrderStatus.cancelled)
     elif archive == "archived":
@@ -198,11 +218,11 @@ async def list_orders(
         stmt = stmt.where(Order.created_by_user_id == current_admin.id,
             Order.channel == "backoffice_pos")
     items, total = await repo.list(session, stmt=stmt, page=pagination.page, page_size=pagination.page_size)
-    return PaginatedResponse[OrderSummaryResponse](
+    return PaginatedResponse[BackofficeOrderSummaryResponse](
         total=total,
         page=pagination.page,
         page_size=pagination.page_size,
-        items=[OrderSummaryResponse.model_validate(item) for item in items],
+        items=[BackofficeOrderSummaryResponse.model_validate(item) for item in items],
     )
 
 
