@@ -1,8 +1,19 @@
-# Internal master rewards API v1 (manual only)
+# Internal master rewards API v1 (automatic POS accrual, manual payouts)
 
 Base: `/api/v1/backoffice/master-rewards`. All responses private/no-store. No
-provider calls, notifications, automatic accrual, historical backfill or money
-movement. Base commit: 6a9742726c9e0e505cf2d5775cae2d736daa0eb7.
+provider calls, notifications, historical backfill or money movement.
+
+## POS handover
+New cash checkouts and verified live Mono handovers record pending rewards
+in the handover transaction. The seller is the active master linked to the
+non-superuser who created the POS sale. A saved checkout must still match
+that master. An unassigned seller, a missing or zero policy, a zero reward
+or a simulated transaction produces no automatic entry. The reporting
+estimate from balance_reward_rate is never used for a payable reward.
+Each new entry has an auto_entry audit record. No settlement is created.
+Select pending entries for one beneficiary and confirm a completed manual
+payment through the existing settlement endpoints. Shop orders and previous
+sales remain eligible for explicit manual assignment subject to validation.
 
 ## Authorization and privacy
 Management requires a currently active `is_superuser`. Master reads require an
@@ -21,11 +32,11 @@ using the existing fiscal net_lines rule; remainder ties sort by order_item_id.
 Allocated line bases sum exactly to order total.
 Reward = ROUND_HALF_UP(base_minor * rate_bps / 10000), once for the whole line.
 Every entry covers the whole existing order item, unique across all masters.
-Admin explicitly selects master; order creator is not overwritten.
+Manual entries require an explicit master. The original seller is preserved.
 Sale must already be completed + verified paid + handed over, non-simulation and
-non-test authority, from POS mono or canonical Shop completion. No financial
+non-test authority, from cash POS, POS Mono or canonical Shop completion. No financial
 operation is executed to qualify it. Known returns/reversals block admission.
-Rate snapshot is taken at manual accrual, not sale creation. Past sales require
+The rate is frozen at handover or explicit manual accrual. Past sales require
 an explicit individual admin command; there is no automatic historical job.
 
 ## Wire contract

@@ -404,3 +404,38 @@ async def test_pos_cash_atomic_without_provider(client, database, cart, actor, m
         assert order.cash_completed and order.payment_status == "paid" and order.fulfillment_status == "handed_over"
         product = await session.get(Product, cart[1]["product_id"])
         assert (product.stock_quantity,product.reserved_quantity) == (2,0)
+
+
+@pytest.mark.parametrize('actor,rate', [(2, 750), (2, 0), (2, None), (1, 750), (6, 750)])
+async def test_cash_rewards_only_for_linked_master_with_rate(client, database, cart, actor, rate):
+    from app.models.master_rewards import RewardPolicy, RewardEntry, RewardSettlement
+    from app.services import master_rewards
+    from app.schemas.master_rewards import SettlementPreview
+
+    async with database() as session:
+        policy = await session.get(RewardPolicy, 1)
+        policy.rate_bps = rate
+        if actor == 6:
+            session.add(AdminUser(id=actor, email='cashier-only@example.test', hashed_password='unused',
+                is_active=True, is_superuser=False, can_post_inventory=True,
+                can_record_sales=True, can_accept_qr_payments=True))
+        await session.commit()
+    priced = await quote(client, cart, actor=actor, promo_code='CART25')
+    body = checkout_body(cart, priced, promo_code='CART25')
+    body['cash_received_and_handed_over_minor'] = priced['amount_minor']
+    responses = await asyncio.gather(checkout(client, body, actor), checkout(client, body, actor))
+    assert sorted(r.status_code for r in responses) == [200, 201]
+    async with database() as session:
+        rows = (await session.scalars(select(RewardEntry))).all()
+        assert not await session.scalar(select(RewardSettlement.id))
+        if actor != 2 or not rate:
+            assert not rows
+            return
+        assert sorted((r.base_minor, r.reward_minor) for r in rows) == [(4500, 338), (19800, 1485)]
+        assert all(r.beneficiary_user_id == actor for r in rows)
+        assert (await master_rewards.candidates(session, rows[0].order_id))['items'] == []
+        chosen = rows[0]
+        preview, _ = await master_rewards.preview_settlement(session, SettlementPreview(
+            master_id=chosen.master_id, expected_total_minor=chosen.reward_minor,
+            entries=[{'id': chosen.id, 'expected_revision': chosen.revision}]))
+        assert preview['entry_ids'] == [chosen.id]

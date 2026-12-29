@@ -458,6 +458,9 @@ async def create(session,actor,payload,key):
                 payload_hash=body_hash,kind='quick',employee_snapshot=await employee(session,actor_id),
                 product_snapshot=await capture_items(session,order),created_at=datetime.now(UTC))
             session.add(root);await session.flush()
+            if cash:
+                from app.services.master_rewards import accrue_pos_handover
+                await accrue_pos_handover(session, await local_sales.load(session, order.id))
         if alias.order_id is not None and alias.order_id!=root.order_id:fail('idempotency_conflict')
         alias.order_id=root.order_id;alias.response_json={'pos_checkout_id':root.id}
         checkout_id=root.id
