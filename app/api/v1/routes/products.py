@@ -15,6 +15,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     UploadFile,
     status,
 )
@@ -107,6 +108,7 @@ from app.services.catalog_attribute_query import (
     load_filterable_attribute_dimensions,
     product_attribute_selection_clause,
 )
+from app.services.merchant_feed import merchant_xml, offer_availability, public_gtin
 from app.services.product import ProductService
 from app.services.product_images import product_image_service
 from app.services.product_search import product_listing_search_clause, product_search_clause
@@ -296,11 +298,21 @@ async def search_products(
     )
 
 
-def _public_gtin(barcode: str | None) -> str | None:
-    if not barcode or len(barcode) not in (8, 12, 13, 14) or not barcode.isascii() or not barcode.isdecimal():
-        return None
-    checksum = sum(int(digit) * (3 if index % 2 == 0 else 1) for index, digit in enumerate(reversed(barcode[:-1])))
-    return barcode if (-checksum) % 10 == int(barcode[-1]) else None
+@public_router.get("/google-merchant.xml", response_class=Response)
+async def google_merchant_feed(session: AsyncSession = Depends(get_db_session)) -> Response:
+    visibility = await CatalogVisibility.load(session)
+    stmt = _active_product_stmt(visibility).where(Product.is_indexable.is_(True)).order_by(Product.id)
+    products = list((await session.scalars(stmt)).all())
+    prices = await shop_promotion_service.price_catalog(
+        session,
+        ((p.id, p.category_id, p.brand_id, p.effective_shop_price) for p in products),
+        category_parents=visibility.category_parents(),
+    )
+    return Response(
+        merchant_xml(products, prices, visibility, settings.public_site_url),
+        media_type="application/xml",
+        headers={"Cache-Control": "public, max-age=300", "X-Robots-Tag": "noindex"},
+    )
 
 
 async def _public_product_detail(
@@ -390,15 +402,12 @@ async def _public_product_detail(
     for variant in variant_products:
         if variant.public_state_updated_at is not None:
             dates.append(variant.public_state_updated_at)
-    availability: Literal["InStock", "OutOfStock", "BackOrder"] = "OutOfStock"
-    if response.is_available_for_purchase:
-        availability = "InStock" if product.available_quantity > 0 else "BackOrder"
     return ShopProductDetailResponse(
         **response.model_dump(exclude={"content_updated_at", "category_tree"}),
         category_tree=category_tree,
         content_updated_at=max(dates, default=None),
-        offer_availability=availability,
-        gtin=_public_gtin(product.barcode),
+        offer_availability=offer_availability(product, response.is_available_for_purchase),
+        gtin=public_gtin(product.barcode),
         image_alts=product_image_alts(product),
         volume_variant_cards=[
             build_shop_product_card(item, visibility=visibility, stats=stats, pricing=prices[item.id])
