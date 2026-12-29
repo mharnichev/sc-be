@@ -671,6 +671,7 @@ async def production_pos_sale(database,checkout_dependencies,mock_provider,monke
     mock_provider.update(status='success',checks=[receipt()])
     accepted=await invoke(database,master_mono.refresh,order_id,MasterMonoCommand(expected_revision=started.revision),str(uuid4()))
     async with database() as session:
+        assert not await session.scalar(select(RewardEntry.id).where(RewardEntry.order_id == order_id))
         result=await local_sales.command(session,await session.get(AdminUser,2),order_id,
             OrderHandoverCreate(expected_revision=accepted.revision,evidence='synthetic POS handover'),str(uuid4()),handover=True)
         binding=await session.scalar(select(MasterMonoBinding).where(MasterMonoBinding.order_id==order_id))
@@ -709,3 +710,27 @@ async def test_production_pos_manual_admission_no_provider_io_and_provenance_rej
         assert (await service.listing(session,await session.get(AdminUser,2),own=True))['items']==[]
         assert (await service.listing(session,await session.get(AdminUser,3),own=True))['items'][0]['id']==entry['id']
     assert len(state['calls'])==count
+
+
+@pytest.fixture
+async def configured_rewards(database):
+    return await command(database, 'policy', PolicyCommand(expected_revision=0, rate_bps=750, reason='POS test'))
+
+
+async def test_pos_auto_accrues_once_at_handover_then_requires_manual_settlement(
+        database, configured_rewards, production_pos_sale):
+    (order_id, item_id, _), state = production_pos_sale
+    count = len(state['calls'])
+    async with database() as session:
+        order = await service.load_order(session, order_id)
+        await service.accrue_pos_handover(session, order)
+        assert (await service.candidates(session, order_id))['items'] == []
+        row, = (await session.scalars(select(RewardEntry))).all()
+        assert row.order_item_id == item_id and row.beneficiary_user_id == 2
+        assert row.reward_minor == 750 and row.sold_at == order.handovers[0].created_at
+        assert await session.scalar(select(func.count()).select_from(RewardAudit).where(RewardAudit.operation == 'auto_entry')) == 1
+        entry = await service.entry_view(session, row)
+        assert entry['status'] == 'pending' and entry['settlement_id'] is None
+    result = await command(database, 'settlement', close_payload(entry))
+    assert result['total_minor'] == 750 and result['entry_ids'] == [entry['id']]
+    assert len(state['calls']) == count

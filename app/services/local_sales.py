@@ -235,6 +235,9 @@ async def command(session, actor, order_id, payload, raw_key, *, handover=False)
         order.revision += 1
     await session.flush()
     order = await load(session, order_id)
+    if handover and mono_live:
+        from app.services.master_rewards import accrue_pos_handover
+        await accrue_pos_handover(session, order)
     result = await response(order, session, actor)
     intent.order_id, intent.response_json = order.id, result.model_dump(mode="json")
     await session.commit()

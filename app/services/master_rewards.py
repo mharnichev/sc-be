@@ -1,4 +1,4 @@
-"""Manual, private bookkeeping. No provider calls, jobs or sale mutation."""
+"""Private POS accrual and manual settlement. No provider calls, jobs or sale mutation."""
 import hashlib
 import json
 import re
@@ -19,6 +19,8 @@ from app.models.admin_user import AdminUser
 from app.models.booking import Master
 from app.models.fiscal import ReturnRecord
 from app.models.master_rewards import RewardPolicy, RewardEntry, RewardSettlement, RewardAllocation, RewardAudit, RewardOperation
+from app.models.master_mono_refund import MasterMonoRefund
+from app.models.pos import POSCheckoutIntent
 from app.models.order import Order, OrderItem, OrderStatus
 from app.models.product import Product
 from app.services.catalog_assembly import product_image_urls
@@ -66,10 +68,10 @@ def net_item_bases(order):
     return net_lines({'items': items, 'additional_discount_minor': gross-total, 'amount_minor': total})
 
 
-def audit(session, actor, operation, reason, facts):
+def audit(session, actor_id, operation, reason, facts):
     if not reason.strip():
         fail('invalid_command', 422)
-    session.add(RewardAudit(actor_id=actor.id, operation=operation, reason=reason.strip(), facts=facts, created_at=datetime.now(UTC)))
+    session.add(RewardAudit(actor_id=actor_id, operation=operation, reason=reason.strip(), facts=facts, created_at=datetime.now(UTC)))
 
 
 async def policy(session):
@@ -103,8 +105,15 @@ async def qualify(session, order):
         fail('sale_not_eligible')
     if order.channel == 'backoffice_pos':
         binding = order.__dict__.get('master_mono_binding')
-        if (not binding or binding.authority != 'provider' or binding.transport != 'https'
+        if order.cash_completed:
+            if (binding or order.__dict__.get('master_mono_create_request')
+                    or order.payments[0].operator_id != order.created_by_user_id
+                    or order.handovers[0].operator_id != order.created_by_user_id):
+                fail('sale_not_eligible')
+        elif (not binding or binding.authority != 'provider' or binding.transport != 'https'
                 or not master_mono.canonical_payment(order) or not master_mono.accepted_receipt(order)):
+            fail('sale_not_eligible')
+        if await session.scalar(select(MasterMonoRefund.order_id).where(MasterMonoRefund.order_id == order.id)):
             fail('sale_not_eligible')
     elif order.channel == 'shop':
         completion = shop_sales.canonical_completion(order)
@@ -119,6 +128,56 @@ async def qualify(session, order):
         fail('sale_not_eligible')
     net_item_bases(order)
     return order.handovers[0]
+
+
+def make_entry(order, item, handover, master, row, base, actor_id):
+    return RewardEntry(order_id=order.id, order_item_id=item.id, handover_id=handover.id,
+        master_id=master.id, beneficiary_user_id=master.admin_user_id, master_name=master.full_name,
+        product_id=item.product_id, product_name=item.product_name or 'Товар', quantity=item.quantity,
+        base_minor=base, rate_bps=row.rate_bps, reward_minor=reward(base, row.rate_bps),
+        policy_revision=row.revision, sold_at=handover.created_at, created_at=datetime.now(UTC),
+        created_by=actor_id, needs_review=False, revision=1)
+
+
+async def accrue_pos_handover(session, order):
+    """Called only by the transaction creating a real handover, with the order locked."""
+    if order.channel != 'backoffice_pos' or order.simulation or not order.created_by_user_id:
+        return
+    row = await session.scalar(select(RewardPolicy).where(RewardPolicy.id == 1)
+        .with_for_update(read=True).execution_options(populate_existing=True))
+    if not row or not row.rate_bps:
+        return
+    seller = order.created_by_user_id
+    master = await session.scalar(select(Master).join(AdminUser, Master.admin_user_id == AdminUser.id)
+        .where(AdminUser.id == seller, AdminUser.is_active, ~AdminUser.is_superuser, Master.is_active)
+        .with_for_update(read=True).execution_options(populate_existing=True))
+    if not master:
+        return
+    # A reassigned account must not redirect an earlier checkout to another master.
+    checkout = await session.scalar(select(POSCheckoutIntent).where(POSCheckoutIntent.order_id == order.id))
+    if checkout and (checkout.actor_id != seller or checkout.employee_snapshot.get('master_id') != master.id):
+        return
+    try:
+        handover = await qualify(session, order)
+    except HTTPException as exc:
+        if exc.detail != {'code': 'sale_not_eligible'}:
+            raise
+        return
+    existing = set(await session.scalars(select(RewardEntry.order_item_id).where(RewardEntry.order_id == order.id)))
+    bases = net_item_bases(order)
+    for item in order.items:
+        base = bases[item.id]
+        if item.id in existing or base <= 0:
+            continue
+        entry = make_entry(order, item, handover, master, row, base, handover.operator_id)
+        if entry.reward_minor == 0:
+            continue
+        session.add(entry)
+        audit(session, handover.operator_id, 'auto_entry', 'POS payment and handover confirmed', {
+            'order_id': order.id, 'order_item_id': item.id, 'handover_id': handover.id,
+            'master_id': master.id, 'policy_revision': row.revision, 'reward_minor': entry.reward_minor,
+        })
+    await session.flush()
 
 
 async def candidates(session, order_id):
@@ -221,7 +280,7 @@ async def command(session, actor, operation, payload, raw_key, *, entry_id=None)
             row.rate_bps = payload.rate_bps
             await session.flush()
             response = await policy(session)
-            audit(session, actor, operation, payload.reason, response)
+            audit(session, actor.id, operation, payload.reason, response)
         elif operation == 'entry':
             row = await session.scalar(select(RewardPolicy).where(RewardPolicy.id == 1).with_for_update(read=True).execution_options(populate_existing=True))
             if row.revision != payload.expected_policy_revision:
@@ -244,16 +303,11 @@ async def command(session, actor, operation, payload, raw_key, *, entry_id=None)
             base = net_item_bases(order)[item.id]
             if base <= 0:
                 fail('sale_not_eligible')
-            entry = RewardEntry(order_id=order.id, order_item_id=item.id, handover_id=handover.id,
-                master_id=master.id, beneficiary_user_id=beneficiary.id, master_name=master.full_name,
-                product_id=item.product_id, product_name=item.product_name or 'Товар', quantity=item.quantity,
-                base_minor=base, rate_bps=row.rate_bps, reward_minor=reward(base, row.rate_bps),
-                policy_revision=row.revision, sold_at=handover.created_at, created_at=datetime.now(UTC),
-                created_by=actor.id, needs_review=False, revision=1)
+            entry = make_entry(order, item, handover, master, row, base, actor.id)
             session.add(entry)
             await session.flush()
             response = await entry_view(session, entry)
-            audit(session, actor, operation, payload.reason, response)
+            audit(session, actor.id, operation, payload.reason, response)
         elif operation == 'review':
             row = await session.scalar(select(RewardEntry).where(RewardEntry.id == entry_id).with_for_update().execution_options(populate_existing=True))
             if not row:
@@ -264,7 +318,7 @@ async def command(session, actor, operation, payload, raw_key, *, entry_id=None)
             row.revision += 1
             await session.flush()
             response = await entry_view(session, row)
-            audit(session, actor, operation, payload.reason, response)
+            audit(session, actor.id, operation, payload.reason, response)
         elif operation == 'settlement':
             preview, rows = await preview_settlement(session, payload, lock=True)
             if preview['total_minor'] <= 0:
@@ -280,7 +334,7 @@ async def command(session, actor, operation, payload, raw_key, *, entry_id=None)
             session.add_all([RewardAllocation(settlement_id=settlement.id, entry_id=i.id) for i in rows])
             await session.flush()
             response = await settlement_view(session, settlement)
-            audit(session, actor, operation, payload.reason, response)
+            audit(session, actor.id, operation, payload.reason, response)
         else:
             fail('invalid_command', 422)
         response = jsonable_encoder(response)
