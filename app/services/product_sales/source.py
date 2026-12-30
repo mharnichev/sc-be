@@ -68,6 +68,32 @@ ORDER BY p.id,m.id
 """
 
 
+def purchase_basis(movements):
+    """Use corrected receipt quantities. Never count a draft, opening stock or price list."""
+    amount = 0
+    estimates = {}
+    for product_id, group in groupby(movements, key=lambda row: row['product_id']):
+        units = 0
+        prices = set()
+        for row in group:
+            delta = row['delta']
+            if row['kind'] == 'receipt' and delta > 0:
+                price = row['receipt_cost']
+                if price is None:
+                    return {'amount': None, 'estimates': {}}
+                amount += price * delta
+                units += delta
+                prices.add(price)
+            elif delta < 0:
+                # Estimate only when one documented price covers this withdrawal.
+                if row['kind'] == 'shipment' and units >= -delta and len(prices) == 1:
+                    estimates[row['item_id']] = (-delta, next(iter(prices)))
+                units = max(0, units + delta)
+                if not units:
+                    prices.clear()
+    return {'amount': amount, 'estimates': estimates}
+
+
 def proportional(value, take, units):
     """Allocate integer kopecks, leaving any remainder in stock."""
     return (value * take * 2 + units) // (units * 2)
@@ -209,6 +235,7 @@ async def read_source(session):
         data[key] = await query(sql)
     movements = await query(VALUATION)
     stock, shipped = value_inventory(movements)
+    data['purchases'] = purchase_basis(movements)
     data['replenishment'] = replenish(movements, {s['item_id'] for s in data['sales']})
     data['stock'] = [stock]
     for movement in data['restock']:

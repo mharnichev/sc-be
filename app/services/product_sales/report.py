@@ -63,6 +63,9 @@ class Replacement(BaseModel):
 
 
 class Report(BaseModel):
+    purchased_minor: int | None = None
+    recovered_minor: int | None = None
+    recovered_estimated: bool = False
     owner_capital_minor: int = 0
     replenishment: list[Replacement] = []
     journal_balance_minor: int | None = None
@@ -191,6 +194,9 @@ def build_report(data, month=None, page=1, limit=25):
     for movement in data['restock']:
         restocked[movement['item_id']].append(movement)
 
+    purchases = data.get('purchases', {})
+    recovered = 0
+    estimated = False
     groups = defaultdict(list)
     issues = set()
     for order_id, group in groupby(data['sales'], key=lambda row: row['order_id']):
@@ -203,6 +209,8 @@ def build_report(data, month=None, page=1, limit=25):
         fee, cancellations, problem = payment(first, bank, now)
         fees = allocate(fee, list(bases.values())) if fee is not None else [None]*len(rows)
         refunds, mismatch = refund_events(rows, returns[order_id], cancellations, bases)
+        if refunds[None] or mismatch:
+            recovered = None
         if refunds[None]:
             amounts = [a for at, a, _ in refunds[None] if included(at)]
             if amounts:
@@ -214,6 +222,25 @@ def build_report(data, month=None, page=1, limit=25):
                     issues={'Потрібен розподіл повернення за товарами'}))
         for row, item_fee in zip(rows, fees):
             key = row['item_id']
+            # Lifetime capital recovery is independent of the sales filter and stock returns.
+            if recovered is not None:
+                paid = bases[key] - sum(a for _, a, _ in refunds[key])
+                if paid < 0 or (paid and (problem or item_fee is None)):
+                    recovered = None
+                elif paid:
+                    qty = row['quantity']
+                    returned = sum(q or 0 for _, _, q in refunds[key])
+                    cost = costs.get(key, {}).get('cost_minor')
+                    estimate = purchases.get('estimates', {}).get(key)
+                    if cost is None and estimate and estimate[0] == qty:
+                        cost = qty * estimate[1]
+                        estimated = True
+                    if (cost is None or returned > qty or any(q is None for _, _, q in refunds[key])
+                            or (returned and item_fee)):
+                        recovered = None
+                    else:
+                        basis = (cost * (qty - returned) + qty // 2) // qty
+                        recovered += min(basis, max(0, paid - item_fee))
             events = [(a, q) for at, a, q in refunds[key] if included(at)]
             restocks = [m for m in restocked[key] if included(m['created_at'])]
             back = sum(m['quantity'] for m in restocks)
@@ -299,7 +326,9 @@ def build_report(data, month=None, page=1, limit=25):
         taxes = sum(months[m]['taxes_minor'] for m in required)
     else:
         issues.add('Загальні витрати та податки не звірені за весь період')
-    return Report(as_of=now, replenishment=data.get("replenishment", []), stock=data['stock'][0], channels=channels, total=total,
+    return Report(purchased_minor=purchases.get('amount'), recovered_minor=recovered,
+                  recovered_estimated=estimated and recovered is not None,
+                  as_of=now, replenishment=data.get("replenishment", []), stock=data['stock'][0], channels=channels, total=total,
                   products=products[(page-1)*limit:page*limit], product_count=len(products),
                   overhead_minor=overhead, taxes_minor=taxes, issues=sorted(issues),
                   net_profit_minor=subtract(total['contribution_minor'], overhead, taxes))
