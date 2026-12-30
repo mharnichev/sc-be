@@ -225,3 +225,33 @@ def test_average_cost_tracks_opening_stock_shipments_returns_and_rounding():
     stock, shipped = value_inventory(rows)
     assert stock['cost_minor'] is None
     assert 8 not in shipped
+
+
+def test_receipt_capital_is_separate_from_cash_and_profit():
+    from app.services.product_sales.source import purchase_basis
+    d = fixture()
+    d['costs'] = []
+    d['purchases'] = purchase_basis([
+        dict(product_id=1, kind='receipt', delta=1, receipt_cost=34300),
+        dict(product_id=1, kind='shipment', delta=-1, item_id=1),
+        dict(product_id=2, kind='receipt', delta=0, receipt_cost=65100),
+        dict(product_id=3, kind='receipt', delta=1, receipt_cost=55000),
+        dict(product_id=3, kind='shipment', delta=-1, item_id=2),
+    ])
+    d['sales'].append(dict(sale(), order_id=2, item_id=2, product_id=3, method='cash',
+                           payment_id=2, amount_minor=122900, line_minor=122900))
+    r = build_report(d, '2026-10')
+    assert r.purchased_minor == r.recovered_minor == 89300
+    assert r.recovered_estimated and r.total.gross_minor == 0
+    assert build_report(d).total.cost_minor is None
+    d['bank'][0]['refunds'] = [dict(at=AT, amount=86900)]
+    assert build_report(d).recovered_minor == 55000
+    d['purchases']['estimates'].clear()
+    assert build_report(d).recovered_minor is None
+
+
+def test_capital_recovery_cannot_exceed_net_payment():
+    d = fixture()
+    d['costs'][0]['cost_minor'] = 90000
+    result = build_report(d)
+    assert result.recovered_minor == 85770 and not result.recovered_estimated
