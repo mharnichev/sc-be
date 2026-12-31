@@ -89,3 +89,11 @@ diff --git a/app/services/sms_queue.py b/app/services/sms_queue.py
          job = None
          recovered = []
          async with self.session_factory() as session:
+diff --git a/app/api/v1/routes/pos.py b/app/api/v1/routes/pos.py
+--- a/app/api/v1/routes/pos.py
++++ b/app/api/v1/routes/pos.py
+@@ -132,3 +132,3 @@
+ async def cancel_sale(order_id: int, payload: ManualCancel, key: str = Header(alias="Idempotency-Key"),
+                       actor=Depends(get_current_admin_user), session: AsyncSession = Depends(get_db_session)):
+-    return await pos.manual_cancel(session, actor, order_id, payload, key)
++    raise HTTPException(503, detail={"code": "pos_manual_cancel_paused"})

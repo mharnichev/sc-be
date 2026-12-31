@@ -9,7 +9,7 @@ from app.core.database import get_db_session
 from app.core import error_reporting
 from app.dependencies.auth import get_current_admin_user
 from app.schemas.common import PaginatedResponse
-from app.schemas.pos import CartCheckout, CartQuote, CartQuoteRequest, MySalesScope, MySalesSort
+from app.schemas.pos import ManualCancel, CartCheckout, CartQuote, CartQuoteRequest, MySalesScope, MySalesSort
 from app.schemas.pos import CreateCheckout,AdoptCheckout,RevisionCommand,CheckoutView,ProductOffer,SaleSummary,SaleDetail,Capabilities,OrderStatus
 from app.services import pos
 
@@ -126,3 +126,9 @@ async def sales(q:str=Query(default='',max_length=120),employee_user_id:int|None
 @router.get('/sales/{order_id}',response_model=SaleDetail)
 async def detail(order_id:int,actor=Depends(get_current_admin_user),session:AsyncSession=Depends(get_db_session)):
     return await pos.sale_detail(session,actor,order_id)
+
+
+@router.post("/sales/{order_id}/cancel")
+async def cancel_sale(order_id: int, payload: ManualCancel, key: str = Header(alias="Idempotency-Key"),
+                      actor=Depends(get_current_admin_user), session: AsyncSession = Depends(get_db_session)):
+    return await pos.manual_cancel(session, actor, order_id, payload, key)

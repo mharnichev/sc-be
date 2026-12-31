@@ -61,6 +61,8 @@ def mock_provider(monkeypatch):
                 return httpx.Response(state["create_error"], json={})
             return httpx.Response(200, json={"invoiceId":state["invoice_id"],"pageUrl":state.get("page_url", "https://pay.mbnk.biz/"+state["invoice_id"])})
         assert request.method == "GET"
+        if request.url.path == "/api/merchant/statement":
+            return httpx.Response(state.get("statement_status", 200), json={"list": state.get("statement", [])})
         if request.url.path == "/api/merchant/details":
             return httpx.Response(200, json={"merchantId":profile["merchant_id"]})
         if request.url.path == "/api/merchant/invoice/fiscal-checks":

@@ -377,6 +377,9 @@ async def test_sale_detail_expired_close_requires_superuser_and_fresh_command(cl
     provider_calls = list(mock_provider["calls"])
     assert (await client.post(close_url, headers=headers, json=body)).json() == closed.json()
     closed_detail = (await client.get(detail_url, headers=auth(1))).json()
+    assert closed_detail["stock_outcome"] == "reserve_released"
+    assert closed_detail["operations"][0]["actor"]["user_id"] == 1
+    assert not closed_detail["manual_cancel_reason"]
     assert closed_detail["can_check_expired_close"] is False and closed_detail["order_status"] == "cancelled"
     assert mock_provider["calls"] == provider_calls
 
@@ -390,6 +393,7 @@ async def test_sale_detail_hides_expired_close_without_eligible_candidate(client
     calls = list(mock_provider["calls"])
     detail = await client.get(f'{BASE}/sales/{made.json()["order_id"]}', headers=auth(1))
     assert detail.status_code == 200 and detail.json()["can_check_expired_close"] is False
+    assert not detail.json()["can_manual_cancel"]
     assert mock_provider["calls"] == calls
 
 
@@ -615,3 +619,59 @@ async def test_valid_upc_search_prefers_exact_stored_form(client, database, prod
         result = await client.get(BASE + "/products", headers=auth(actor), params={"q": scanned, "page_size": 1})
         assert result.json()["total"] == 2
         assert result.json()["items"][0]["barcode"] == scanned
+
+
+async def test_manual_cancel_unknown_sale(client, product, database, mock_provider):
+    mock_provider["create_error"] = 500
+    made = await client.post(BASE + "/checkouts", headers=auth(**{"Idempotency-Key": str(uuid4())}),
+        json=payload(product).model_copy(update={"expected_amount_minor": 19900}).model_dump(mode="json"))
+    assert made.status_code == 201, made.text
+    order_id = made.json()["order_id"]
+    url = f"{BASE}/sales/{order_id}"
+    assert not (await client.get(url, headers=auth(1))).json()["can_manual_cancel"]
+    # Age only the synthetic dispatch in this disposable database.
+    async with database() as session:
+        await session.execute(text("ALTER TABLE master_mono_create_requests DISABLE TRIGGER immutable_master_dispatch"))
+        await session.execute(text("UPDATE master_mono_create_requests SET created_at=now()-interval '53 days' WHERE order_id=:id"), {"id": order_id})
+        await session.execute(text("ALTER TABLE master_mono_create_requests ENABLE TRIGGER immutable_master_dispatch"))
+        await session.commit()
+    detail = (await client.get(url, headers=auth(1))).json()
+    assert detail["can_manual_cancel"], detail
+    headers = auth(1, **{"Idempotency-Key": str(uuid4())})
+    body = dict(expected_revision=detail["revision"], reason="Тестовий продаж", reconciled=True)
+
+    async def cancel(h=headers, **changes):
+        return await client.post(url + "/cancel", headers=h, json={**body, **changes})
+
+    assert (await cancel(auth(2, **{"Idempotency-Key": str(uuid4())}))).status_code == 403
+    assert (await cancel(reason="   ")).status_code == 422
+    assert (await cancel(reconciled=False)).status_code == 422
+    assert (await cancel(expected_revision=detail["revision"]+1)).status_code == 409
+    mock_provider["statement_status"] = 503
+    assert (await cancel()).status_code == 503
+    mock_provider.update(statement_status=200, statement=[dict(reference=mock_provider["reference"], invoiceId="existing")])
+    assert (await cancel()).json()["detail"]["code"] == "pos_invoice_found"
+    async with database() as session:
+        row = await session.get(Product, product.id)
+        stock = row.stock_quantity
+        assert row.reserved_quantity == 1
+    mock_provider["statement"] = []
+    first, replay = await asyncio.gather(cancel(), cancel())
+    assert first.status_code == 200, first.text
+    assert replay.json() == first.json()
+    assert (await cancel(auth(1, **{"Idempotency-Key": str(uuid4())}))).status_code == 409
+    after = (await client.get(url, headers=auth(1))).json()
+    assert after["order_status"] == "cancelled" and not after["can_manual_cancel"]
+    assert after["manual_cancel_reason"] == body["reason"]
+    assert after["stock_outcome"] == "reserve_released" and not after["refunded"]
+    [operation] = after["operations"]
+    assert operation["kind"] == "cancelled" and operation["actor"]["user_id"] == 1
+    assert operation["reason"] == body["reason"] and datetime.fromisoformat(operation["at"])
+    [summary] = (await client.get(BASE + "/sales", headers=auth(1))).json()["items"]
+    assert summary["stock_outcome"] == "reserve_released" and not summary["refunded"]
+    assert "operations" not in summary and "manual_cancel_reason" not in summary
+    async with database() as session:
+        row = await session.get(Product, product.id)
+        assert row.reserved_quantity == 0 and row.stock_quantity == stock
+        assert (await session.execute(text("SELECT actor_id, reason FROM pos_manual_cancellations WHERE order_id=:id"),
+                                      {"id": order_id})).one() == (1, body["reason"])
