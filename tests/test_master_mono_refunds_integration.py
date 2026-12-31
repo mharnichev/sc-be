@@ -99,6 +99,13 @@ async def test_parallel_refund_lost_ack_late_receipt_and_once_only_stock(databas
             InventoryMovement.order_id == order_id, InventoryMovement.movement_type == MovementType.customer_return,
         ))).all()
         assert len(rows) == 1 and rows[0].on_hand_delta == 1
+        stock = (await pos.stock_outcomes(session, [order_id]))[order_id]
+        assert pos.stock_label(stock) == "goods_returned"
+        operations, reason = await pos.sale_operations(session, await local_sales.load(session, order_id), stock)
+        assert reason is None
+        assert [op["kind"] for op in operations] == ["refunded", "goods_returned"]
+        assert operations[0]["external"] is False and operations[0]["at"] == datetime.fromisoformat(bank["cancellations"][0]["modifiedDate"])
+        assert all(op["actor"]["user_id"] == 1 and op["reason"] == command.reason for op in operations)
 
 
 async def test_external_refund_before_handover_releases_reserve(database, checkout_dependencies, bank):
@@ -116,6 +123,11 @@ async def test_external_refund_before_handover_releases_reserve(database, checko
     async with database() as session:
         product = await session.get(Product, product_id)
         assert (product.stock_quantity, product.reserved_quantity) == (5, 0)
+        stock = (await pos.stock_outcomes(session, [order_id]))[order_id]
+        assert pos.stock_label(stock) == "reserve_released"
+        operations, _ = await pos.sale_operations(session, await local_sales.load(session, order_id), stock)
+        assert [op["kind"] for op in operations] == ["refunded", "cancelled"]
+        assert operations[0]["external"]
         order = await local_sales.load(session, order_id)
         assert order.status == OrderStatus.cancelled
         checkout = await pos.project(session, order)

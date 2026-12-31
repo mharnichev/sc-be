@@ -120,6 +120,18 @@ class AdoptCheckout(Command):
 class RevisionCommand(Command):
     expected_revision:int=Field(ge=1,strict=True)
 
+class ManualCancel(RevisionCommand):
+    reason: str = Field(max_length=500, strict=True)
+    reconciled: bool = Field(strict=True)
+
+    @field_validator("reason")
+    @classmethod
+    def require_reason(cls, value):
+        if len(value.strip()) < 3 or "\x00" in value:
+            raise ValueError("Explain the cancellation")
+        return value.strip()
+
+
 class ProductOffer(BaseModel):
     id:int
     name:str
@@ -215,7 +227,20 @@ class CheckoutView(BaseModel):
     poll_after_ms:int
     blocking_reasons:list[str]
 
+StockOutcome = Literal["reserve_released", "goods_returned"]
+
+
+class SaleOperation(BaseModel):
+    kind: Literal["cancelled", "refunded", "goods_returned"]
+    at: datetime
+    actor: Employee | None
+    reason: str | None
+    external: bool = False
+
+
 class SaleSummary(BaseModel):
+    stock_outcome: StockOutcome | None = None
+    refunded: bool = False
     order_id:int
     checkout_id:str|None
     intent_id:str|None
@@ -232,6 +257,11 @@ class SaleSummary(BaseModel):
     source:Literal['quick_pos','existing_mono_pos']
 
 class SaleDetail(CheckoutView):
+    stock_outcome: StockOutcome | None = None
+    refunded: bool = False
+    operations: list[SaleOperation] = Field(default_factory=list)
+    can_manual_cancel: bool = False
+    manual_cancel_reason: str | None = None
     can_check_expired_close: bool = False
     payment_status:str
     receipt_status:str

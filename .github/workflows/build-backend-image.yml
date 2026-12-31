@@ -339,14 +339,25 @@ jobs:
           '
           test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE_TAG")" = "$GITHUB_SHA"
 
-      - name: Verify separate recovery image on isolated schema 0202
+      - name: Checkout previous 0202 source for schema refusal proof
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: cab00dc5f0fdd5e4d209cbfd879c4784730bd785
+          persist-credentials: false
+          path: previous-0202
+
+      - name: Verify separate recovery image on isolated schema 0203
         run: |
           set -euo pipefail
-          recovery="$IMAGE_REPOSITORY:recovery-0202-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          recovery="$IMAGE_REPOSITORY:recovery-0203-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          previous="previous-0202:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          test "$(git -C previous-0202 rev-parse HEAD)" = cab00dc5f0fdd5e4d209cbfd879c4784730bd785
+          docker build --platform linux/amd64 -t "$previous" previous-0202
           stage=$(mktemp -d)
           git archive HEAD | tar -x -C "$stage"
-          (cd "$stage" && git apply --whitespace=error .github/scripts/recovery-only.patch)
-          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "io.soulcuts.mode=recovery-0202" -t "$recovery" "$stage"
+          (cd "$stage" && git apply --check --whitespace=error .github/scripts/recovery-only.patch &&
+            git apply --whitespace=error .github/scripts/recovery-only.patch)
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "io.soulcuts.mode=recovery-0203" -t "$recovery" "$stage"
           db=$(docker run --pull never --rm -d --network none -e POSTGRES_PASSWORD=localtest -e POSTGRES_DB=notice_test "$TEST_POSTGRES_IMAGE")
           trap 'docker rm -fv "$db" >/dev/null' EXIT
           timeout 60 docker exec "$db" sh -c 'until pg_isready -h 127.0.0.1 -U postgres -d notice_test; do sleep 1; done'
@@ -358,8 +369,26 @@ jobs:
               -e DATABASE_URL=postgresql+asyncpg://postgres:localtest@127.0.0.1:5432/notice_test \
               "$1" python - "$2" < .github/scripts/verify-recovery.py
           }
+          proof "$IMAGE_TAG" baseline
+          proof "$previous" compatible
           proof "$IMAGE_TAG" prepare
+          proof "$previous" previous
+          docker exec "$db" pg_dump -U postgres -Fc notice_test > "$stage/notice.dump"
+          docker exec "$db" createdb -U postgres restored_test
+          docker exec -i "$db" pg_restore --exit-on-error -U postgres -d restored_test < "$stage/notice.dump"
+          docker exec "$db" psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c 'ALTER DATABASE notice_test RENAME TO original_test' \
+            -c 'ALTER DATABASE restored_test RENAME TO notice_test'
+          ledger() {
+            docker exec "$db" psql -XAt -U postgres -d "$1" -v ON_ERROR_STOP=1 -c \
+              'SELECT to_jsonb(c) FROM pos_manual_cancellations c ORDER BY order_id;
+               SELECT to_jsonb(m) FROM inventory_movements m ORDER BY id;'
+          }
+          ledger original_test > "$stage/original-ledger"
+          test -s "$stage/original-ledger"
           proof "$recovery" verify
+          ledger notice_test > "$stage/recovered-ledger"
+          cmp "$stage/original-ledger" "$stage/recovered-ledger"
           echo "RECOVERY_IMAGE=$recovery" >> "$GITHUB_ENV"
 
       - name: Login to own registry

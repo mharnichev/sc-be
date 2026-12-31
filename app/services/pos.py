@@ -4,7 +4,7 @@ from uuid import UUID,uuid4
 from zoneinfo import ZoneInfo
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import Text,case,exists,func,or_,select
+from sqlalchemy import text,Text,case,exists,func,or_,select
 from sqlalchemy.orm import selectinload
 from sqlalchemy.exc import IntegrityError
 from app.core.config import settings
@@ -13,6 +13,7 @@ from app.models.booking import Master
 from app.models.brand import Brand
 from app.models.order import Order,OrderItem,OrderStatus,OrderPayment,OrderHandover
 from app.models.fiscal import FiscalDocument
+from app.models.inventory import InventoryMovement, MovementType
 from app.models.master_mono import MasterMonoCreateRequest, MasterMonoExpiredClosure
 from app.models.master_mono_refund import MasterMonoRefund
 from app.models.pos import POSCheckoutIntent
@@ -366,6 +367,8 @@ async def project(session,order,root=None,*,history=False,actor=None,display=Non
     if history:actions={key:False for key in actions}
     qr=mono.payment_url if not paid and payment_status=='pending' and mono.enabled else None
     hand=order.handovers[0] if order.handovers else None
+    if history:
+        base["refunded"] = bool(refund and refund.bank_proof)
     return jsonable_encoder(dict(**base,status=workflow,
         payment=dict(provider='monobank',status=payment_status,invoice_id=binding.invoice_id if binding else None,
             confirmed_at=order.master_mono_payment.created_at if paid else None,qr_payload=None if history else qr,
@@ -646,6 +649,56 @@ async def my_sales(session, actor, *, scope: MySalesScope = "all", sort: MySales
     return await sales_page(session, stmt, page=page, page_size=page_size, sort=sort, own=True)
 
 
+async def stock_outcomes(session, order_ids):
+    """Group per-item ledger entries into one POS stock operation per sale."""
+    movement = InventoryMovement
+    rows = await session.execute(select(
+        movement.order_id, movement.movement_type, movement.performed_by_user_id,
+        func.max(movement.created_at).label("at"),
+    ).where(movement.order_id.in_(order_ids), or_(
+        (movement.movement_type == MovementType.reservation_release)
+        & (movement.reserved_delta < 0) & (movement.on_hand_delta == 0),
+        (movement.movement_type == MovementType.customer_return)
+        & (movement.on_hand_delta > 0) & (movement.reserved_delta == 0),
+    )).group_by(movement.order_id, movement.movement_type, movement.performed_by_user_id))
+    return {row.order_id: row for row in rows}
+
+
+def stock_label(row):
+    if not row:
+        return None
+    return "goods_returned" if row.movement_type == MovementType.customer_return else "reserve_released"
+
+
+async def sale_operations(session, order, stock):
+    operations = []
+    manual = None
+    refund = await session.get(MasterMonoRefund, order.id)
+    if refund and refund.bank_proof:
+        operations.append(dict(kind="refunded", at=datetime.fromisoformat(refund.bank_proof["modified_at"]),
+                               actor=await employee(session, refund.operator_id), reason=refund.reason,
+                               external=refund.ext_ref is None))
+    if order.status == OrderStatus.cancelled:
+        manual = (await session.execute(text("""
+            SELECT actor_id, created_at, reason FROM pos_manual_cancellations WHERE order_id=:id
+        """), {"id": order.id})).one_or_none()
+        expiry = await session.get(MasterMonoExpiredClosure, order.id)
+        if manual or expiry:
+            record = manual or expiry
+            operations.append(dict(kind="cancelled", at=record.created_at,
+                                   actor=await employee(session, record.actor_id),
+                                   reason=manual.reason if manual else "Строк дії рахунку минув, оплату не отримано."))
+        elif stock:
+            operations.append(dict(kind="cancelled", at=stock.at,
+                                   actor=await employee(session, stock.performed_by_user_id) if stock.performed_by_user_id else None,
+                                   reason=refund.reason if refund else None))
+    if stock_label(stock) == "goods_returned":
+        operations.append(dict(kind="goods_returned", at=refund.received_at if refund and refund.received_at else stock.at,
+                               actor=await employee(session, stock.performed_by_user_id) if stock.performed_by_user_id else None,
+                               reason=refund.reason if refund else None))
+    return sorted(operations, key=lambda op: op["at"]), manual.reason if manual else None
+
+
 async def sales_page(session, stmt, *, page, page_size, sort: MySalesSort = "newest", own=False):
     total = await session.scalar(select(func.count()).select_from(stmt.subquery()))
     offset = (page - 1) * page_size
@@ -660,10 +713,12 @@ async def sales_page(session, stmt, *, page, page_size, sort: MySalesSort = "new
     }
     rows = (await session.execute(stmt.options(selectinload(Order.items))
         .order_by(*ordering[sort]).limit(page_size).offset(offset))).all()
+    stock = await stock_outcomes(session, [order.id for order, _ in rows])
     result=[]
     for order,root in rows:
         view=await project(session,order,root,history=True)
         result.append({**{key:view[key] for key in ('order_id','checkout_id','intent_id','created_at','employee','items','amount_minor','currency','order_status','status')},
+            'stock_outcome':stock_label(stock.get(order.id)), 'refunded':view.get('refunded', False),
             'payment_status':view['payment']['status'],'receipt_status':view['receipt']['status'],
             'handover_status':'ready' if own and view['status']=='ready_to_handover' else view['handover']['status'],
             'source':'quick_pos' if root and root.kind=='quick' else 'existing_mono_pos'})
@@ -675,7 +730,67 @@ async def sale_detail(session,actor,order_id):
     if not pair:fail('sale_not_found',404)
     order,root=pair
     view=await project(session,order,root,history=True,actor=actor)
+    stock = (await stock_outcomes(session, [order_id])).get(order_id)
+    view["stock_outcome"] = stock_label(stock)
+    view["operations"], view["manual_cancel_reason"] = await sale_operations(session, order, stock)
+    view['can_manual_cancel'] = bool(view['invoice_recovery'] and view['invoice_recovery']['can_attach']
+                                     and await manual_cancel_allowed(session, order_id))
     view['can_check_expired_close'] = await master_mono_close.can_check_expired_close(session, actor, order)
     view['source']='quick_pos' if root and root.kind=='quick' else 'existing_mono_pos'
     view.update(payment_status=view['payment']['status'],receipt_status=view['receipt']['status'],handover_status=view['handover']['status'])
     return view
+
+
+async def manual_cancel_allowed(session, order_id):
+    return (await session.scalar(select(func.pos_manual_cancel_allowed(order_id)))
+            and not await fiscal_automation.owner(session, order_id))
+
+
+async def manual_cancel(session, actor, order_id, payload, raw_key):
+    """Administrator attestation for an old unbound dispatch, never a bank expiry."""
+    try:
+        actor = await manager(session, actor)
+        if not payload.reconciled:
+            fail("manual_reconciliation_required", 422)
+        actor_id = actor.id
+        key = operation_key(raw_key, f"pos-manual-cancel:{actor_id}:{order_id}")
+        await master_mono.lock_invoice_reconciliation(session, order_id)
+        intent = await claim_intent(session, key, digest(payload.model_dump(mode="json")))
+        if intent.response_json is not None:
+            return intent.response_json
+        _, order = await master_mono.actor_order(session, actor, order_id, manager=True)
+        if order.revision != payload.expected_revision:
+            fail("revision_conflict")
+        if not await manual_cancel_allowed(session, order_id):
+            fail("pos_close_ineligible")
+        request = order.master_mono_create_request
+        provider = master_mono.guard(session, request)
+        # A statement match vetoes manual closure. Absence is NOT proof of nonpayment.
+        try:
+            candidates = await provider.invoice_candidates(
+                request.reference, start=request.created_at - timedelta(minutes=10),
+                end=min(datetime.now(UTC), request.created_at + timedelta(days=2)))
+        except MonobankError:
+            fail("master_mono_close_verification_unavailable", 503)
+        if candidates:
+            fail("pos_invoice_found")
+        order = await master_mono_close._admin_order(session, actor, order_id)
+        if order.revision != payload.expected_revision or not await manual_cancel_allowed(session, order_id):
+            fail("pos_close_ineligible")
+        master_mono.guard(session, order.master_mono_create_request)
+        service = local_sales.OrderService()
+        await service.validate_owned_reservations(session, order, order.items)
+        await session.execute(text("""
+            INSERT INTO pos_manual_cancellations
+                (order_id, request_id, actor_id, expected_revision, reason, reconciled)
+            VALUES (:order_id, :request_id, :actor_id, :expected_revision, :reason, :reconciled)
+        """), dict(order_id=order_id, request_id=request.id, actor_id=actor_id, **payload.model_dump()))
+        closed = await service.update_status(session, order_id, OrderStatus.cancelled,
+                                             admin_user_id=actor_id, commit=False)
+        result = dict(order_id=order_id, revision=closed.revision, order_status="cancelled")
+        intent.order_id, intent.response_json = order_id, result
+        await session.commit()
+        return result
+    except Exception:
+        await session.rollback()
+        raise
